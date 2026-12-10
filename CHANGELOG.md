@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dropping an `AuthFetch`, or evicting one of its peers after a stale session,
+  now releases the peer. The certificate-request listener held a strong
+  reference to the `Peer` it is stored in, so every peer leaked together with
+  its HTTP transport (a `reqwest::Client` and its TLS context) and its receive
+  and response-dispatch tasks. Hosts that build an `AuthFetch` per request
+  leaked memory linearly.
 - `AuthFetchResponse::server_identity_key` now comes from the cryptographically
   verified sender of that exact response frame, rather than the cached
   handshake identity. This matches the TypeScript SDK and keeps response

@@ -873,16 +873,25 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         // failure into a generic 30-second response timeout.
         spawn_response_dispatchers(general_rx, error_rx, router.clone());
 
-        // Register the cert-request listener. Captures Arc<Peer>, wallet,
+        // Register the cert-request listener. Captures a Weak<Peer>, wallet,
         // and the pending queue. Fires synchronously inside dispatch, then
         // spawns an async task that waits for dispatch to release the lock
         // before sending the response.
         {
-            let peer_cb = peer_arc.clone();
+            // The listener is stored inside the Peer it answers for, so a
+            // strong Arc here is a reference cycle that leaks every peer
+            // (transport, HTTP client, background tasks) when it is dropped.
+            let peer_cb = Arc::downgrade(&peer_arc);
             let pending_cb = pending.clone();
             let wallet = self.wallet.clone();
             let listener: Arc<crate::auth::peer::OnCertificateRequestReceived> = Arc::new(
                 move |verifier_key: String, requested: RequestedCertificateSet| {
+                    // The owning AuthPeer is gone (AuthFetch dropped or the
+                    // peer evicted): nobody waits on this queue any more.
+                    let Some(peer_arc) = peer_cb.upgrade() else {
+                        return;
+                    };
+
                     // Push marker synchronously so `fetch` sees a non-empty
                     // queue before it starts its polling wait.
                     pending_cb
@@ -890,7 +899,6 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                         .expect("pending queue mutex poisoned")
                         .push(true);
 
-                    let peer_arc = peer_cb.clone();
                     let pending = pending_cb.clone();
                     let wallet = wallet.clone();
                     tokio::spawn(async move {
@@ -2282,8 +2290,14 @@ mod tests {
 
         let requests = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
+                // The peer also POSTs its initialResponse concurrently;
+                // wait for the listener's certificateResponse itself.
                 let requests = server.received_requests().await.unwrap_or_default();
-                if !requests.is_empty() {
+                if requests.iter().any(|request| {
+                    serde_json::from_slice::<AuthMessage>(&request.body).is_ok_and(|message| {
+                        message.message_type == MessageType::CertificateResponse
+                    })
+                }) {
                     break requests;
                 }
                 tokio::task::yield_now().await;
@@ -2304,7 +2318,173 @@ mod tests {
             1,
             "the listener answers a certificate request it cannot satisfy with `[]`"
         );
-        assert_eq!(responses[0].certificates.as_deref(), Some(&[][..]));
+        assert_eq!(responses[0].certificates.as_ref().map(Vec::len), Some(0));
+    }
+
+    /// Polls until `released` holds, for at most five seconds. The receive
+    /// task and response dispatchers observe their shutdown asynchronously.
+    async fn eventually(mut released: impl FnMut() -> bool) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !released() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    // Regression: the certificate-request listener is stored inside the Peer
+    // it answers for. Capturing a strong `Arc<Peer>` in it formed a cycle, so
+    // dropping an AuthFetch leaked every peer it had created, together with
+    // its transport (reqwest client and TLS context) and background tasks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_auth_fetch_releases_its_peer_transport_and_tasks() {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline_tasks = metrics.num_alive_tasks();
+
+        let fetch = AuthFetch::new(EmptyCertificateWallet::new());
+        // Builds the transport, the Peer with its background tasks, and the
+        // listener, without any network I/O.
+        let base_url = "http://127.0.0.1:9";
+        fetch.ensure_peer(base_url).await.unwrap();
+        let (peer, transport) = {
+            let peers = fetch.peers.read().await;
+            let auth_peer = peers.get(base_url).expect("ensure_peer created a peer");
+            (
+                Arc::downgrade(&auth_peer.peer),
+                Arc::downgrade(&auth_peer.transport),
+            )
+        };
+        assert!(metrics.num_alive_tasks() > baseline_tasks);
+
+        drop(fetch);
+
+        assert!(
+            peer.upgrade().is_none(),
+            "the Peer outlived its AuthFetch (listener reference cycle)"
+        );
+        assert!(
+            transport.upgrade().is_none(),
+            "the transport outlived its AuthFetch"
+        );
+        assert!(
+            eventually(|| metrics.num_alive_tasks() == baseline_tasks).await,
+            "peer tasks still alive after AuthFetch was dropped: {} > {}",
+            metrics.num_alive_tasks(),
+            baseline_tasks
+        );
+    }
+
+    // Same regression after the listener has fired and answered over HTTP:
+    // the task it spawns holds the Peer only until its response is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_fetch_peer_is_released_after_its_certificate_listener_ran() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/.well-known/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline_tasks = metrics.num_alive_tasks();
+
+        let fetch = AuthFetch::new(EmptyCertificateWallet::new());
+        let base_url = server.uri();
+        fetch.ensure_peer(&base_url).await.unwrap();
+        let auth_peer = fetch.peers.read().await.get(&base_url).cloned().unwrap();
+        let peer = Arc::downgrade(&auth_peer.peer);
+        let transport = Arc::downgrade(&auth_peer.transport);
+
+        let requester_wallet = ProtoWallet::new(PrivateKey::from_random().unwrap());
+        let mut requested = RequestedCertificateSet::default();
+        requested.certifiers.push(
+            PrivateKey::from_random()
+                .unwrap()
+                .to_public_key()
+                .to_der_hex(),
+        );
+        requested.insert(cert_base64_encode(&[88; 32]), vec!["name".to_string()]);
+        let request = AuthMessage {
+            version: AUTH_VERSION.to_string(),
+            message_type: MessageType::InitialRequest,
+            identity_key: requester_wallet
+                .get_public_key(
+                    GetPublicKeyArgs {
+                        identity_key: true,
+                        protocol_id: None,
+                        key_id: None,
+                        counterparty: None,
+                        privileged: false,
+                        privileged_reason: None,
+                        for_self: None,
+                        seek_permission: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+                .public_key
+                .to_der_hex(),
+            nonce: None,
+            initial_nonce: Some(
+                crate::auth::utils::create_nonce(&requester_wallet)
+                    .await
+                    .unwrap(),
+            ),
+            your_nonce: None,
+            certificates: None,
+            requested_certificates: Some(requested),
+            payload: None,
+            signature: None,
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            auth_peer.peer.dispatch_message(request),
+        )
+        .await
+        .expect("initialRequest dispatch timed out");
+
+        // The listener answers over HTTP, then releases its queue entry after
+        // the post-send grace window.
+        let pending = auth_peer.pending_certificate_requests.clone();
+        let answered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let sent = server
+                    .received_requests()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|request| serde_json::from_slice::<AuthMessage>(&request.body).ok())
+                    .any(|message| message.message_type == MessageType::CertificateResponse);
+                if sent && pending.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(answered.is_ok(), "the listener never answered and drained");
+
+        drop(auth_peer);
+        drop(fetch);
+
+        assert!(
+            eventually(|| peer.upgrade().is_none()).await,
+            "the Peer outlived its AuthFetch (listener reference cycle)"
+        );
+        assert!(
+            eventually(|| transport.upgrade().is_none()).await,
+            "the transport outlived its AuthFetch"
+        );
+        assert!(
+            eventually(|| metrics.num_alive_tasks() == baseline_tasks).await,
+            "peer tasks still alive after AuthFetch was dropped: {} > {}",
+            metrics.num_alive_tasks(),
+            baseline_tasks
+        );
     }
 
     // -----------------------------------------------------------------------
