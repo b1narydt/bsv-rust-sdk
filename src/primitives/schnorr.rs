@@ -147,11 +147,7 @@ pub fn schnorr_verify_proof(
     let z_b = big_b.mul(&proof.z);
     let e_s = big_s.mul(&e);
     let s_prime_plus_es = proof.s_prime.add(&e_s);
-    if !z_b.eq(&s_prime_plus_es) {
-        return false;
-    }
-
-    true
+    z_b.eq(&s_prime_plus_es)
 }
 
 // ---------------------------------------------------------------------------
