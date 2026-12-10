@@ -2282,8 +2282,14 @@ mod tests {
 
         let requests = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
+                // The peer also POSTs its initialResponse concurrently;
+                // wait for the listener's certificateResponse itself.
                 let requests = server.received_requests().await.unwrap_or_default();
-                if !requests.is_empty() {
+                if requests.iter().any(|request| {
+                    serde_json::from_slice::<AuthMessage>(&request.body).is_ok_and(|message| {
+                        message.message_type == MessageType::CertificateResponse
+                    })
+                }) {
                     break requests;
                 }
                 tokio::task::yield_now().await;
@@ -2304,7 +2310,7 @@ mod tests {
             1,
             "the listener answers a certificate request it cannot satisfy with `[]`"
         );
-        assert_eq!(responses[0].certificates.as_deref(), Some(&[][..]));
+        assert_eq!(responses[0].certificates.as_ref().map(Vec::len), Some(0));
     }
 
     // -----------------------------------------------------------------------
