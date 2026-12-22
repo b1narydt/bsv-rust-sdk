@@ -33,12 +33,25 @@
 //! spec.md` suggests the txid is returned, but the route doc + handler are
 //! the source of truth and contradict that.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use reqwest::Client;
 
 use super::util::{classify_reqwest_err, parse_broadcast_body};
 use crate::transaction::broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 use crate::transaction::Transaction;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn build_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
 
 /// Configuration for the Arcade broadcaster.
 #[derive(Default, Clone)]
@@ -64,8 +77,14 @@ impl Arcade {
         Self {
             url: url.trim_end_matches('/').to_string(),
             config,
-            client: Client::new(),
+            client: build_http_client(),
         }
+    }
+
+    /// Configure a custom `reqwest::Client`.
+    pub fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
     }
 }
 

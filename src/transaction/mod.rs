@@ -34,13 +34,13 @@ pub use transaction_output::TransactionOutput;
 
 use std::io::{self, Read, Write};
 
-/// Read a Bitcoin varint from a reader.
+/// Read a canonical Bitcoin CompactSize varint from a reader.
 ///
-/// Bitcoin varint encoding:
+/// Bitcoin varint encoding (strict / minimal):
 /// - 0x00..0xfc: 1 byte (value as-is)
-/// - 0xfd: 3 bytes (0xfd + u16 LE)
-/// - 0xfe: 5 bytes (0xfe + u32 LE)
-/// - 0xff: 9 bytes (0xff + u64 LE)
+/// - 0xfd: 3 bytes (0xfd + u16 LE, value must be >= 0xfd)
+/// - 0xfe: 5 bytes (0xfe + u32 LE, value must be > 0xffff)
+/// - 0xff: 9 bytes (0xff + u64 LE, value must be > 0xffff_ffff)
 pub(crate) fn read_varint(reader: &mut impl Read) -> io::Result<u64> {
     let mut first = [0u8; 1];
     reader.read_exact(&mut first)?;
@@ -49,19 +49,58 @@ pub(crate) fn read_varint(reader: &mut impl Read) -> io::Result<u64> {
         0xfd => {
             let mut buf = [0u8; 2];
             reader.read_exact(&mut buf)?;
-            Ok(u16::from_le_bytes(buf) as u64)
+            let val = u16::from_le_bytes(buf) as u64;
+            if val < 0xfd {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-canonical varint: value < 0xfd encoded with 0xfd prefix",
+                ));
+            }
+            Ok(val)
         }
         0xfe => {
             let mut buf = [0u8; 4];
             reader.read_exact(&mut buf)?;
-            Ok(u32::from_le_bytes(buf) as u64)
+            let val = u32::from_le_bytes(buf) as u64;
+            if val <= 0xffff {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-canonical varint: value <= 0xffff encoded with 0xfe prefix",
+                ));
+            }
+            Ok(val)
         }
         0xff => {
             let mut buf = [0u8; 8];
             reader.read_exact(&mut buf)?;
-            Ok(u64::from_le_bytes(buf))
+            let val = u64::from_le_bytes(buf);
+            if val <= 0xffff_ffff {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-canonical varint: value <= 0xffffffff encoded with 0xff prefix",
+                ));
+            }
+            Ok(val)
         }
     }
+}
+
+/// Read exactly `len` bytes from `reader` incrementally without trusting `len`
+/// to pre-allocate an unbounded buffer up front (prevents OOM DoS on untrusted wire input).
+pub(crate) fn read_bounded_bytes(reader: &mut impl Read, len: u64) -> io::Result<Vec<u8>> {
+    const INITIAL_CAP: usize = 64 * 1024;
+    let total = usize::try_from(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "byte length exceeds usize"))?;
+    let mut out = Vec::with_capacity(total.min(INITIAL_CAP));
+    let mut remaining = total;
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        reader.read_exact(&mut buf[..to_read])?;
+        out.extend_from_slice(&buf[..to_read]);
+        remaining -= to_read;
+    }
+    Ok(out)
 }
 
 /// Write a Bitcoin varint to a writer.

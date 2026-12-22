@@ -3,12 +3,25 @@
 //! Broadcasts transactions to the WhatsOnChain API by POSTing the raw
 //! transaction hex to `/v1/bsv/{network}/tx/raw`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use reqwest::Client;
 
 use super::util::classify_reqwest_err;
 use crate::transaction::broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 use crate::transaction::Transaction;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn build_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
 
 /// WhatsOnChain broadcaster that sends transactions via the WoC API.
 pub struct WhatsOnChainBroadcaster {
@@ -21,7 +34,7 @@ impl WhatsOnChainBroadcaster {
     pub fn new(network: &str) -> Self {
         Self {
             network: network.to_string(),
-            client: Client::new(),
+            client: build_http_client(),
         }
     }
 
@@ -43,7 +56,7 @@ impl WhatsOnChainBroadcasterWithUrl {
         Self {
             network: network.to_string(),
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: Client::new(),
+            client: build_http_client(),
         }
     }
 }
@@ -206,7 +219,7 @@ pub async fn wait_for_visibility_against(
         network,
         txid
     );
-    let client = reqwest::Client::new();
+    let client = build_http_client();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_wait_secs);
     let mut sleep_ms: u64 = 2_000;
     let mut attempts: u32 = 0;

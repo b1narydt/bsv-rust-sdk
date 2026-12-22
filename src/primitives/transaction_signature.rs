@@ -23,6 +23,9 @@ pub const SIGHASH_SINGLE: u32 = 0x03;
 /// Sighash flag: only sign the current input.
 pub const SIGHASH_ANYONECANPAY: u32 = 0x80;
 
+/// Sighash flag: BSV Chronicle legacy/OTDA digest selection (v2+ transactions).
+pub const SIGHASH_CHRONICLE: u32 = 0x20;
+
 /// Sighash flag: BSV fork ID (required for post-fork transactions).
 pub const SIGHASH_FORKID: u32 = 0x40;
 
@@ -101,6 +104,11 @@ impl TransactionSignature {
     /// Check if the FORKID flag is set in the scope.
     pub fn has_forkid(&self) -> bool {
         (self.scope & SIGHASH_FORKID) != 0
+    }
+
+    /// Check if the CHRONICLE flag is set in the scope.
+    pub fn has_chronicle(&self) -> bool {
+        (self.scope & SIGHASH_CHRONICLE) != 0
     }
 
     // TODO (Phase 3): format() method - requires Script type

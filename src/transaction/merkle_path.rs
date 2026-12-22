@@ -107,6 +107,13 @@ impl MerklePath {
             }
         }
 
+        if path.len() == 1 && path[0].len() == 1 && path[0][0].offset != 0 {
+            return Err(TransactionError::InvalidFormat(format!(
+                "Invalid merkle path: lone leaf must be at offset 0, got {}",
+                path[0][0].offset
+            )));
+        }
+
         let mp = MerklePath { block_height, path };
 
         // Verify all leaves at level 0 compute to the same root.
@@ -142,8 +149,13 @@ impl MerklePath {
         reader: &mut impl Read,
         legal_offsets_only: bool,
     ) -> Result<Self, TransactionError> {
-        let block_height =
-            read_varint(reader).map_err(|e| TransactionError::InvalidFormat(e.to_string()))? as u32;
+        let block_height_u64 =
+            read_varint(reader).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+        let block_height = u32::try_from(block_height_u64).map_err(|_| {
+            TransactionError::InvalidFormat(format!(
+                "block_height {block_height_u64} exceeds u32::MAX"
+            ))
+        })?;
         let mut tree_height_buf = [0u8; 1];
         reader
             .read_exact(&mut tree_height_buf)
@@ -200,7 +212,12 @@ impl MerklePath {
     pub fn to_binary(&self, writer: &mut impl Write) -> Result<(), TransactionError> {
         write_varint(writer, self.block_height as u64)
             .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
-        let tree_height = self.path.len() as u8;
+        let tree_height = u8::try_from(self.path.len()).map_err(|_| {
+            TransactionError::InvalidFormat(format!(
+                "merkle path tree height {} exceeds u8::MAX",
+                self.path.len()
+            ))
+        })?;
         writer
             .write_all(&[tree_height])
             .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
@@ -222,15 +239,24 @@ impl MerklePath {
                     .write_all(&[flags])
                     .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
                 if !leaf.duplicate {
-                    if let Some(ref h) = leaf.hash {
-                        let mut hash_bytes = from_hex(h)
-                            .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
-                        // Reverse from BE display format to LE wire format
-                        hash_bytes.reverse();
-                        writer
-                            .write_all(&hash_bytes)
-                            .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+                    let h = leaf.hash.as_deref().ok_or_else(|| {
+                        TransactionError::InvalidFormat(
+                            "non-duplicate merkle leaf missing hash".to_string(),
+                        )
+                    })?;
+                    let mut hash_bytes =
+                        from_hex(h).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+                    if hash_bytes.len() != 32 {
+                        return Err(TransactionError::InvalidFormat(format!(
+                            "merkle leaf hash must be 32 bytes, got {}",
+                            hash_bytes.len()
+                        )));
                     }
+                    // Reverse from BE display format to LE wire format
+                    hash_bytes.reverse();
+                    writer
+                        .write_all(&hash_bytes)
+                        .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
                 }
             }
         }
@@ -372,8 +398,14 @@ impl MerklePath {
 
         let index = self.index_of(&txid)?;
 
-        // Special case: single-transaction block
+        // Special case: single-transaction block (coinbase at offset 0 only)
         if self.path.len() == 1 && self.path[0].len() == 1 {
+            if self.path[0][0].offset != 0 {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "Invalid merkle path: lone leaf must be at offset 0, got {}",
+                    self.path[0][0].offset
+                )));
+            }
             return Ok(txid);
         }
 
@@ -419,23 +451,37 @@ impl MerklePath {
         Ok(working_hash)
     }
 
+    /// Verify that `txid` is included in the block at `self.block_height` by
+    /// computing the Merkle root and checking it against `chain_tracker`.
+    ///
+    /// Matches TS `MerklePath.verify(txid, chainTracker)`.
+    pub async fn verify(
+        &self,
+        txid: &str,
+        chain_tracker: &dyn crate::transaction::chain_tracker::ChainTracker,
+    ) -> Result<bool, TransactionError> {
+        let root = self.compute_root(Some(txid))?;
+        chain_tracker
+            .is_valid_root_for_height(&root, self.block_height)
+            .await
+    }
+
     /// Combine another MerklePath into this one (compound proof).
     ///
     /// Both paths must have the same block height, the same tree height, and
-    /// compute to the same root. After combining, trim is called to remove
-    /// unnecessary intermediate nodes.
-    ///
-    /// The tree-height check is what keeps a shorter `other` from being
-    /// indexed level by level: two BEEFs that parse cleanly can carry paths
-    /// of different heights whose roots still match (a one-leaf path whose
-    /// leaf hash IS the other's root), and that pair reaches here through
-    /// `Beef::merge_bump`. TS reads past the end of the shorter array and
-    /// throws on `undefined`; erring here refuses the same pair by name and
-    /// leaves both paths untouched.
+    /// compute to the same root. Conflicting nodes at identical `(height, offset)`
+    /// or interior nodes inconsistent with lower levels are rejected without
+    /// mutating `self`. After merging and trimming, every level-0 leaf with a
+    /// hash is re-verified to compute the same Merkle root.
     pub fn combine(&mut self, other: &MerklePath) -> Result<(), TransactionError> {
         if self.block_height != other.block_height {
             return Err(TransactionError::InvalidFormat(
                 "You cannot combine paths which do not have the same block height.".to_string(),
+            ));
+        }
+        if self.path.is_empty() || other.path.is_empty() {
+            return Err(TransactionError::InvalidFormat(
+                "Empty merkle path: tree height must be at least 1".to_string(),
             ));
         }
         if self.path.len() != other.path.len() {
@@ -453,16 +499,34 @@ impl MerklePath {
             ));
         }
 
-        let mut combined_path: Vec<Vec<MerklePathLeaf>> = Vec::new();
+        let mut combined_path: Vec<Vec<MerklePathLeaf>> = Vec::with_capacity(self.path.len());
         for h in 0..self.path.len() {
             let mut level: Vec<MerklePathLeaf> = Vec::new();
-            // Add all from self
+            let mut seen_self = HashSet::new();
             for leaf in &self.path[h] {
+                if !seen_self.insert(leaf.offset) {
+                    return Err(TransactionError::InvalidFormat(format!(
+                        "Duplicate offset: {}, at height: {}",
+                        leaf.offset, h
+                    )));
+                }
                 level.push(leaf.clone());
             }
-            // Add from other if offset not already present
+            let mut seen_other = HashSet::new();
             for leaf in &other.path[h] {
+                if !seen_other.insert(leaf.offset) {
+                    return Err(TransactionError::InvalidFormat(format!(
+                        "Duplicate offset: {}, at height: {}",
+                        leaf.offset, h
+                    )));
+                }
                 if let Some(existing) = level.iter_mut().find(|l| l.offset == leaf.offset) {
+                    if existing.duplicate != leaf.duplicate || existing.hash != leaf.hash {
+                        return Err(TransactionError::InvalidFormat(format!(
+                            "Conflicting leaf at height {h}, offset {} when combining MerklePaths",
+                            leaf.offset
+                        )));
+                    }
                     // Upgrade to txid if the other has it marked
                     if leaf.txid {
                         existing.txid = true;
@@ -471,11 +535,64 @@ impl MerklePath {
                     level.push(leaf.clone());
                 }
             }
+            level.sort_by_key(|l| l.offset);
             combined_path.push(level);
         }
 
-        self.path = combined_path;
-        self.trim();
+        let mut candidate = MerklePath {
+            block_height: self.block_height,
+            path: combined_path,
+        };
+
+        // Validate parent-child consistency before trimming removes computable interior nodes.
+        let max_offset = candidate.path[0]
+            .iter()
+            .map(|l| l.offset)
+            .max()
+            .unwrap_or(0);
+        for h in 1..candidate.path.len() {
+            for parent in &candidate.path[h] {
+                let Some(ref parent_hash) = parent.hash else {
+                    continue;
+                };
+                let left_off = parent.offset << 1;
+                let left = candidate.find_or_compute_leaf(h - 1, left_off, max_offset)?;
+                let right = candidate.find_or_compute_leaf(h - 1, left_off + 1, max_offset)?;
+                if let (Some(l0), Some(l1)) = (left, right) {
+                    if let Some(ref h0) = l0.hash {
+                        let expected = if l1.duplicate {
+                            Self::merkle_hash(&format!("{h0}{h0}"))?
+                        } else if let Some(ref h1) = l1.hash {
+                            Self::merkle_hash(&format!("{h1}{h0}"))?
+                        } else {
+                            continue;
+                        };
+                        if expected != *parent_hash {
+                            return Err(TransactionError::InvalidFormat(format!(
+                                "Inconsistent interior node at height {h}, offset {} when combining MerklePaths",
+                                parent.offset
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        candidate.trim();
+
+        // Post-merge & post-trim: verify every level-0 leaf with a hash computes the same root.
+        for leaf in &candidate.path[0] {
+            if let Some(ref h) = leaf.hash {
+                let computed = candidate.compute_root(Some(h))?;
+                if computed != root1 {
+                    return Err(TransactionError::InvalidFormat(
+                        "Combined MerklePath root mismatch after merge".to_string(),
+                    ));
+                }
+            }
+        }
+
+        self.path = candidate.path;
         Ok(())
     }
 

@@ -131,6 +131,18 @@ pub fn schnorr_verify_proof(
     big_s: &Point,
     proof: &SchnorrProof,
 ) -> bool {
+    // Reject point at infinity and off-curve points for all inputs and proof commitments.
+    for pt in [big_a, big_b, big_s, &proof.r_point, &proof.s_prime] {
+        if pt.is_infinity() || !pt.validate() {
+            return false;
+        }
+    }
+
+    let curve = Curve::secp256k1();
+    if proof.z.is_neg() || proof.z.cmp(&curve.n) >= 0 {
+        return false;
+    }
+
     let base_point = BasePoint::instance();
 
     let e = compute_challenge(big_a, big_b, big_s, &proof.s_prime, &proof.r_point);

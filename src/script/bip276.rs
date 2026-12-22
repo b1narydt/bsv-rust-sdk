@@ -55,11 +55,11 @@ pub fn decode_bip276(encoded: &str) -> Result<(String, u8, u8, Vec<u8>), ScriptE
     let prefix = &encoded[..colon_pos];
     let rest = &encoded[colon_pos + 1..];
 
-    // rest = version(2) + network(2) + data(variable) + checksum(8)
-    if rest.len() < 12 {
+    // rest = version(2) + network(2) + data(variable) + checksum(8), all ASCII hex
+    if rest.len() < 12 || !rest.is_ascii() {
         // minimum: 2 version + 2 network + 0 data + 8 checksum = 12
         return Err(ScriptError::InvalidFormat(
-            "BIP276: encoded data too short".to_string(),
+            "BIP276: encoded data too short or contains non-ASCII characters".to_string(),
         ));
     }
 
@@ -68,7 +68,7 @@ pub fn decode_bip276(encoded: &str) -> Result<(String, u8, u8, Vec<u8>), ScriptE
     let network = u8::from_str_radix(&rest[2..4], 16)
         .map_err(|_| ScriptError::InvalidFormat("BIP276: invalid network hex".to_string()))?;
 
-    // Last 8 hex chars are the checksum
+    // Last 8 ASCII hex chars are the checksum
     let checksum_hex = &encoded[encoded.len() - 8..];
     let payload = &encoded[..encoded.len() - 8];
 

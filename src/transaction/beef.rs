@@ -133,7 +133,8 @@ impl Beef {
         let mut beef = Beef::new(version);
 
         // Read bumps
-        let bump_count = read_varint(reader)? as usize;
+        let bump_count = usize::try_from(read_varint(reader)?)
+            .map_err(|_| TransactionError::BeefError("bump count exceeds usize".to_string()))?;
         for _ in 0..bump_count {
             // TS parity: Beef.fromReader parses embedded bumps with
             // legalOffsetsOnly=false, so a non-canonical/untrimmed bump does not
@@ -144,7 +145,9 @@ impl Beef {
         }
 
         // Read transactions
-        let tx_count = read_varint(reader)? as usize;
+        let tx_count = usize::try_from(read_varint(reader)?).map_err(|_| {
+            TransactionError::BeefError("transaction count exceeds usize".to_string())
+        })?;
         for _ in 0..tx_count {
             let beef_tx = if version == BEEF_V2 {
                 BeefTx::from_binary_v2(reader)?
@@ -260,6 +263,12 @@ impl Beef {
         let atomic = self.beef_for_atomic(txid)?;
         let mut txid_bytes =
             from_hex(txid).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+        if txid_bytes.len() != 32 {
+            return Err(TransactionError::InvalidFormat(format!(
+                "atomic txid must be 32 bytes, got {}",
+                txid_bytes.len()
+            )));
+        }
         txid_bytes.reverse(); // BE display -> LE wire
 
         let mut buf = Vec::new();
@@ -1040,11 +1049,17 @@ impl Beef {
                 if bi >= self.bumps.len() {
                     return Ok(r);
                 }
-                let proven = self.bumps[bi]
-                    .path
-                    .first()
-                    .is_some_and(|level| level.iter().any(|l| l.hash.as_deref() == Some(&tx.txid)));
+                let bump = &self.bumps[bi];
+                let proven = bump.path.first().is_some_and(|level| {
+                    level
+                        .iter()
+                        .any(|l| l.txid && l.hash.as_deref() == Some(&tx.txid))
+                });
                 if !proven {
+                    return Ok(r);
+                }
+                let root = bump.compute_root(Some(&tx.txid))?;
+                if r.roots.get(&bump.block_height) != Some(&root) {
                     return Ok(r);
                 }
             }
@@ -1068,6 +1083,27 @@ impl Beef {
     /// (TS `isValid` does, through `sortTxs`).
     pub fn is_valid(&self, allow_txid_only: bool) -> Result<bool, TransactionError> {
         Ok(self.verify_valid(allow_txid_only)?.valid)
+    }
+
+    /// Verify this BEEF structurally and validate every computed Merkle root
+    /// against `chain_tracker`.
+    ///
+    /// Matches TS `Beef.verify(chainTracker, allowTxidOnly)`.
+    pub async fn verify(
+        &self,
+        chain_tracker: &dyn crate::transaction::chain_tracker::ChainTracker,
+        allow_txid_only: bool,
+    ) -> Result<bool, TransactionError> {
+        let res = self.verify_valid(allow_txid_only)?;
+        if !res.valid {
+            return Ok(false);
+        }
+        for (&height, root) in &res.roots {
+            if !chain_tracker.is_valid_root_for_height(root, height).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     // ------------------------------------------------------------------

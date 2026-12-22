@@ -106,7 +106,11 @@ impl Spend {
 
     /// Check that adding `additional` bytes would not exceed the memory limit.
     pub(crate) fn ensure_stack_mem(&self, additional: usize) -> Result<(), ScriptError> {
-        let total = self.stack_mem + self.alt_stack_mem + additional;
+        let total = self
+            .stack_mem
+            .checked_add(self.alt_stack_mem)
+            .and_then(|sum| sum.checked_add(additional))
+            .ok_or(ScriptError::MemoryLimitExceeded)?;
         if total > self.memory_limit {
             return Err(ScriptError::MemoryLimitExceeded);
         }
