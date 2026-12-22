@@ -108,7 +108,7 @@ pub fn deserialize_prove_certificate_args(
     };
     // Fields
     let fields_len = read_varint(&mut r)?;
-    let mut fields = IndexMap::with_capacity(fields_len as usize);
+    let mut fields = IndexMap::with_capacity(bounded_capacity(fields_len)?);
     for _ in 0..fields_len {
         let key = String::from_utf8(read_bytes(&mut r)?)
             .map_err(|e| WalletError::Internal(e.to_string()))?;
@@ -118,7 +118,7 @@ pub fn deserialize_prove_certificate_args(
     }
     // Fields to reveal
     let reveal_len = read_varint(&mut r)?;
-    let mut fields_to_reveal = Vec::with_capacity(reveal_len as usize);
+    let mut fields_to_reveal = Vec::with_capacity(bounded_capacity(reveal_len)?);
     for _ in 0..reveal_len {
         let field = String::from_utf8(read_bytes(&mut r)?)
             .map_err(|e| WalletError::Internal(e.to_string()))?;
@@ -173,7 +173,7 @@ pub fn deserialize_prove_certificate_result(
 ) -> Result<ProveCertificateResult, WalletError> {
     let mut r = std::io::Cursor::new(data);
     let keyring_len = read_varint(&mut r)?;
-    let mut keyring_for_verifier = IndexMap::with_capacity(keyring_len as usize);
+    let mut keyring_for_verifier = IndexMap::with_capacity(bounded_capacity(keyring_len)?);
     for _ in 0..keyring_len {
         let key = String::from_utf8(read_bytes(&mut r)?)
             .map_err(|e| WalletError::Internal(e.to_string()))?;

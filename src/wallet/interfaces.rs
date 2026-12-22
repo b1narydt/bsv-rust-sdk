@@ -1027,7 +1027,7 @@ pub struct SignableTransaction {
 }
 
 /// Status of a transaction sent as part of a batch.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct SendWithResult {
@@ -1247,12 +1247,19 @@ pub struct ActionOutput {
     )]
     pub locking_script: Option<Vec<u8>>,
     pub spendable: bool,
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub custom_instructions: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub tags: Vec<String>,
     pub output_index: u32,
     pub output_description: String,
-    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub basket: Option<String>,
 }
 
@@ -1297,10 +1304,7 @@ pub const MAX_ACTIONS_LIMIT: u32 = 10000;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct ListActionsArgs {
-    #[cfg_attr(
-        feature = "serde",
-        serde(skip_serializing_if = "Vec::is_empty", default)
-    )]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub labels: Vec<LabelStringUnder300Bytes>,
     #[cfg_attr(
         feature = "serde",
@@ -1355,7 +1359,10 @@ pub struct ListActionsArgs {
         )
     )]
     pub include_output_locking_scripts: BooleanDefaultFalse,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub limit: PositiveIntegerDefault10Max10000,
     #[cfg_attr(
         feature = "serde",
@@ -1683,7 +1690,10 @@ pub struct EncryptArgs {
     pub protocol_id: Protocol,
     #[cfg_attr(feature = "serde", serde(rename = "keyID"))]
     pub key_id: String,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Counterparty::is_uninitialized")
+    )]
     pub counterparty: Counterparty,
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_as_array"))]
     pub plaintext: Vec<u8>,
@@ -1719,7 +1729,10 @@ pub struct DecryptArgs {
     pub protocol_id: Protocol,
     #[cfg_attr(feature = "serde", serde(rename = "keyID"))]
     pub key_id: String,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Counterparty::is_uninitialized")
+    )]
     pub counterparty: Counterparty,
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_as_array"))]
     pub ciphertext: Vec<u8>,
@@ -1755,7 +1768,10 @@ pub struct CreateHmacArgs {
     pub protocol_id: Protocol,
     #[cfg_attr(feature = "serde", serde(rename = "keyID"))]
     pub key_id: String,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Counterparty::is_uninitialized")
+    )]
     pub counterparty: Counterparty,
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_as_array"))]
     pub data: Vec<u8>,
@@ -1791,7 +1807,10 @@ pub struct VerifyHmacArgs {
     pub protocol_id: Protocol,
     #[cfg_attr(feature = "serde", serde(rename = "keyID"))]
     pub key_id: String,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Counterparty::is_uninitialized")
+    )]
     pub counterparty: Counterparty,
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_as_array"))]
     pub data: Vec<u8>,
@@ -1828,7 +1847,10 @@ pub struct CreateSignatureArgs {
     pub protocol_id: Protocol,
     #[cfg_attr(feature = "serde", serde(rename = "keyID"))]
     pub key_id: String,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Counterparty::is_uninitialized")
+    )]
     pub counterparty: Counterparty,
     #[cfg_attr(
         feature = "serde",
@@ -1882,7 +1904,10 @@ pub struct VerifySignatureArgs {
     pub protocol_id: Protocol,
     #[cfg_attr(feature = "serde", serde(rename = "keyID"))]
     pub key_id: String,
-    #[cfg_attr(feature = "serde", serde(default))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Counterparty::is_uninitialized")
+    )]
     pub counterparty: Counterparty,
     #[cfg_attr(
         feature = "serde",
@@ -1946,10 +1971,7 @@ pub struct AcquireCertificateArgs {
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::public_key_hex"))]
     pub certifier: PublicKey,
     pub acquisition_protocol: AcquisitionProtocol,
-    #[cfg_attr(
-        feature = "serde",
-        serde(skip_serializing_if = "IndexMap::is_empty", default)
-    )]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub fields: IndexMap<String, String>,
     #[cfg_attr(
         feature = "serde",
@@ -2001,12 +2023,12 @@ pub struct ListCertificatesArgs {
         serde(with = "serde_helpers::vec_public_key_hex", default)
     )]
     pub certifiers: Vec<PublicKey>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub types: Vec<CertificateType>,
     #[cfg_attr(
         feature = "serde",
-        serde(skip_serializing_if = "Vec::is_empty", default)
+        serde(default, skip_serializing_if = "Option::is_none")
     )]
-    pub types: Vec<CertificateType>,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub limit: PositiveIntegerDefault10Max10000,
     #[cfg_attr(
         feature = "serde",
@@ -2256,6 +2278,10 @@ pub struct RevealCounterpartyKeyLinkageResult {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct RevealSpecificKeyLinkageArgs {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Counterparty::is_uninitialized")
+    )]
     pub counterparty: Counterparty,
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::public_key_hex"))]
     pub verifier: PublicKey,

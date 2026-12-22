@@ -10,6 +10,7 @@
 
 #![cfg(feature = "network")]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -24,11 +25,18 @@ use crate::remittance::remittance_module::{
 use crate::remittance::types::{Invoice, ModuleContext, Settlement, Termination};
 use crate::script::templates::p2pkh::P2PKH;
 use crate::script::ScriptTemplateLock;
+use crate::transaction::beef::{Beef, ATOMIC_BEEF, BEEF_V1, BEEF_V2};
 use crate::wallet::interfaces::{
-    BasketInsertion, CreateActionArgs, CreateActionOptions, CreateActionOutput, GetPublicKeyArgs,
-    InternalizeActionArgs, InternalizeOutput, Payment, WalletInterface,
+    AbortActionArgs, BasketInsertion, CreateActionArgs, CreateActionOptions, CreateActionOutput,
+    GetPublicKeyArgs, InternalizeActionArgs, InternalizeOutput, Payment, SignActionArgs,
+    SignActionOptions, WalletInterface,
 };
 use crate::wallet::types::{BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol};
+
+/// Maximum BRC-29 settlement transaction size in bytes (4 MiB, matching TS `BasicBRC29.ts`).
+pub const MAX_SETTLEMENT_TRANSACTION_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum valid BSV satoshi amount (21 million BSV).
+pub const MAX_SATOSHIS: u64 = 2_100_000_000_000_000;
 
 // ---------------------------------------------------------------------------
 // InternalizeProtocol enum — controls how the payee internalizes the output
@@ -277,13 +285,208 @@ impl Default for Brc29RemittanceModuleConfig {
 /// `Brc29RemittanceModuleConfig` fields before calling `Brc29RemittanceModule::new`.
 pub struct Brc29RemittanceModule {
     config: Brc29RemittanceModuleConfig,
+    /// When true, `accept_settlement` unconditionally requires a valid AtomicBEEF
+    /// transaction paying the exact derived recipient P2PKH output and forbids
+    /// `InternalizeProtocol::BasketInsertion`.
+    strict_verification: bool,
 }
 
 impl Brc29RemittanceModule {
     /// Create a new BRC-29 module with the given config.
+    ///
+    /// Note: For production use, prefer [`Brc29RemittanceModule::new_strict`], which
+    /// rejects `InternalizeProtocol::BasketInsertion` at construction time and
+    /// unconditionally requires full AtomicBEEF + P2PKH output verification on
+    /// `accept_settlement`.
     pub fn new(config: Brc29RemittanceModuleConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            strict_verification: false,
+        }
     }
+
+    /// Create a strict BRC-29 module matching TS `BasicBRC29` security guarantees:
+    ///
+    /// - Rejects `InternalizeProtocol::BasketInsertion` (which would classify recipient
+    ///   funds as custom application outputs unspendable by the automatic BRC-29 signer).
+    /// - Unconditionally requires valid AtomicBEEF parsing, recipient P2PKH key derivation
+    ///   (`for_self: true`), and output script/amount verification on every `accept_settlement`.
+    pub fn new_strict(config: Brc29RemittanceModuleConfig) -> Result<Self, RemittanceError> {
+        if config.internalize_protocol == InternalizeProtocol::BasketInsertion {
+            return Err(RemittanceError::Protocol(
+                "BRC-29 settlements cannot be internalized as basket insertions. \
+                 Use wallet payment for spendable wallet balance."
+                    .to_string(),
+            ));
+        }
+        Ok(Self {
+            config,
+            strict_verification: true,
+        })
+    }
+}
+
+/// Returns `true` if `tx` begins with a BEEF or AtomicBEEF 4-byte version prefix.
+fn has_beef_magic(tx: &[u8]) -> bool {
+    if tx.len() < 4 {
+        return false;
+    }
+    let magic = u32::from_le_bytes([tx[0], tx[1], tx[2], tx[3]]);
+    magic == ATOMIC_BEEF || magic == BEEF_V1 || magic == BEEF_V2
+}
+
+/// Strictly decode standard RFC-4648 base64 (`[A-Za-z0-9+/=]` with canonical padding).
+///
+/// Returns `None` if `s` is empty, has non-base64 characters, invalid length, or
+/// non-canonical padding bits.
+pub fn decode_base64_strict(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.len().is_multiple_of(4) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let chunks = bytes.chunks_exact(4);
+    let num_chunks = chunks.len();
+    for (idx, chunk) in chunks.enumerate() {
+        let is_last = idx + 1 == num_chunks;
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return None;
+            }
+            // Unused low 4 bits of `b` must be zero for canonical base64.
+            if (b & 0x0f) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            // Unused low 2 bits of `c` must be zero for canonical base64.
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+/// Decode a BRC-29 derivation prefix or suffix string into raw bytes for `Payment`.
+///
+/// BRC-29 derivation nonces (from `create_nonce`) are standard base64 strings, while
+/// `Payment.{derivation_prefix, derivation_suffix}` stores raw `Vec<u8>` that is
+/// base64-encoded on JSON serialization. Decoding valid canonical base64 here
+/// prevents double-base64 corruption on the wire.
+///
+/// For non-base64 legacy test strings (e.g. `"prefix-abc"`), falls back to UTF-8 bytes.
+pub fn decode_derivation_bytes(s: &str) -> Vec<u8> {
+    decode_base64_strict(s).unwrap_or_else(|| s.as_bytes().to_vec())
+}
+
+/// Parse an AtomicBEEF / BEEF transaction and verify that `outputs[output_index]`
+/// pays `expected_satoshis` to `expected_locking_script_hex`.
+pub fn validate_settlement_output(
+    tx_bytes: &[u8],
+    output_index: u32,
+    expected_satoshis: u64,
+    expected_locking_script_hex: &str,
+) -> Result<(), String> {
+    if tx_bytes.is_empty() || tx_bytes.len() > MAX_SETTLEMENT_TRANSACTION_BYTES {
+        return Err("BRC-29 settlement transaction must be a bounded non-empty byte array".into());
+    }
+    let beef = Beef::from_binary_strict(tx_bytes)
+        .map_err(|e| format!("invalid settlement BEEF transaction: {e}"))?;
+    let tx = beef
+        .into_transaction()
+        .map_err(|e| format!("failed to extract subject transaction from BEEF: {e}"))?;
+    let output = tx.outputs.get(output_index as usize).ok_or_else(|| {
+        format!(
+            "settlement output index {} out of bounds (tx has {} outputs)",
+            output_index,
+            tx.outputs.len()
+        )
+    })?;
+    if output.satoshis != Some(expected_satoshis) {
+        return Err(format!(
+            "settlement output satoshis mismatch: expected {}, got {:?}",
+            expected_satoshis, output.satoshis
+        ));
+    }
+    let actual_script_hex = output.locking_script.to_hex();
+    if !actual_script_hex.eq_ignore_ascii_case(expected_locking_script_hex) {
+        return Err(
+            "settlement output locking script does not pay the derived recipient P2PKH script"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Verify that a built transaction contains the expected payment output at `output_index`
+/// (or uniquely across all outputs if `requested_index` is `None`).
+fn find_and_verify_bound_output(
+    tx_bytes: &[u8],
+    expected_satoshis: u64,
+    expected_locking_script_hex: &str,
+    requested_index: Option<u32>,
+) -> Result<u32, String> {
+    if tx_bytes.is_empty() || tx_bytes.len() > MAX_SETTLEMENT_TRANSACTION_BYTES {
+        return Err("wallet payment transaction exceeds the remittance transport limit".into());
+    }
+    let beef = Beef::from_binary_strict(tx_bytes)
+        .map_err(|e| format!("invalid wallet BEEF transaction: {e}"))?;
+    let tx = beef
+        .into_transaction()
+        .map_err(|e| format!("failed to extract subject transaction from BEEF: {e}"))?;
+    let matches: Vec<u32> = tx
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, out)| {
+            out.satoshis == Some(expected_satoshis)
+                && out
+                    .locking_script
+                    .to_hex()
+                    .eq_ignore_ascii_case(expected_locking_script_hex)
+        })
+        .map(|(i, _)| i as u32)
+        .collect();
+    if matches.len() != 1 {
+        return Err(
+            "wallet transaction must contain exactly one requested payment output".into(),
+        );
+    }
+    let idx = matches[0];
+    if let Some(req) = requested_index {
+        if req != idx {
+            return Err(format!(
+                "wallet payment output index mismatch: requested {}, found {}",
+                req, idx
+            ));
+        }
+    }
+    Ok(idx)
 }
 
 #[async_trait]
@@ -347,13 +550,27 @@ impl RemittanceModule for Brc29RemittanceModule {
 
     async fn accept_settlement(
         &self,
-        _thread_id: &str,
-        _invoice: Option<&Invoice>,
+        thread_id: &str,
+        invoice: Option<&Invoice>,
         settlement: &Brc29SettlementArtifact,
         sender: &str,
         ctx: &ModuleContext,
     ) -> Result<AcceptSettlementResult<Brc29ReceiptData>, RemittanceError> {
-        // Validate settlement before calling wallet
+        // Reject BasketInsertion in strict mode (matches TS BasicBRC29 constructor guard).
+        if self.strict_verification
+            && self.config.internalize_protocol == InternalizeProtocol::BasketInsertion
+        {
+            return Ok(AcceptSettlementResult::Terminate {
+                termination: Termination {
+                    code: "brc29.internalize_failed".to_string(),
+                    message: "BRC-29 settlements cannot be internalized as basket insertions"
+                        .to_string(),
+                    details: None,
+                },
+            });
+        }
+
+        // Validate settlement structure & bounds before calling wallet.
         if let Err(msg) = ensure_valid_settlement(settlement) {
             return Ok(AcceptSettlementResult::Terminate {
                 termination: Termination {
@@ -364,7 +581,7 @@ impl RemittanceModule for Brc29RemittanceModule {
             });
         }
 
-        // Parse sender identity key
+        // Parse sender identity key.
         let sender_pk = match PublicKey::from_string(sender) {
             Ok(pk) => pk,
             Err(e) => {
@@ -379,6 +596,155 @@ impl RemittanceModule for Brc29RemittanceModule {
         };
 
         let output_index = settlement.output_index.unwrap_or(0);
+        let mut protocol_id = self.config.protocol_id.clone();
+
+        // Validate invoice binding when an invoice is provided (matches TS BasicBRC29.ts:423-435).
+        if let Some(inv) = invoice {
+            if inv.base.thread_id != thread_id || inv.base.payer != sender {
+                return Ok(AcceptSettlementResult::Terminate {
+                    termination: Termination {
+                        code: "brc29.internalize_failed".to_string(),
+                        message: "BRC-29 settlement parties do not match the invoice".to_string(),
+                        details: None,
+                    },
+                });
+            }
+            if let Some(opt_val) = inv.options.get(self.id()) {
+                let inv_opt: Brc29OptionTerms = match serde_json::from_value(opt_val.clone()) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return Ok(AcceptSettlementResult::Terminate {
+                            termination: Termination {
+                                code: "brc29.internalize_failed".to_string(),
+                                message: format!("invalid invoiced BRC-29 option: {e}"),
+                                details: None,
+                            },
+                        });
+                    }
+                };
+                if let Err(msg) = ensure_valid_option(&inv_opt) {
+                    return Ok(AcceptSettlementResult::Terminate {
+                        termination: Termination {
+                            code: "brc29.internalize_failed".to_string(),
+                            message: msg,
+                            details: None,
+                        },
+                    });
+                }
+                if inv_opt.amount_satoshis != settlement.amount_satoshis
+                    || inv_opt.payee != inv.base.payee
+                {
+                    return Ok(AcceptSettlementResult::Terminate {
+                        termination: Termination {
+                            code: "brc29.internalize_failed".to_string(),
+                            message: "BRC-29 settlement does not satisfy the invoiced option"
+                                .to_string(),
+                            details: None,
+                        },
+                    });
+                }
+                if let Some(inv_proto) = inv_opt.protocol_id {
+                    protocol_id = inv_proto;
+                }
+            }
+        }
+
+        // Verify cryptographic recipient key derivation and output script/amount on every
+        // real BEEF/AtomicBEEF transaction (and unconditionally in strict mode).
+        if self.strict_verification || has_beef_magic(&settlement.transaction) {
+            let key_id = format!(
+                "{} {}",
+                settlement.custom_instructions.derivation_prefix,
+                settlement.custom_instructions.derivation_suffix
+            );
+            let derived = match ctx
+                .wallet
+                .get_public_key(
+                    GetPublicKeyArgs {
+                        identity_key: false,
+                        protocol_id: Some(protocol_id),
+                        key_id: Some(key_id),
+                        counterparty: Some(Counterparty {
+                            counterparty_type: CounterpartyType::Other,
+                            public_key: Some(sender_pk.clone()),
+                        }),
+                        privileged: false,
+                        privileged_reason: None,
+                        for_self: Some(true),
+                        seek_permission: None,
+                    },
+                    ctx.originator.as_deref(),
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    return Ok(AcceptSettlementResult::Terminate {
+                        termination: Termination {
+                            code: "brc29.internalize_failed".to_string(),
+                            message: format!("failed to derive recipient key: {e}"),
+                            details: None,
+                        },
+                    });
+                }
+            };
+
+            let canonical_pk_hex = derived.public_key.to_der_hex();
+            let expected_script = match DefaultLockingScriptProvider
+                .get_locking_script(&canonical_pk_hex)
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(AcceptSettlementResult::Terminate {
+                        termination: Termination {
+                            code: "brc29.internalize_failed".to_string(),
+                            message: e.to_string(),
+                            details: None,
+                        },
+                    });
+                }
+            };
+            if let Ok(provider_script) = self
+                .config
+                .locking_script_provider
+                .get_locking_script(&canonical_pk_hex)
+                .await
+            {
+                if !provider_script.eq_ignore_ascii_case(&expected_script) {
+                    return Ok(AcceptSettlementResult::Terminate {
+                        termination: Termination {
+                            code: "brc29.internalize_failed".to_string(),
+                            message: "locking script provider substituted a non-P2PKH recipient script"
+                                .to_string(),
+                            details: None,
+                        },
+                    });
+                }
+            }
+
+            if let Err(msg) = validate_settlement_output(
+                &settlement.transaction,
+                output_index,
+                settlement.amount_satoshis,
+                &expected_script,
+            ) {
+                return Ok(AcceptSettlementResult::Terminate {
+                    termination: Termination {
+                        code: "brc29.internalize_failed".to_string(),
+                        message: msg,
+                        details: None,
+                    },
+                });
+            }
+        }
+
+        // Decode base64 derivation values into raw bytes so `Payment` does not
+        // double-base64-encode them on JSON serialization.
+        let derivation_prefix =
+            decode_derivation_bytes(&settlement.custom_instructions.derivation_prefix);
+        let derivation_suffix =
+            decode_derivation_bytes(&settlement.custom_instructions.derivation_suffix);
 
         // Call internalize_action — catch errors, do NOT propagate via ?
         let internalize_result = ctx
@@ -393,16 +759,8 @@ impl RemittanceModule for Brc29RemittanceModule {
                         InternalizeProtocol::WalletPayment => InternalizeOutput::WalletPayment {
                             output_index,
                             payment: Payment {
-                                derivation_prefix: settlement
-                                    .custom_instructions
-                                    .derivation_prefix
-                                    .as_bytes()
-                                    .to_vec(),
-                                derivation_suffix: settlement
-                                    .custom_instructions
-                                    .derivation_suffix
-                                    .as_bytes()
-                                    .to_vec(),
+                                derivation_prefix,
+                                derivation_suffix,
                                 sender_identity_key: sender_pk,
                             },
                         },
@@ -597,21 +955,114 @@ impl Brc29RemittanceModule {
             )
             .await?;
 
-        // Step 9: Extract transaction bytes (tx ?? signableTransaction?.tx — matching TS)
-        let tx = action_result
-            .tx
-            .or_else(|| action_result.signable_transaction.map(|st| st.tx));
-        let tx = match tx {
-            Some(tx) if is_atomic_beef(&tx) => tx,
-            _ => {
-                return Ok(BuildSettlementResult::Terminate {
-                    termination: Termination {
-                        code: "brc29.missing_tx".to_string(),
-                        message: "wallet returned no transaction".to_string(),
-                        details: None,
-                    },
-                });
+        // Step 9: Obtain signed transaction bytes. Never ship an unsigned
+        // `signable_transaction.tx` — if the wallet deferred signing, verify the
+        // bound output (when parseable as BEEF) and finalize via `sign_action`.
+        let tx = if let Some(tx) = action_result.tx {
+            tx
+        } else if let Some(signable) = action_result.signable_transaction {
+            if has_beef_magic(&signable.tx) {
+                if let Err(msg) = find_and_verify_bound_output(
+                    &signable.tx,
+                    option.amount_satoshis,
+                    &script_hex,
+                    option.output_index,
+                ) {
+                    let _ = ctx
+                        .wallet
+                        .abort_action(
+                            AbortActionArgs {
+                                reference: signable.reference,
+                            },
+                            ctx.originator.as_deref(),
+                        )
+                        .await;
+                    return Ok(BuildSettlementResult::Terminate {
+                        termination: Termination {
+                            code: "brc29.output_validation_failed".to_string(),
+                            message: msg,
+                            details: None,
+                        },
+                    });
+                }
             }
+            let signed = ctx
+                .wallet
+                .sign_action(
+                    SignActionArgs {
+                        spends: HashMap::new(),
+                        reference: signable.reference,
+                        options: Some(SignActionOptions {
+                            accept_delayed_broadcast: BooleanDefaultTrue(Some(true)),
+                            ..Default::default()
+                        }),
+                    },
+                    ctx.originator.as_deref(),
+                )
+                .await?;
+            match signed.tx {
+                Some(tx) => tx,
+                None => {
+                    return Ok(BuildSettlementResult::Terminate {
+                        termination: Termination {
+                            code: "brc29.missing_tx".to_string(),
+                            message: "wallet sign_action returned no transaction".to_string(),
+                            details: None,
+                        },
+                    });
+                }
+            }
+        } else {
+            return Ok(BuildSettlementResult::Terminate {
+                termination: Termination {
+                    code: "brc29.missing_tx".to_string(),
+                    message: "wallet returned no transaction".to_string(),
+                    details: None,
+                },
+            });
+        };
+
+        if !is_atomic_beef(&tx) {
+            return Ok(BuildSettlementResult::Terminate {
+                termination: Termination {
+                    code: "brc29.missing_tx".to_string(),
+                    message: "wallet returned empty transaction".to_string(),
+                    details: None,
+                },
+            });
+        }
+        if tx.len() > MAX_SETTLEMENT_TRANSACTION_BYTES {
+            return Ok(BuildSettlementResult::Terminate {
+                termination: Termination {
+                    code: "brc29.transaction_too_large".to_string(),
+                    message: "wallet payment transaction exceeds the remittance transport limit"
+                        .to_string(),
+                    details: None,
+                },
+            });
+        }
+
+        // Verify bound output index on real BEEF/AtomicBEEF transactions.
+        let resolved_output_index = if has_beef_magic(&tx) {
+            match find_and_verify_bound_output(
+                &tx,
+                option.amount_satoshis,
+                &script_hex,
+                option.output_index,
+            ) {
+                Ok(idx) => idx,
+                Err(msg) => {
+                    return Ok(BuildSettlementResult::Terminate {
+                        termination: Termination {
+                            code: "brc29.output_index_mismatch".to_string(),
+                            message: msg,
+                            details: None,
+                        },
+                    });
+                }
+            }
+        } else {
+            option.output_index.unwrap_or(0)
         };
 
         // Step 10: Return settlement artifact
@@ -623,7 +1074,7 @@ impl Brc29RemittanceModule {
                 },
                 transaction: tx,
                 amount_satoshis: option.amount_satoshis,
-                output_index: Some(option.output_index.unwrap_or(0)),
+                output_index: Some(resolved_output_index),
             },
         })
     }
@@ -656,8 +1107,8 @@ pub fn is_atomic_beef(tx: &[u8]) -> bool {
 /// Note: `outputIndex: Option<u32>` is always >= 0 by the Rust type system — no
 /// runtime check is needed, matching the TS `outputIndex >= 0` check trivially.
 pub fn ensure_valid_option(option: &Brc29OptionTerms) -> Result<(), String> {
-    if option.amount_satoshis == 0 {
-        return Err("BRC-29 option amount must be a positive integer".into());
+    if option.amount_satoshis == 0 || option.amount_satoshis > MAX_SATOSHIS {
+        return Err("BRC-29 option amount must be a positive integer within 21M BSV".into());
     }
     if option.payee.is_empty() || option.payee.trim().is_empty() {
         return Err("BRC-29 option payee is required".into());
@@ -683,15 +1134,18 @@ pub fn ensure_valid_option(option: &Brc29OptionTerms) -> Result<(), String> {
 /// Validates a `Brc29SettlementArtifact` before use in `accept_settlement`.
 ///
 /// Mirrors TS validation in `BasicBRC29.acceptSettlement`:
-/// - `transaction` must be a non-empty byte array (is_atomic_beef check)
+/// - `transaction` must be a non-empty byte array bounded by `MAX_SETTLEMENT_TRANSACTION_BYTES`
 /// - `derivationPrefix` and `derivationSuffix` must be non-empty, non-whitespace
-/// - `amountSatoshis` must be a positive integer (> 0)
+/// - `amountSatoshis` must be a positive integer (> 0 and <= `MAX_SATOSHIS`)
 ///
 /// outputIndex validation: Rust's `u32` type guarantees non-negative values,
 /// matching the TS runtime check for `outputIndex >= 0`. No runtime code needed.
 pub fn ensure_valid_settlement(artifact: &Brc29SettlementArtifact) -> Result<(), String> {
     if !is_atomic_beef(&artifact.transaction) {
         return Err("BRC-29 settlement transaction must be a non-empty byte array".into());
+    }
+    if artifact.transaction.len() > MAX_SETTLEMENT_TRANSACTION_BYTES {
+        return Err("BRC-29 settlement transaction exceeds maximum transport size".into());
     }
     if artifact.custom_instructions.derivation_prefix.is_empty()
         || artifact
@@ -711,8 +1165,8 @@ pub fn ensure_valid_settlement(artifact: &Brc29SettlementArtifact) -> Result<(),
     {
         return Err("BRC-29 settlement derivation values are required".into());
     }
-    if artifact.amount_satoshis == 0 {
-        return Err("BRC-29 settlement amount must be a positive integer".into());
+    if artifact.amount_satoshis == 0 || artifact.amount_satoshis > MAX_SATOSHIS {
+        return Err("BRC-29 settlement amount must be a positive integer within 21M BSV".into());
     }
     Ok(())
 }

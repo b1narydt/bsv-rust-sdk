@@ -18,7 +18,7 @@ pub use historian::{Historian, InterpreterFn};
 pub use host_reputation::{HostReputationEntry, HostReputationTracker, RankedHost};
 pub use lookup_resolver::LookupResolver;
 pub use retry::with_double_spend_retry;
-pub use topic_broadcaster::TopicBroadcaster;
+pub use topic_broadcaster::{validate_steak, OverlayBroadcastFacilitator, TopicBroadcaster};
 #[allow(deprecated)]
 pub use types::AcknowledgmentMode;
 pub use types::{

@@ -30,7 +30,7 @@ pub fn deserialize_discover_by_attributes_args(
     let mut r = std::io::Cursor::new(data);
     // Attributes
     let attr_len = read_varint(&mut r)?;
-    let mut attributes = indexmap::IndexMap::with_capacity(attr_len as usize);
+    let mut attributes = indexmap::IndexMap::with_capacity(bounded_capacity(attr_len)?);
     for _ in 0..attr_len {
         let key = String::from_utf8(read_bytes(&mut r)?)
             .map_err(|e| WalletError::Internal(e.to_string()))?;

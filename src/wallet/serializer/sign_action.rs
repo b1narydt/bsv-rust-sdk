@@ -48,9 +48,10 @@ pub fn serialize_sign_action_args(args: &SignActionArgs) -> Result<Vec<u8>, Wall
 pub fn deserialize_sign_action_args(data: &[u8]) -> Result<SignActionArgs, WalletError> {
     let mut r = std::io::Cursor::new(data);
     let spend_count = read_varint(&mut r)?;
+    let _ = bounded_capacity(spend_count)?;
     let mut spends = HashMap::new();
     for _ in 0..spend_count {
-        let index = read_varint(&mut r)? as u32;
+        let index = read_varint_u32(&mut r)?;
         let unlocking_script = read_bytes(&mut r)?;
         let sequence_number = read_optional_uint32(&mut r)?;
         spends.insert(
@@ -71,7 +72,7 @@ pub fn deserialize_sign_action_args(data: &[u8]) -> Result<SignActionArgs, Walle
         let send_with = if send_count == NEGATIVE_ONE {
             None
         } else {
-            let mut txids = Vec::with_capacity(send_count as usize);
+            let mut txids = Vec::with_capacity(bounded_capacity(send_count)?);
             for _ in 0..send_count {
                 let txid_bytes = read_raw_bytes(&mut r, 32)?;
                 txids.push(hex_encode(&txid_bytes));

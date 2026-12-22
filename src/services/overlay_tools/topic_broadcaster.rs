@@ -13,13 +13,14 @@ use tokio::sync::{broadcast, Mutex};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use super::admin_token_template::OverlayAdminTokenTemplate;
+use super::admin_token_template::{validate_overlay_host_url, OverlayAdminTokenTemplate};
 use super::lookup_resolver::LookupResolver;
 use super::types::{
     AckPolicy, AckTopics, LookupAnswer, LookupQuestion, Network, TaggedBEEF,
     TopicBroadcasterConfig, STEAK,
 };
 use crate::services::ServicesError;
+use crate::transaction::beef::Beef;
 use crate::transaction::broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 use crate::transaction::broadcasters::util::{classify_reqwest_err, MAX_BODY_PREVIEW_CHARS};
 use crate::transaction::transaction::write_varint_to_vec;
@@ -29,6 +30,18 @@ use async_trait::async_trait;
 
 /// Maximum wait time for SHIP host discovery (ms).
 const MAX_SHIP_QUERY_TIMEOUT_MS: u64 = 5000;
+
+/// HTTP request timeout for SHIP `/submit` broadcasts (TS `SHIP_REQUEST_TIMEOUT_MS = 30_000`).
+const SHIP_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum STEAK response body size in bytes (TS `MAX_SHIP_RESPONSE_BYTES = 1 MiB`).
+const MAX_SHIP_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Maximum index entries per STEAK instruction array (TS `MAX_SHIP_INSTRUCTION_INDEXES = 4096`).
+const MAX_SHIP_INSTRUCTION_INDEXES: usize = 4096;
+
+/// Maximum topic entries in a STEAK response (TS `MAX_SHIP_TOPICS = 64`).
+const MAX_SHIP_TOPICS: usize = 64;
 
 /// Capacity of the in-flight broadcast channel. The channel only needs to
 /// fan one message out to N concurrent followers; a small bound is fine.
@@ -41,6 +54,15 @@ const IN_FLIGHT_CHANNEL_CAPACITY: usize = 16;
 /// service capacity, so tying the limit to cores would make the same client
 /// either too conservative or too aggressive depending on its host machine.
 const MAX_CONCURRENT_HOST_BROADCASTS: usize = 16;
+
+/// Facilitates transaction broadcasts to overlay hosts that return a STEAK.
+///
+/// Mirrors TS `OverlayBroadcastFacilitator` (`SHIPBroadcaster.ts:89-91`).
+#[async_trait]
+pub trait OverlayBroadcastFacilitator: Send + Sync {
+    /// Submit `tagged_beef` to `host` and return the host's STEAK acknowledgment.
+    async fn send(&self, host: &str, tagged_beef: &TaggedBEEF) -> Result<STEAK, ServicesError>;
+}
 
 async fn indexed<Fut>(index: usize, future: Fut) -> (usize, Fut::Output)
 where
@@ -122,6 +144,8 @@ pub struct TopicBroadcaster {
     topics: Vec<String>,
     /// HTTP client (reused).
     client: reqwest::Client,
+    /// Optional custom broadcast facilitator (for testing or custom transports).
+    facilitator: Option<Arc<dyn OverlayBroadcastFacilitator>>,
     /// Lookup resolver for SHIP host discovery.
     resolver: LookupResolver,
     /// Compound acknowledgment policy (matches TS three-field shape).
@@ -161,9 +185,16 @@ impl TopicBroadcaster {
             ));
         }
         let allow_http = config.network == Network::Local;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(SHIP_REQUEST_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| ServicesError::Http(format!("failed to build HTTP client: {e}")))?;
+
         Ok(TopicBroadcaster {
             topics,
-            client: reqwest::Client::new(),
+            client,
+            facilitator: None,
             resolver,
             ack_policy: config.ack_policy,
             network: config.network,
@@ -172,6 +203,12 @@ impl TopicBroadcaster {
             interested_hosts_ttl: Duration::from_millis(config.interested_hosts_ttl_ms),
             manual_hosts: None,
         })
+    }
+
+    /// Attach a custom [`OverlayBroadcastFacilitator`] to handle `/submit` calls.
+    pub fn with_facilitator(mut self, facilitator: Arc<dyn OverlayBroadcastFacilitator>) -> Self {
+        self.facilitator = Some(facilitator);
+        self
     }
 
     /// Find hosts interested in the configured topics via SHIP lookup.
@@ -312,9 +349,11 @@ impl TopicBroadcaster {
 
         if let LookupAnswer::OutputList { outputs } = answer {
             for output in &outputs {
-                match OverlayAdminTokenTemplate::decode_from_beef(
+                match OverlayAdminTokenTemplate::decode_from_beef_verified(
                     &output.beef,
                     output.output_index as usize,
+                    Some("SHIP"),
+                    self.allow_http,
                 ) {
                     Ok(parsed) => {
                         if parsed.protocol == "SHIP"
@@ -342,34 +381,35 @@ impl TopicBroadcaster {
         Ok((results, decode_failures))
     }
 
-    /// Send tagged BEEF to a host and return the STEAK acknowledgment.
+    /// Send tagged BEEF to a host and return the validated STEAK acknowledgment.
     ///
     /// When `tagged_beef.off_chain_values` is `Some`, the request body is
     /// `varint(beef.len()) || beef || off_chain_values` and the
     /// `x-includes-off-chain-values: true` header is added (matches TS
-    /// `HTTPSOverlayBroadcastFacilitator` at `SHIPBroadcaster.ts:100-110`).
+    /// `HTTPSOverlayBroadcastFacilitator` at `SHIPBroadcaster.ts:445-451`).
     /// Otherwise the body is the raw BEEF and no extra header is set.
     async fn send_to_host(
         &self,
         host: &str,
         tagged_beef: &TaggedBEEF,
     ) -> Result<STEAK, ServicesError> {
-        if !self.allow_http && !host.starts_with("https:") {
-            return Err(ServicesError::Http(format!(
-                "HTTPS required but host URL is: {host}"
-            )));
+        if let Some(ref facilitator) = self.facilitator {
+            let steak = facilitator.send(host, tagged_beef).await?;
+            validate_steak(&steak, &tagged_beef.topics)?;
+            return Ok(steak);
         }
 
-        let url = format!("{host}/submit");
-        let topics_json = serde_json::to_string(&tagged_beef.topics).map_err(|e| {
-            ServicesError::Serialization(format!("failed to serialize X-Topics: {e}"))
-        })?;
+        let normalized_host = validate_overlay_host_url(host, self.allow_http)?;
+        let url = format!("{normalized_host}/submit");
+
+        // OpenAPI "simple" array encoding: comma-separated topic names (TS SHIPBroadcaster.ts:442).
+        let x_topics = tagged_beef.topics.join(",");
 
         let mut request = self
             .client
             .post(&url)
             .header("Content-Type", "application/octet-stream")
-            .header("X-Topics", topics_json);
+            .header("X-Topics", x_topics);
 
         let body = if let Some(off_chain) = tagged_beef.off_chain_values.as_deref() {
             // varint(beef.len()) || beef || off_chain. The off-chain blob
@@ -386,7 +426,7 @@ impl TopicBroadcaster {
             tagged_beef.beef.clone()
         };
 
-        let response = request.body(body).send().await.map_err(|e| {
+        let mut response = request.body(body).send().await.map_err(|e| {
             // Classified network code embedded in the message string so
             // host-reputation and retry layers grepping these errors can
             // distinguish timeout / connect-refused / request-build.
@@ -395,10 +435,30 @@ impl TopicBroadcaster {
         })?;
 
         if response.status().is_success() {
-            response
-                .json::<STEAK>()
+            if let Some(cl) = response.content_length() {
+                if cl as usize > MAX_SHIP_RESPONSE_BYTES {
+                    return Err(ServicesError::Http(
+                        "SHIP response exceeds maximum permitted size".to_string(),
+                    ));
+                }
+            }
+            let mut raw = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
                 .await
-                .map_err(|e| ServicesError::Serialization(e.to_string()))
+                .map_err(|e| ServicesError::Http(e.to_string()))?
+            {
+                if raw.len().saturating_add(chunk.len()) > MAX_SHIP_RESPONSE_BYTES {
+                    return Err(ServicesError::Http(
+                        "SHIP response exceeds maximum permitted size".to_string(),
+                    ));
+                }
+                raw.extend_from_slice(&chunk);
+            }
+            let steak: STEAK = serde_json::from_slice(&raw)
+                .map_err(|e| ServicesError::Serialization(e.to_string()))?;
+            validate_steak(&steak, &tagged_beef.topics)?;
+            Ok(steak)
         } else {
             // F32-14 (Quaakee): read non-2xx body for diagnostic. Overlay
             // hosts emit `{"error": ..., "code": ...}` on failure;
@@ -519,21 +579,22 @@ enum AckMode {
 }
 
 impl TopicBroadcaster {
-    /// Broadcast pre-built BEEF bytes to overlay services via SHIP.
+    /// Broadcast pre-built BEEF (or AtomicBEEF) bytes to overlay services via SHIP.
     ///
-    /// Use this when you already have valid BEEF bytes (e.g. from `create_action`
-    /// or `sign_action`) and want to avoid the `Transaction → to_beef()` round-trip.
-    /// The `txid` parameter is used in the success response.
+    /// Accepts either standard BRC-62 BEEF (`BEEF_V1`/`BEEF_V2`) or BRC-95
+    /// AtomicBEEF (e.g. `create_action`/`sign_action` `result.tx`). Any
+    /// AtomicBEEF prefix (`0x01010101 || txid`) is stripped and re-serialized
+    /// as plain BRC-62 BEEF before submission to SHIP `/submit` (fixing Issue #16).
     pub async fn broadcast_beef(
         &self,
         beef: Vec<u8>,
     ) -> Result<BroadcastResponse, BroadcastFailure> {
-        let txid = parse_beef_for_txid(&beef)?;
-        self.broadcast_beef_inner(beef, None, txid).await
+        let (txid, normalized_beef) = normalize_beef_for_ship(&beef)?;
+        self.broadcast_beef_inner(normalized_beef, None, txid).await
     }
 
     /// Like [`Self::broadcast_beef`] but also forwards an off-chain payload
-    /// alongside the BEEF body. Mirrors TS
+    /// alongside the normalized BEEF body. Mirrors TS
     /// `SHIPBroadcaster.ts:177` (`tx.metadata.get('OffChainValues')`) — the
     /// Rust SDK has no `Transaction` metadata facility, so callers pass
     /// the off-chain blob explicitly.
@@ -546,8 +607,8 @@ impl TopicBroadcaster {
         beef: Vec<u8>,
         off_chain_values: Vec<u8>,
     ) -> Result<BroadcastResponse, BroadcastFailure> {
-        let txid = parse_beef_for_txid(&beef)?;
-        self.broadcast_beef_inner(beef, Some(off_chain_values), txid)
+        let (txid, normalized_beef) = normalize_beef_for_ship(&beef)?;
+        self.broadcast_beef_inner(normalized_beef, Some(off_chain_values), txid)
             .await
     }
 
@@ -727,25 +788,94 @@ impl Broadcaster for TopicBroadcaster {
     }
 }
 
-/// Parse BEEF bytes into a [`Transaction`] just to extract the txid for the
-/// success response. Returns the same `ERR_BEEF_PARSE`/`ERR_TXID_COMPUTE`
-/// failure codes that `broadcast_beef`/`broadcast_beef_with_off_chain`
-/// surface to callers.
+/// Validate a STEAK acknowledgment returned by a SHIP overlay host (TS `#1529`).
+///
+/// Rejects:
+/// - empty `{}` STEAK responses
+/// - STEAKs with too many topic keys (`> MAX_SHIP_TOPICS`)
+/// - STEAKs acknowledging topics not included in the submission
+/// - instruction arrays exceeding `MAX_SHIP_INSTRUCTION_INDEXES` or containing duplicate indices
+pub fn validate_steak(steak: &STEAK, submitted_topics: &[String]) -> Result<(), ServicesError> {
+    if steak.is_empty() {
+        return Err(ServicesError::Overlay(
+            "SHIP response returned an empty STEAK object".to_string(),
+        ));
+    }
+    if steak.len() > MAX_SHIP_TOPICS {
+        return Err(ServicesError::Overlay(
+            "SHIP response contains too many topics".to_string(),
+        ));
+    }
+    let allowed: HashSet<&str> = submitted_topics.iter().map(String::as_str).collect();
+    for (topic, instructions) in steak {
+        if !allowed.contains(topic.as_str()) {
+            return Err(ServicesError::Overlay(format!(
+                "SHIP response acknowledged unexpected topic: {topic}"
+            )));
+        }
+        validate_instruction_indices(&instructions.outputs_to_admit, "outputsToAdmit")?;
+        validate_instruction_indices(&instructions.coins_to_retain, "coinsToRetain")?;
+        if let Some(ref removed) = instructions.coins_removed {
+            validate_instruction_indices(removed, "coinsRemoved")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_instruction_indices(indices: &[u32], label: &str) -> Result<(), ServicesError> {
+    if indices.len() > MAX_SHIP_INSTRUCTION_INDEXES {
+        return Err(ServicesError::Overlay(format!(
+            "SHIP {label} exceeds maximum permitted index count"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(indices.len());
+    for &idx in indices {
+        if !seen.insert(idx) {
+            return Err(ServicesError::Overlay(format!(
+                "SHIP {label} contains duplicate index {idx}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parse BEEF or AtomicBEEF bytes, resolve the subject `txid`, and re-serialize
+/// as standard BRC-62 BEEF (`BEEF_V1`/`BEEF_V2`, without any `0x01010101 || txid`
+/// AtomicBEEF wrapper) for SHIP `/submit`.
 #[allow(clippy::result_large_err)]
-fn parse_beef_for_txid(beef: &[u8]) -> Result<String, BroadcastFailure> {
-    let beef_hex: String = beef.iter().map(|b| format!("{b:02x}")).collect();
-    let tx = Transaction::from_beef(&beef_hex).map_err(|e| BroadcastFailure {
-        status: 0,
-        code: "ERR_BEEF_PARSE".to_string(),
-        description: format!("Failed to parse BEEF: {e}"),
-        ..Default::default()
+fn normalize_beef_for_ship(beef: &[u8]) -> Result<(String, Vec<u8>), BroadcastFailure> {
+    let parsed = Beef::from_binary(&mut std::io::Cursor::new(beef)).map_err(|e| {
+        BroadcastFailure {
+            status: 0,
+            code: "ERR_BEEF_PARSE".to_string(),
+            description: format!("Failed to parse BEEF: {e}"),
+            ..Default::default()
+        }
     })?;
-    tx.id().map_err(|e| BroadcastFailure {
-        status: 0,
-        code: "ERR_TXID_COMPUTE".to_string(),
-        description: format!("Failed to compute txid from BEEF: {e}"),
-        ..Default::default()
-    })
+
+    let txid = parsed
+        .atomic_txid
+        .clone()
+        .or_else(|| parsed.txs.last().map(|t| t.txid.clone()))
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| BroadcastFailure {
+            status: 0,
+            code: "ERR_BEEF_PARSE".to_string(),
+            description: "BEEF contains no transactions".to_string(),
+            ..Default::default()
+        })?;
+
+    let mut normalized = Vec::new();
+    parsed
+        .to_binary(&mut normalized)
+        .map_err(|e| BroadcastFailure {
+            status: 0,
+            code: "ERR_BEEF_SERIALIZE".to_string(),
+            description: format!("Failed to serialize normalized BEEF: {e}"),
+            ..Default::default()
+        })?;
+
+    Ok((txid, normalized))
 }
 
 /// Test-only helpers that bypass `LookupResolver`-based SHIP discovery so
@@ -932,9 +1062,8 @@ mod tests {
         // BEEF magic = 0x100BEEF in little-endian: [EF, BE, 00, 01]
         let fake_beef: Vec<u8> = vec![0xEF, 0xBE, 0x00, 0x01, 0x00];
 
-        // The canonical wire format sends X-Topics as a JSON-stringified array.
-        // For topics = ["tm_test"], X-Topics must be the string: ["tm_test"]
-        let expected_x_topics = r#"["tm_test"]"#;
+        // OpenAPI simple array encoding sends comma-separated topic names (TS SHIPBroadcaster.ts:442).
+        let expected_x_topics = "tm_test";
 
         Mock::given(method("POST"))
             .and(path("/submit"))
@@ -1001,7 +1130,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/submit"))
             .and(header("Content-Type", "application/octet-stream"))
-            .and(header("X-Topics", r#"["tm_test"]"#))
+            .and(header("X-Topics", "tm_test"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "tm_test": { "outputsToAdmit": [0], "coinsToRetain": [] }
             })))
