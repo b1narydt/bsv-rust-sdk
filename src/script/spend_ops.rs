@@ -58,48 +58,71 @@ impl Spend {
             }
 
             // -- Flow Control ---------------------------------------------------
-            Op::OpNop | Op::OpNop1 | Op::OpNop2 | Op::OpNop3 | Op::OpNop9 | Op::OpNop10 => {
+            Op::OpNop | Op::OpNop1 | Op::OpNop9 | Op::OpNop10 => {
                 // No operation
             }
 
-            Op::OpIf => {
-                let val = self.pop_stack()?;
-                let cond = Self::stack_to_bool(&val);
-                self.if_stack.push(cond);
+            Op::OpNop2 => {
+                // OP_CHECKLOCKTIMEVERIFY (BIP65, active pre-Genesis when flag set)
+                self.verify_check_locktime()?;
             }
 
-            Op::OpNotIf => {
-                let val = self.pop_stack()?;
-                let cond = !Self::stack_to_bool(&val);
-                self.if_stack.push(cond);
+            Op::OpNop3 => {
+                // OP_CHECKSEQUENCEVERIFY (BIP112, active pre-Genesis when flag set)
+                self.verify_check_sequence()?;
             }
 
-            Op::OpVerIf => {
-                // BSV-specific: compare top of stack to transactionVersion
+            Op::OpIf | Op::OpNotIf => {
                 let val = self.pop_stack()?;
-                let num = BigNumber::from_script_num(&val, false, None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let ver = BigNumber::from_number(self.transaction_version as i64);
-                let cond = num.cmp(&ver) == 0;
+                if self.has_flag("MINIMALIF")
+                    && self.enforce_non_malleability()
+                    && !val.is_empty()
+                    && val != [1]
+                {
+                    return Err(ScriptError::InvalidScript(
+                        "OP_IF and OP_NOTIF require minimal truth values.".to_string(),
+                    ));
+                }
+                let mut cond = Self::stack_to_bool(&val);
+                if op == Op::OpNotIf {
+                    cond = !cond;
+                }
                 self.if_stack.push(cond);
+                self.else_stack.push(false);
             }
 
-            Op::OpVerNotIf => {
+            Op::OpVerIf | Op::OpVerNotIf => {
+                // Node v1.2.0 / Chronicle: compare top of stack against 4-byte LE tx version
                 let val = self.pop_stack()?;
-                let num = BigNumber::from_script_num(&val, false, None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let ver = BigNumber::from_number(self.transaction_version as i64);
-                let cond = num.cmp(&ver) != 0;
+                let mut cond =
+                    val.len() == 4 && val == self.transaction_version.to_le_bytes().as_slice();
+                if op == Op::OpVerNotIf {
+                    cond = !cond;
+                }
                 self.if_stack.push(cond);
+                self.else_stack.push(false);
             }
 
             Op::OpElse => {
-                if let Some(last) = self.if_stack.last_mut() {
-                    *last = !*last;
-                } else {
+                if self.if_stack.is_empty() {
                     return Err(ScriptError::InvalidScript(
                         "OP_ELSE without OP_IF".to_string(),
                     ));
+                }
+                if self.has_explicit_flags()
+                    && self.is_after_genesis()
+                    && self.else_stack.last() == Some(&true)
+                {
+                    return Err(ScriptError::InvalidScript(
+                        "OP_ELSE may only be used once for each OP_IF or OP_NOTIF after Genesis."
+                            .to_string(),
+                    ));
+                }
+                if let Some(e) = self.else_stack.last_mut() {
+                    *e = true;
+                }
+                if let Some(last) = self.if_stack.last_mut() {
+                    *last = !*last;
                 }
             }
 
@@ -109,6 +132,7 @@ impl Spend {
                         "OP_ENDIF without OP_IF".to_string(),
                     ));
                 }
+                self.else_stack.pop();
             }
 
             Op::OpVerify => {
@@ -119,23 +143,14 @@ impl Spend {
             }
 
             Op::OpReturn => {
-                // Post-Genesis BSV semantics. With no open OP_IF, OP_RETURN
-                // is a successful early termination — jump to end-of-script
-                // and let the caller inspect the stack. With an open OP_IF,
-                // termination is deferred until the matching OP_ENDIF: until
-                // then, only structural ops execute (the
-                // `returning_from_conditional` gate in `step()` handles this).
-                //
-                // Matches ts-sdk Spend.ts:902-913 and go-sdk
-                // operations.go:583-598.
-                //
-                // TODO(divergence vs ts-sdk Spend.ts:903-905): TS errors with
-                // "OP_RETURN is invalid before Genesis" when
-                // `hasExplicitFlags() && !isAfterGenesis()`. Rust matches
-                // go-sdk's post-Genesis-only behavior and assumes Genesis is
-                // active (true for all live BSV networks since 2020-02-04).
-                // Add explicit_flags / is_after_genesis plumbing if pre-Genesis
-                // conformance vectors are ever needed.
+                if self.has_explicit_flags() && !self.is_after_genesis() {
+                    return Err(ScriptError::InvalidScript(
+                        "OP_RETURN is invalid before Genesis.".to_string(),
+                    ));
+                }
+                // Post-Genesis BSV semantics: with no open OP_IF, OP_RETURN is a
+                // successful early termination; with an open OP_IF, defer until the
+                // matching OP_ENDIF closes the last open conditional.
                 if !self.if_stack.is_empty() {
                     self.returning_from_conditional = true;
                     return Ok(());
@@ -258,8 +273,7 @@ impl Spend {
 
             Op::OpPick => {
                 let n_bytes = self.pop_stack()?;
-                let n = BigNumber::from_script_num(&n_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let n = self.read_script_number(&n_bytes)?;
                 let n_val = match Self::stack_index(&n, self.stack.len()) {
                     Some(i) => i as isize,
                     None => {
@@ -274,8 +288,7 @@ impl Spend {
 
             Op::OpRoll => {
                 let n_bytes = self.pop_stack()?;
-                let n = BigNumber::from_script_num(&n_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let n = self.read_script_number(&n_bytes)?;
                 let len = self.stack.len();
                 let n_val = match Self::stack_index(&n, len) {
                     Some(i) => i,
@@ -323,6 +336,13 @@ impl Spend {
                     .len()
                     .checked_add(b.len())
                     .ok_or(ScriptError::MemoryLimitExceeded)?;
+                if let Some(max) = self.max_push_size() {
+                    if new_len > max {
+                        return Err(ScriptError::InvalidScript(format!(
+                            "It's not currently possible to push data larger than {max} bytes."
+                        )));
+                    }
+                }
                 self.ensure_stack_mem(new_len)?;
                 let mut result = a;
                 result.extend_from_slice(&b);
@@ -331,11 +351,14 @@ impl Spend {
 
             Op::OpSplit => {
                 let n_bytes = self.pop_stack()?;
-                let n = BigNumber::from_script_num(&n_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let n = self.read_script_number(&n_bytes)?;
                 let data = self.pop_stack()?;
                 let pos = match n.to_number() {
-                    Some(p) if !n.is_neg() && (p as u64) <= data.len() as u64 => p as usize,
+                    Some(p)
+                        if !n.is_neg() && p <= 0x7fff_ffff && (p as u64) <= data.len() as u64 =>
+                    {
+                        p as usize
+                    }
                     _ => usize::MAX,
                 };
                 if pos > data.len() {
@@ -351,8 +374,7 @@ impl Spend {
 
             Op::OpNum2Bin => {
                 let size_bytes = self.pop_stack()?;
-                let size = BigNumber::from_script_num(&size_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let size = self.read_script_number(&size_bytes)?;
                 // A negative or oversized size is refused (ts-sdk: "not currently possible to push ...").
                 let size_val = match size.to_number() {
                     Some(v)
@@ -368,6 +390,13 @@ impl Spend {
                         ))
                     }
                 };
+                if let Some(max) = self.max_push_size() {
+                    if size_val > max {
+                        return Err(ScriptError::InvalidScript(format!(
+                            "It's not currently possible to push data larger than {max} bytes."
+                        )));
+                    }
+                }
                 let num_bytes = self.pop_stack()?;
                 self.ensure_stack_mem(size_val)?;
                 let num = BigNumber::from_script_num(&num_bytes, false, None)
@@ -490,8 +519,7 @@ impl Spend {
 
             Op::OpNot => {
                 let val = self.pop_stack()?;
-                let num = BigNumber::from_script_num(&val, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let num = self.read_script_number(&val)?;
                 let result = if num.is_zero() {
                     BigNumber::from_number(1)
                 } else {
@@ -502,8 +530,7 @@ impl Spend {
 
             Op::Op0NotEqual => {
                 let val = self.pop_stack()?;
-                let num = BigNumber::from_script_num(&val, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let num = self.read_script_number(&val)?;
                 let result = if num.is_zero() {
                     BigNumber::from_number(0)
                 } else {
@@ -527,10 +554,8 @@ impl Spend {
             Op::OpDiv => {
                 let b_bytes = self.pop_stack()?;
                 let a_bytes = self.pop_stack()?;
-                let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let b = BigNumber::from_script_num(&b_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let a = self.read_script_number(&a_bytes)?;
+                let b = self.read_script_number(&b_bytes)?;
                 if b.is_zero() {
                     return Err(ScriptError::DivisionByZero);
                 }
@@ -543,26 +568,25 @@ impl Spend {
             Op::OpMod => {
                 let b_bytes = self.pop_stack()?;
                 let a_bytes = self.pop_stack()?;
-                let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let b = BigNumber::from_script_num(&b_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let a = self.read_script_number(&a_bytes)?;
+                let b = self.read_script_number(&b_bytes)?;
                 if b.is_zero() {
                     return Err(ScriptError::DivisionByZero);
                 }
-                let (_, result) = a
+                let (_, mut result) = a
                     .div_mod(&b)
                     .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                if a.is_negative() && !result.is_zero() {
+                    result = result.neg();
+                }
                 self.push_stack(result.to_script_num())?;
             }
 
             Op::OpBoolAnd => {
                 let b_bytes = self.pop_stack()?;
                 let a_bytes = self.pop_stack()?;
-                let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let b = BigNumber::from_script_num(&b_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let a = self.read_script_number(&a_bytes)?;
+                let b = self.read_script_number(&b_bytes)?;
                 let result = if !a.is_zero() && !b.is_zero() {
                     BigNumber::from_number(1)
                 } else {
@@ -574,10 +598,8 @@ impl Spend {
             Op::OpBoolOr => {
                 let b_bytes = self.pop_stack()?;
                 let a_bytes = self.pop_stack()?;
-                let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let b = BigNumber::from_script_num(&b_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let a = self.read_script_number(&a_bytes)?;
+                let b = self.read_script_number(&b_bytes)?;
                 let result = if !a.is_zero() || !b.is_zero() {
                     BigNumber::from_number(1)
                 } else {
@@ -593,10 +615,8 @@ impl Spend {
             Op::OpNumEqualVerify => {
                 let b_bytes = self.pop_stack()?;
                 let a_bytes = self.pop_stack()?;
-                let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let b = BigNumber::from_script_num(&b_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let a = self.read_script_number(&a_bytes)?;
+                let b = self.read_script_number(&b_bytes)?;
                 if a.cmp(&b) != 0 {
                     return Err(ScriptError::NumEqualVerifyFailed);
                 }
@@ -634,12 +654,9 @@ impl Spend {
                 let max_bytes = self.pop_stack()?;
                 let min_bytes = self.pop_stack()?;
                 let x_bytes = self.pop_stack()?;
-                let x = BigNumber::from_script_num(&x_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let min = BigNumber::from_script_num(&min_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let max = BigNumber::from_script_num(&max_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let x = self.read_script_number(&x_bytes)?;
+                let min = self.read_script_number(&min_bytes)?;
+                let max = self.read_script_number(&max_bytes)?;
                 let result = x.cmp(&min) >= 0 && x.cmp(&max) < 0;
                 self.push_stack(Self::bool_to_stack(result))?;
             }
@@ -648,8 +665,7 @@ impl Spend {
             Op::OpLShift => {
                 let n_bytes = self.pop_stack()?;
                 let data = self.pop_stack()?;
-                let n = BigNumber::from_script_num(&n_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let n = self.read_script_number(&n_bytes)?;
                 if n.is_neg() {
                     return Err(ScriptError::InvalidStackOperation(
                         "OP_LSHIFT requires the top item on the stack not to be negative."
@@ -669,8 +685,7 @@ impl Spend {
             Op::OpRShift => {
                 let n_bytes = self.pop_stack()?;
                 let data = self.pop_stack()?;
-                let n = BigNumber::from_script_num(&n_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let n = self.read_script_number(&n_bytes)?;
                 if n.is_neg() {
                     return Err(ScriptError::InvalidStackOperation(
                         "OP_RSHIFT requires the top item on the stack not to be negative."
@@ -796,11 +811,16 @@ impl Spend {
             Op::OpLShiftNum => {
                 let n_bytes = self.pop_stack()?;
                 let a_bytes = self.pop_stack()?;
-                let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let n = BigNumber::from_script_num(&n_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let n = self.read_script_number(&n_bytes)?;
                 let shift = Self::shift_count(&n, "OP_LSHIFTNUM")?;
+                let a = self.read_script_number(&a_bytes)?;
+                if let Some(max_bytes) = self.script_num_max_size() {
+                    if !a.is_zero() && shift >= max_bytes.saturating_mul(8) {
+                        return Err(ScriptError::InvalidScript(
+                            "script number overflow".to_string(),
+                        ));
+                    }
+                }
                 // A non-zero value shifted past the memory limit cannot be held: refuse it before allocating it
                 // (ts-sdk's BigInt fails the same way; the stack's memory limit would refuse the result anyway).
                 if !a.is_zero()
@@ -812,17 +832,23 @@ impl Spend {
                 if !result.is_zero() {
                     result.iushln(shift);
                 }
-                self.push_stack(result.to_script_num())?;
+                let result_bytes = result.to_script_num();
+                if let Some(max_bytes) = self.script_num_max_size() {
+                    if result_bytes.len() > max_bytes {
+                        return Err(ScriptError::InvalidScript(
+                            "script number overflow".to_string(),
+                        ));
+                    }
+                }
+                self.push_stack(result_bytes)?;
             }
 
             Op::OpRShiftNum => {
                 let n_bytes = self.pop_stack()?;
                 let a_bytes = self.pop_stack()?;
-                let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-                let n = BigNumber::from_script_num(&n_bytes, !self.is_relaxed(), None)
-                    .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+                let n = self.read_script_number(&n_bytes)?;
                 let shift = Self::shift_count(&n, "OP_RSHIFTNUM")?;
+                let a = self.read_script_number(&a_bytes)?;
                 let mut result = a;
                 if shift >= result.bit_length() {
                     result = BigNumber::from_number(0);
@@ -855,10 +881,91 @@ impl Spend {
         Ok(())
     }
 
-    // -- Arithmetic helpers ---------------------------------------------------
+    // -- Script number & locktime helpers -------------------------------------
 
-    /// ts-sdk `Spend` #checkSignatureEncoding without explicit flags: an empty signature passes; otherwise strict
-    /// DER, a defined hash type, SIGHASH_FORKID required, the Chronicle bit only after Chronicle, and low S when not relaxed.
+    /// Decode a script number enforcing minimal-data and era max-length rules.
+    fn read_script_number(&self, bytes: &[u8]) -> Result<BigNumber, ScriptError> {
+        BigNumber::from_script_num(
+            bytes,
+            self.should_enforce_minimal_data(),
+            self.script_num_max_size(),
+        )
+        .map_err(|e| ScriptError::InvalidScript(e.to_string()))
+    }
+
+    /// BIP65 OP_CHECKLOCKTIMEVERIFY (pre-Genesis when CHECKLOCKTIMEVERIFY flag is active).
+    fn verify_check_locktime(&self) -> Result<(), ScriptError> {
+        if !self.has_flag("CHECKLOCKTIMEVERIFY") || self.is_after_genesis() {
+            return Ok(());
+        }
+        const LOCKTIME_THRESHOLD: i64 = 500_000_000;
+        let top = self.stack_top(0)?;
+        let n = BigNumber::from_script_num(top, self.should_enforce_minimal_data(), Some(5))
+            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+        let required = n
+            .to_number()
+            .ok_or_else(|| ScriptError::InvalidScript("Lock time out of range.".to_string()))?;
+        if required < 0 {
+            return Err(ScriptError::InvalidScript(
+                "Negative lock time.".to_string(),
+            ));
+        }
+        let required_is_height = required < LOCKTIME_THRESHOLD;
+        let tx_is_height = (self.transaction_lock_time as i64) < LOCKTIME_THRESHOLD;
+        if required_is_height != tx_is_height
+            || required > self.transaction_lock_time as i64
+            || self.transaction_sequence == 0xffff_ffff
+        {
+            return Err(ScriptError::InvalidScript(
+                "OP_CHECKLOCKTIMEVERIFY lock time is unsatisfied.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// BIP112 OP_CHECKSEQUENCEVERIFY (pre-Genesis when CHECKSEQUENCEVERIFY flag is active).
+    fn verify_check_sequence(&self) -> Result<(), ScriptError> {
+        if !self.has_flag("CHECKSEQUENCEVERIFY") || self.is_after_genesis() {
+            return Ok(());
+        }
+        const SEQUENCE_LOCKTIME_DISABLE_FLAG: i64 = 1 << 31;
+        const SEQUENCE_LOCKTIME_TYPE_FLAG: i64 = 1 << 22;
+        const SEQUENCE_LOCKTIME_MASK: i64 = 0x0000_ffff;
+
+        let top = self.stack_top(0)?;
+        let n = BigNumber::from_script_num(top, self.should_enforce_minimal_data(), Some(5))
+            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+        let sequence_lock = n
+            .to_number()
+            .ok_or_else(|| ScriptError::InvalidScript("Sequence lock out of range.".to_string()))?;
+        if sequence_lock < 0 {
+            return Err(ScriptError::InvalidScript(
+                "OP_CHECKSEQUENCEVERIFY requires a non-negative lock time.".to_string(),
+            ));
+        }
+        if (sequence_lock & SEQUENCE_LOCKTIME_DISABLE_FLAG) != 0 {
+            return Ok(());
+        }
+        let sequence = self.transaction_sequence as i64;
+        let mask = SEQUENCE_LOCKTIME_TYPE_FLAG | SEQUENCE_LOCKTIME_MASK;
+        let required = sequence_lock & mask;
+        let actual = sequence & mask;
+        if self.transaction_version < 2
+            || (sequence & SEQUENCE_LOCKTIME_DISABLE_FLAG) != 0
+            || (required & SEQUENCE_LOCKTIME_TYPE_FLAG) != (actual & SEQUENCE_LOCKTIME_TYPE_FLAG)
+            || required > actual
+        {
+            return Err(ScriptError::InvalidScript(
+                "OP_CHECKSEQUENCEVERIFY lock time is unsatisfied.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    // -- Signature & pubkey encoding helpers ----------------------------------
+
+    /// Enforce signature encoding, hash type, ForkID, Chronicle, and Low-S rules
+    /// matching ts-sdk `Spend` `#checkSignatureEncoding`.
     pub(crate) fn check_signature_encoding(&self, buf: &[u8]) -> Result<(), ScriptError> {
         use crate::primitives::transaction_signature::{
             TransactionSignature, SIGHASH_CHRONICLE, SIGHASH_FORKID,
@@ -866,29 +973,64 @@ impl Spend {
         if buf.is_empty() {
             return Ok(());
         }
+        let enforce_der = self.should_enforce_der_signatures();
         let bad = || ScriptError::InvalidScript("The signature format is invalid.".to_string());
-        if !is_checksig_format(buf) {
+        if enforce_der && !is_checksig_format(buf) {
             return Err(bad());
         }
-        let sig = TransactionSignature::from_checksig_format(buf, false).map_err(|_| bad())?;
-        let scope = buf[buf.len() - 1] as u32;
-        let base = scope & 0x1f;
-        if !(1..=3).contains(&base) {
-            return Err(ScriptError::InvalidScript(
-                "The signature hash type is invalid.".to_string(),
-            ));
+
+        let sig = match TransactionSignature::from_checksig_format(buf, false) {
+            Ok(s) => s,
+            Err(_) => {
+                if enforce_der {
+                    return Err(bad());
+                }
+                return Ok(());
+            }
+        };
+
+        let scope = sig.scope();
+        if self.should_enforce_strict_encoding() {
+            let base = scope & 0x1f;
+            if !(1..=3).contains(&base) {
+                return Err(ScriptError::InvalidScript(
+                    "The signature hash type is invalid.".to_string(),
+                ));
+            }
+            let uses_chronicle = (scope & SIGHASH_CHRONICLE) != 0;
+            let chronicle_enabled = if self.has_explicit_flags() {
+                self.has_flag("CHRONICLE")
+            } else {
+                self.is_after_chronicle()
+            };
+            if uses_chronicle && !chronicle_enabled {
+                return Err(ScriptError::InvalidScript(
+                    "The signature hash type is invalid before Chronicle.".to_string(),
+                ));
+            }
         }
-        if scope & SIGHASH_CHRONICLE != 0 && !self.is_relaxed() {
-            return Err(ScriptError::InvalidScript(
-                "The signature hash type is invalid before Chronicle.".to_string(),
-            ));
+
+        let has_forkid = (scope & SIGHASH_FORKID) != 0;
+        if !self.has_explicit_flags() {
+            if !has_forkid {
+                return Err(ScriptError::InvalidScript(
+                    "The signature must use SIGHASH_FORKID.".to_string(),
+                ));
+            }
+        } else if self.should_enforce_strict_encoding() {
+            if self.has_flag("SIGHASH_FORKID") && !has_forkid {
+                return Err(ScriptError::InvalidScript(
+                    "The signature must use SIGHASH_FORKID.".to_string(),
+                ));
+            }
+            if !self.has_flag("SIGHASH_FORKID") && !self.is_after_genesis() && has_forkid {
+                return Err(ScriptError::InvalidScript(
+                    "The signature must not use SIGHASH_FORKID.".to_string(),
+                ));
+            }
         }
-        if scope & SIGHASH_FORKID == 0 {
-            return Err(ScriptError::InvalidScript(
-                "The signature must use SIGHASH_FORKID.".to_string(),
-            ));
-        }
-        if !self.is_relaxed() && !sig.has_low_s() {
+
+        if self.should_enforce_low_s() && !sig.has_low_s() {
             return Err(ScriptError::InvalidScript(
                 "The signature must have a low S value.".to_string(),
             ));
@@ -896,8 +1038,29 @@ impl Spend {
         Ok(())
     }
 
-    /// ts-sdk `Spend` #checkPublicKeyEncoding (strict encoding, on without explicit flags).
+    /// Parse a checksig-format signature, falling back to lax DER when
+    /// `should_enforce_der_signatures()` is false (matching ts-sdk `Spend` `#parseChecksigSignature`).
+    fn parse_checksig_signature(
+        &self,
+        buf: &[u8],
+    ) -> Result<crate::primitives::transaction_signature::TransactionSignature, ScriptError> {
+        use crate::primitives::transaction_signature::TransactionSignature;
+        if let Ok(sig) = TransactionSignature::from_checksig_format(buf, false) {
+            return Ok(sig);
+        }
+        if self.should_enforce_der_signatures() {
+            return Err(ScriptError::InvalidScript(
+                "The signature format is invalid.".to_string(),
+            ));
+        }
+        parse_lax_checksig_signature(buf)
+    }
+
+    /// ts-sdk `Spend` `#checkPublicKeyEncoding`.
     pub(crate) fn check_public_key_encoding(&self, buf: &[u8]) -> Result<(), ScriptError> {
+        if !self.should_enforce_strict_encoding() {
+            return Ok(());
+        }
         let err = |m: &str| Err(ScriptError::InvalidScript(m.to_string()));
         if buf.is_empty() {
             return err("Public key is empty.");
@@ -932,21 +1095,52 @@ impl Spend {
         }
     }
 
-    /// A splice operand (OP_SUBSTR / OP_LEFT / OP_RIGHT), as ts-sdk `Spend` reads it: a script number (minimally
-    /// encoded when not relaxed); more than 8 bytes reads the first 8 as a two's-complement i64; clamped to the
-    /// 32-bit range.
+    /// A splice operand (OP_SUBSTR / OP_LEFT / OP_RIGHT), following bitcoin-sv v1.2.3
+    /// checked int64 `CScriptNum` deserialization (Spend.ts `#readSpliceOperand`):
+    /// 1. era `script_num_max_size` check
+    /// 2. minimal-encoding check (when enforced)
+    /// 3. max 9 bytes check (before decoding)
+    /// 4. exact sign-magnitude LE range check against `[i64::MIN, i64::MAX]`
+    /// 5. saturate to `[i32::MIN, i32::MAX]`.
     fn splice_operand(&mut self) -> Result<i64, ScriptError> {
         let b = self.pop_stack()?;
-        let n = BigNumber::from_script_num(&b, !self.is_relaxed(), None)
-            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-        let v: i64 = if b.len() > 8 {
-            let mut a = [0u8; 8];
-            a.copy_from_slice(&b[..8]);
-            i64::from_le_bytes(a)
+        if let Some(max_size) = self.script_num_max_size() {
+            if b.len() > max_size {
+                return Err(ScriptError::InvalidScript(
+                    "script number overflow".to_string(),
+                ));
+            }
+        }
+        if self.should_enforce_minimal_data() {
+            BigNumber::from_script_num(&b, true, None)
+                .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+        }
+        if b.len() > 9 {
+            return Err(ScriptError::InvalidScript(
+                "script number overflow".to_string(),
+            ));
+        }
+        let value: i128 = if b.is_empty() {
+            0
         } else {
-            n.to_number().unwrap_or(0)
+            let neg = (b[b.len() - 1] & 0x80) != 0;
+            let mut mag: u128 = 0;
+            for (i, &byte) in b.iter().enumerate() {
+                let effective = if i == b.len() - 1 { byte & 0x7f } else { byte };
+                mag |= (effective as u128) << (8 * i);
+            }
+            if neg {
+                -(mag as i128)
+            } else {
+                mag as i128
+            }
         };
-        Ok(v.clamp(-0x8000_0000, 0x7fff_ffff))
+        if value < i64::MIN as i128 || value > i64::MAX as i128 {
+            return Err(ScriptError::InvalidScript(
+                "script number overflow".to_string(),
+            ));
+        }
+        Ok((value as i64).clamp(-0x8000_0000, 0x7fff_ffff))
     }
 
     /// The bit count of OP_LSHIFTNUM / OP_RSHIFTNUM, as ts-sdk `Spend` checks it: not negative, at most INT_MAX.
@@ -970,8 +1164,7 @@ impl Spend {
         F: FnOnce(BigNumber) -> BigNumber,
     {
         let a_bytes = self.pop_stack()?;
-        let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+        let a = self.read_script_number(&a_bytes)?;
         let result = f(a);
         self.push_stack(result.to_script_num())?;
         Ok(())
@@ -984,10 +1177,8 @@ impl Spend {
     {
         let b_bytes = self.pop_stack()?;
         let a_bytes = self.pop_stack()?;
-        let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-        let b = BigNumber::from_script_num(&b_bytes, !self.is_relaxed(), None)
-            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+        let a = self.read_script_number(&a_bytes)?;
+        let b = self.read_script_number(&b_bytes)?;
         let result = f(a, b);
         self.push_stack(result.to_script_num())?;
         Ok(())
@@ -1000,10 +1191,8 @@ impl Spend {
     {
         let b_bytes = self.pop_stack()?;
         let a_bytes = self.pop_stack()?;
-        let a = BigNumber::from_script_num(&a_bytes, !self.is_relaxed(), None)
-            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-        let b = BigNumber::from_script_num(&b_bytes, !self.is_relaxed(), None)
-            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+        let a = self.read_script_number(&a_bytes)?;
+        let b = self.read_script_number(&b_bytes)?;
         let result = f(&a, &b);
         self.push_stack(Self::bool_to_stack(result))?;
         Ok(())
@@ -1015,51 +1204,46 @@ impl Spend {
     fn op_checksig(&mut self) -> Result<(), ScriptError> {
         use crate::primitives::ecdsa::ecdsa_verify;
         use crate::primitives::point::Point;
-        use crate::primitives::transaction_signature::TransactionSignature;
+        use crate::primitives::transaction_signature::SIGHASH_FORKID;
+        use crate::script::script::Script;
 
         let pubkey_bytes = self.pop_stack()?;
         let sig_bytes = self.pop_stack()?;
         self.check_signature_encoding(&sig_bytes)?;
         self.check_public_key_encoding(&pubkey_bytes)?;
 
-        if sig_bytes.is_empty() {
-            // Empty signature always fails
-            self.push_stack(Self::bool_to_stack(false))?;
-            return Ok(());
-        }
-
-        // Parse the complete checksig value (DER signature + sighash byte).
-        let transaction_signature =
-            match TransactionSignature::from_checksig_format(&sig_bytes, false) {
-                Ok(signature) => signature,
-                Err(_) => {
-                    self.push_stack(Self::bool_to_stack(false))?;
-                    return Ok(());
+        let valid = if sig_bytes.is_empty() {
+            false
+        } else if let Ok(transaction_signature) = self.parse_checksig_signature(&sig_bytes) {
+            if let Ok(pubkey) = Point::from_der(&pubkey_bytes) {
+                let mut sub_script = self.get_subscript(true);
+                if (transaction_signature.scope() & SIGHASH_FORKID) == 0
+                    || !self.sighash_forkid_enabled()
+                {
+                    let mut sig_script = Script::new();
+                    if sig_script.write_bin(&sig_bytes).is_ok() {
+                        sub_script = sub_script.find_and_delete_owned(&sig_script);
+                    }
                 }
-            };
-
-        // In non-relaxed mode, require low-S
-        if !self.is_relaxed() && !transaction_signature.has_low_s() {
-            self.push_stack(Self::bool_to_stack(false))?;
-            return Ok(());
-        }
-
-        // Parse public key
-        let pubkey = match Point::from_der(&pubkey_bytes) {
-            Ok(p) => p,
-            Err(_) => {
-                self.push_stack(Self::bool_to_stack(false))?;
-                return Ok(());
+                let sighash = self.compute_sighash(&sub_script, transaction_signature.scope());
+                ecdsa_verify(&sighash, transaction_signature.signature(), &pubkey).unwrap_or(false)
+            } else {
+                false
             }
+        } else {
+            false
         };
 
-        // Compute sighash (BIP-143 or OTDA when CHRONICLE / !FORKID)
-        let sub_script = self.get_subscript(true);
-        let sighash = self.compute_sighash(&sub_script, transaction_signature.scope());
+        if !valid
+            && self.has_flag("NULLFAIL")
+            && self.enforce_non_malleability()
+            && !sig_bytes.is_empty()
+        {
+            return Err(ScriptError::InvalidScript(
+                "OP_CHECKSIG requires failing signatures to be empty.".to_string(),
+            ));
+        }
 
-        // Verify
-        let valid =
-            ecdsa_verify(&sighash, transaction_signature.signature(), &pubkey).unwrap_or(false);
         self.push_stack(Self::bool_to_stack(valid))?;
         Ok(())
     }
@@ -1068,20 +1252,23 @@ impl Spend {
     fn op_checkmultisig(&mut self) -> Result<(), ScriptError> {
         use crate::primitives::ecdsa::ecdsa_verify;
         use crate::primitives::point::Point;
-        use crate::primitives::transaction_signature::TransactionSignature;
+        use crate::primitives::transaction_signature::SIGHASH_FORKID;
+        use crate::script::script::Script;
 
         // Pop n (number of public keys)
         let n_bytes = self.pop_stack()?;
-        let n = BigNumber::from_script_num(&n_bytes, !self.is_relaxed(), None)
-            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
-        // The whole number is range-checked (a count wider than an i64 is out of range, not 0). As in ts-sdk Spend,
-        // the limit is INT_MAX, and the stack must hold the keys before anything is allocated for them.
+        let n = self.read_script_number(&n_bytes)?;
+        let key_limit: i64 = if self.has_explicit_flags() && !self.is_after_genesis() {
+            20
+        } else {
+            0x7fff_ffff
+        };
         let n_val = match n.to_number() {
-            Some(v) if !n.is_neg() && v <= 0x7fff_ffff => v as usize,
+            Some(v) if !n.is_neg() && v <= key_limit => v as usize,
             _ => {
-                return Err(ScriptError::InvalidScript(
-                    "OP_CHECKMULTISIG requires a key count between 0 and 2147483647.".to_string(),
-                ))
+                return Err(ScriptError::InvalidScript(format!(
+                    "OP_CHECKMULTISIG requires a key count between 0 and {key_limit}."
+                )))
             }
         };
         if self.stack.len() < n_val {
@@ -1098,8 +1285,7 @@ impl Spend {
 
         // Pop m (number of signatures required)
         let m_bytes = self.pop_stack()?;
-        let m = BigNumber::from_script_num(&m_bytes, !self.is_relaxed(), None)
-            .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
+        let m = self.read_script_number(&m_bytes)?;
         let m_val = match m.to_number() {
             Some(v) if !m.is_neg() && v <= n_val as i64 => v as usize,
             _ => usize::MAX,
@@ -1111,22 +1297,37 @@ impl Spend {
             ));
         }
 
+        // Require m signatures + 1 dummy element on the stack before verification.
+        if self.stack.len() < m_val + 1 {
+            return Err(ScriptError::StackUnderflow);
+        }
+
         // Pop m signatures
         let mut signatures = Vec::with_capacity(m_val);
         for _ in 0..m_val {
             signatures.push(self.pop_stack()?);
         }
 
-        // Pop the dummy element (BIP 147: NULLDUMMY)
+        // Pop the dummy element (checked for NULLDUMMY after signature verification + NULLFAIL)
         let dummy = self.pop_stack()?;
-        if !self.is_relaxed() && !dummy.is_empty() {
-            return Err(ScriptError::NullDummyViolation);
+
+        // Prepare subscript and strip legacy (non-FORKID) signatures via findAndDelete
+        let mut sub_script = self.get_subscript(false);
+        let mut has_non_empty_sig = false;
+        for sig_bytes in &signatures {
+            if !sig_bytes.is_empty() {
+                has_non_empty_sig = true;
+            }
+            let last_byte = sig_bytes.last().copied().unwrap_or(0) as u32;
+            if (last_byte & SIGHASH_FORKID) == 0 || !self.sighash_forkid_enabled() {
+                let mut sig_script = Script::new();
+                if sig_script.write_bin(sig_bytes).is_ok() {
+                    sub_script = sub_script.find_and_delete_owned(&sig_script);
+                }
+            }
         }
 
         // Verify m signatures against n pubkeys in order (matches ts-sdk Spend.ts:1817-1858).
-        // Empty signatures are NOT treated as valid: they pass encoding checks, fail verification,
-        // do not advance sig_idx, and consume pubkeys until insufficient keys remain.
-        let sub_script = self.get_subscript(false);
         let mut pk_idx = 0;
         let mut sig_idx = 0;
         let mut success = true;
@@ -1140,20 +1341,12 @@ impl Spend {
 
             let mut ok = false;
             if !sig_bytes.is_empty() {
-                if let Ok(transaction_signature) =
-                    TransactionSignature::from_checksig_format(sig_bytes, false)
-                {
-                    if self.is_relaxed() || transaction_signature.has_low_s() {
-                        if let Ok(pubkey) = Point::from_der(pk_bytes) {
-                            let sighash =
-                                self.compute_sighash(&sub_script, transaction_signature.scope());
-                            ok = ecdsa_verify(
-                                &sighash,
-                                transaction_signature.signature(),
-                                &pubkey,
-                            )
+                if let Ok(transaction_signature) = self.parse_checksig_signature(sig_bytes) {
+                    if let Ok(pubkey) = Point::from_der(pk_bytes) {
+                        let sighash =
+                            self.compute_sighash(&sub_script, transaction_signature.scope());
+                        ok = ecdsa_verify(&sighash, transaction_signature.signature(), &pubkey)
                             .unwrap_or(false);
-                        }
                     }
                 }
             }
@@ -1172,6 +1365,20 @@ impl Spend {
 
         if sig_idx < m_val {
             success = false;
+        }
+
+        if !success
+            && self.has_flag("NULLFAIL")
+            && self.enforce_non_malleability()
+            && has_non_empty_sig
+        {
+            return Err(ScriptError::InvalidScript(
+                "OP_CHECKMULTISIG requires failing signatures to be empty.".to_string(),
+            ));
+        }
+
+        if self.should_enforce_null_dummy() && !dummy.is_empty() {
+            return Err(ScriptError::NullDummyViolation);
         }
 
         self.push_stack(Self::bool_to_stack(success))?;
@@ -1229,7 +1436,7 @@ impl Spend {
 
         let has_forkid = (sighash_type & SIGHASH_FORKID) != 0;
         let has_chronicle = (sighash_type & SIGHASH_CHRONICLE) != 0;
-        let uses_otda = !has_forkid || has_chronicle;
+        let uses_otda = !self.sighash_forkid_enabled() || !has_forkid || has_chronicle;
 
         if uses_otda
             && (sighash_type & 0x1f) == SIGHASH_SINGLE
@@ -1242,19 +1449,21 @@ impl Spend {
             return one;
         }
 
-        let preimage = self.sighash_preimage(sub_script, sighash_type);
+        let preimage = self.sighash_preimage(sub_script, sighash_type, false);
         hash256(&preimage)
     }
 
     /// Compute the sighash preimage for `sub_script` and `sighash_type`.
     ///
-    /// Uses BIP-143 when `SIGHASH_FORKID` is set and `SIGHASH_CHRONICLE` is not set;
-    /// otherwise uses the original Bitcoin transaction digest algorithm (OTDA), matching
-    /// ts-sdk `TransactionSignature.formatBytes` and go-sdk `CalcInputPreimage`.
-    pub(crate) fn sighash_preimage(
+    /// Uses BIP-143 when `SIGHASH_FORKID` is enabled and set and `SIGHASH_CHRONICLE`
+    /// is not active (or `ignore_chronicle` is true); otherwise uses the original
+    /// Bitcoin transaction digest algorithm (OTDA), matching ts-sdk
+    /// `TransactionSignature.formatBytes` and go-sdk `CalcInputPreimage`.
+    pub fn sighash_preimage(
         &self,
         sub_script: &crate::script::script::Script,
         sighash_type: u32,
+        ignore_chronicle: bool,
     ) -> Vec<u8> {
         use crate::primitives::transaction_signature::{SIGHASH_CHRONICLE, SIGHASH_FORKID};
 
@@ -1274,8 +1483,8 @@ impl Spend {
         );
 
         let has_forkid = (sighash_type & SIGHASH_FORKID) != 0;
-        let has_chronicle = (sighash_type & SIGHASH_CHRONICLE) != 0;
-        if has_forkid && !has_chronicle {
+        let has_chronicle = !ignore_chronicle && (sighash_type & SIGHASH_CHRONICLE) != 0;
+        if self.sighash_forkid_enabled() && has_forkid && !has_chronicle {
             self.sighash_preimage_bip143(sub_script, sighash_type)
         } else {
             self.sighash_preimage_otda(sub_script, sighash_type)
@@ -1387,7 +1596,7 @@ impl Spend {
 
     /// Original Bitcoin Transaction Digest Algorithm (OTDA) preimage, used for
     /// `SIGHASH_CHRONICLE` and legacy non-FORKID signatures (matches ts-sdk `formatOTDA`).
-    fn sighash_preimage_otda(
+    pub fn sighash_preimage_otda(
         &self,
         sub_script: &crate::script::script::Script,
         sighash_type: u32,
@@ -1512,9 +1721,12 @@ pub(crate) fn original_script_code(script: &crate::script::script::Script) -> (V
             if source.len() - pos < 4 {
                 break;
             }
-            let len =
-                u32::from_le_bytes([source[pos], source[pos + 1], source[pos + 2], source[pos + 3]])
-                    as usize;
+            let len = u32::from_le_bytes([
+                source[pos],
+                source[pos + 1],
+                source[pos + 2],
+                source[pos + 3],
+            ]) as usize;
             (len, pos + 4)
         } else {
             (0usize, pos)
@@ -1636,4 +1848,83 @@ fn is_checksig_format(buf: &[u8]) -> bool {
         return false;
     }
     r_len + s_len + 7 == buf.len()
+}
+
+fn read_lax_der_length(buf: &[u8], pos: &mut usize) -> Result<usize, ScriptError> {
+    let first = *buf
+        .get(*pos)
+        .ok_or_else(|| ScriptError::InvalidScript("Invalid DER length".to_string()))?;
+    *pos += 1;
+    if (first & 0x80) == 0 {
+        return Ok(first as usize);
+    }
+    let length_bytes = (first & 0x7f) as usize;
+    if length_bytes == 0 || *pos + length_bytes > buf.len() {
+        return Err(ScriptError::InvalidScript("Invalid DER length".to_string()));
+    }
+    let mut length: usize = 0;
+    for _ in 0..length_bytes {
+        length = length
+            .checked_shl(8)
+            .ok_or_else(|| ScriptError::InvalidScript("Invalid DER length".to_string()))?
+            | (buf[*pos] as usize);
+        *pos += 1;
+    }
+    Ok(length)
+}
+
+fn parse_lax_der_integer(
+    buf: &[u8],
+    pos: &mut usize,
+    seq_end: usize,
+) -> Result<BigNumber, ScriptError> {
+    use crate::primitives::big_number::Endian;
+
+    if *pos >= seq_end || buf[*pos] != 0x02 {
+        return Err(ScriptError::InvalidScript(
+            "Invalid DER integer".to_string(),
+        ));
+    }
+    *pos += 1;
+    let len = read_lax_der_length(buf, pos)?;
+    if *pos + len > seq_end {
+        return Err(ScriptError::InvalidScript(
+            "Invalid DER integer length".to_string(),
+        ));
+    }
+    let mut slice = &buf[*pos..*pos + len];
+    *pos += len;
+    while slice.len() > 1 && slice[0] == 0 {
+        slice = &slice[1..];
+    }
+    if slice.is_empty() {
+        return Ok(BigNumber::zero());
+    }
+    Ok(BigNumber::from_bytes(slice, Endian::Big))
+}
+
+fn parse_lax_checksig_signature(
+    buf: &[u8],
+) -> Result<crate::primitives::transaction_signature::TransactionSignature, ScriptError> {
+    use crate::primitives::signature::Signature;
+    use crate::primitives::transaction_signature::TransactionSignature;
+
+    if buf.is_empty() {
+        return TransactionSignature::from_checksig_format(buf, false)
+            .map_err(|e| ScriptError::InvalidScript(e.to_string()));
+    }
+    let scope = *buf.last().unwrap() as u32;
+    let der = &buf[..buf.len() - 1];
+    let mut pos = 0usize;
+    if der.first().copied() != Some(0x30) {
+        return Err(ScriptError::InvalidScript(
+            "Signature DER must start with 0x30".to_string(),
+        ));
+    }
+    pos += 1;
+    let seq_len = read_lax_der_length(der, &mut pos)?;
+    let seq_end = pos.saturating_add(seq_len).min(der.len());
+    let r = parse_lax_der_integer(der, &mut pos, seq_end)?;
+    let s = parse_lax_der_integer(der, &mut pos, seq_end)?;
+    Ok(TransactionSignature::new(Signature::new(r, s), scope))
 }

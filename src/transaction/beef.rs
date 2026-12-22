@@ -145,8 +145,9 @@ impl Beef {
         }
 
         // Read transactions
-        let tx_count = usize::try_from(read_varint(reader)?)
-            .map_err(|_| TransactionError::BeefError("transaction count exceeds usize".to_string()))?;
+        let tx_count = usize::try_from(read_varint(reader)?).map_err(|_| {
+            TransactionError::BeefError("transaction count exceeds usize".to_string())
+        })?;
         for _ in 0..tx_count {
             let beef_tx = if version == BEEF_V2 {
                 BeefTx::from_binary_v2(reader)?
@@ -366,7 +367,13 @@ impl Beef {
 
     /// BRC-95 transaction-inclusion check, without header-root validation:
     /// the subject exists, no txid repeats, and every transaction here is
-    /// in the subject's recursive dependency graph.
+    /// reachable from the subject by following the inputs of raw entries
+    /// (proven or not).
+    ///
+    /// Note that [`Beef::to_binary_atomic`] still trims its emitted closure at
+    /// proven entries (minimal BRC-95 output), while `is_atomic` accepts valid
+    /// Atomic BEEFs produced by older/other writers that retain raw ancestors
+    /// behind a proven transaction.
     ///
     /// `txid` defaults to `atomic_txid`; with neither, the answer is false.
     pub fn is_atomic(&self, txid: Option<&str>) -> bool {
@@ -383,9 +390,30 @@ impl Beef {
         let Some(&subject) = txid_to_idx.get(txid) else {
             return false;
         };
-        self.collect_atomic_transactions(subject, &txid_to_idx)
-            .len()
-            == self.txs.len()
+        let mut reachable = HashSet::new();
+        let mut stack = vec![subject];
+        while let Some(i) = stack.pop() {
+            if !reachable.insert(i) {
+                continue;
+            }
+            let btx = &self.txs[i];
+            let Some(ref raw_tx) = btx.tx else {
+                continue;
+            };
+            for input in &raw_tx.inputs {
+                let stxid = match (&input.source_txid, &input.source_transaction) {
+                    (Some(stxid), _) if !stxid.is_empty() => Some(stxid.clone()),
+                    (_, Some(source)) => source.id().ok(),
+                    _ => None,
+                };
+                if let Some(stxid) = stxid {
+                    if let Some(&input_idx) = txid_to_idx.get(stxid.as_str()) {
+                        stack.push(input_idx);
+                    }
+                }
+            }
+        }
+        reachable.len() == self.txs.len()
     }
 
     // ------------------------------------------------------------------

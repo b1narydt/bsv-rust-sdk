@@ -149,7 +149,8 @@ fn dispatch_beef_isvalid(vector: &Vector) -> Result<(), String> {
 
 fn dispatch_beef_v2(vector: &Vector) -> Result<(), String> {
     // Mirrors sdk.ts:561-583.
-    let parsed = parse_beef(vector);
+    let raw = bytes(string(&vector.input, "beef_hex"))?;
+    let parsed = Beef::from_binary_strict(&raw).map_err(|error| error.to_string());
     let got_parse = parsed.is_ok();
     let want_parse = bool_value(&vector.expected, "parse_succeeds");
     ensure(got_parse == want_parse, || {
@@ -244,7 +245,9 @@ fn tx_of_exact_size(target_size: usize) -> Result<Transaction, String> {
     //   version(4) + vin_count(1) + vout_count(1) + satoshis(8) + script_varint(v) + script_len + locktime(4)
     //   = 18 + v + script_len
     if target_size < 19 {
-        return Err(format!("cannot construct 1-output tx of size {target_size}"));
+        return Err(format!(
+            "cannot construct 1-output tx of size {target_size}"
+        ));
     }
     let rem = target_size - 18;
     let script_len = if rem <= 0xfd {

@@ -274,6 +274,47 @@ impl Script {
         self
     }
 
+    /// Append a BigNumber using minimal Bitcoin script number encoding
+    /// (`OP_0`, `OP_1NEGATE`, `OP_1..=OP_16`, or pushdata). Matches TS `Script.writeBn`.
+    pub fn write_bn(
+        &mut self,
+        bn: &crate::primitives::big_number::BigNumber,
+    ) -> Result<&mut Self, ScriptError> {
+        if bn.is_zero() {
+            self.write_op_code(Op::Op0);
+        } else if let Some(v) = bn.to_number() {
+            if v == -1 {
+                self.write_op_code(Op::Op1Negate);
+            } else if (1..=16).contains(&v) {
+                self.write_op_code(Op::from(0x50 + v as u8));
+            } else {
+                self.write_bin(&bn.to_script_num())?;
+            }
+        } else {
+            self.write_bin(&bn.to_script_num())?;
+        }
+        Ok(self)
+    }
+
+    /// Append all chunks from `other` onto this script. Matches TS `Script.writeScript`.
+    pub fn write_script(&mut self, other: &Script) -> &mut Self {
+        self.raw_bytes = None;
+        self.chunks.extend(other.chunks.iter().cloned());
+        self
+    }
+
+    /// Replace the opcode of the chunk at `index` in place. Matches TS `Script.setChunkOpCode`.
+    pub fn set_chunk_op_code(&mut self, index: usize, op: Op) -> Result<&mut Self, ScriptError> {
+        let len = self.chunks.len();
+        let chunk = self.chunks.get_mut(index).ok_or_else(|| {
+            ScriptError::InvalidScript(format!("chunk index {index} out of bounds (len {len})"))
+        })?;
+        self.raw_bytes = None;
+        chunk.op = op;
+        chunk.op_byte = op.to_byte();
+        Ok(self)
+    }
+
     /// Remove all occurrences of `target` from this script (borrowing).
     ///
     /// Matching is done by comparing the serialized bytes of each chunk

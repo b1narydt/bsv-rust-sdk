@@ -128,12 +128,21 @@ impl Transaction {
     }
 
     /// Parse a transaction from Atomic BEEF (BRC-95) bytes, requiring the
-    /// `0x01010101` Atomic BEEF prefix and exact framing.
+    /// `0x01010101` Atomic BEEF prefix, exact framing, subject presence, and
+    /// no unrelated transactions outside the subject's dependency graph.
     pub fn from_atomic_beef(bytes: &[u8]) -> Result<Self, TransactionError> {
         let beef = crate::transaction::beef::Beef::from_binary_strict(bytes)?;
-        if beef.atomic_txid.is_none() {
+        let subject = beef.atomic_txid.as_deref().ok_or_else(|| {
+            TransactionError::BeefError("expected Atomic BEEF (0x01010101 prefix)".to_string())
+        })?;
+        if beef.find_txid(subject).is_none() {
+            return Err(TransactionError::BeefError(format!(
+                "Atomic BEEF does not contain transaction for atomic txid {subject}"
+            )));
+        }
+        if !beef.is_atomic(None) {
             return Err(TransactionError::BeefError(
-                "expected Atomic BEEF (0x01010101 prefix)".to_string(),
+                "Atomic BEEF contains unrelated transaction data.".to_string(),
             ));
         }
         beef.into_transaction()
@@ -891,8 +900,7 @@ impl Transaction {
         chain_tracker: Option<&dyn ChainTracker>,
         fee_model: Option<&dyn FeeModel>,
     ) -> Result<bool, TransactionError> {
-        const ZERO_TXID: &str =
-            "0000000000000000000000000000000000000000000000000000000000000000";
+        const ZERO_TXID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
         const COINBASE_MATURITY: u32 = 100;
         const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 
@@ -976,7 +984,9 @@ impl Transaction {
             // Output satoshi validation
             let mut output_total: u64 = 0;
             for (out_idx, output) in tx.outputs.iter().enumerate() {
-                let sats = output.satoshis.ok_or(TransactionError::MissingOutputValue)?;
+                let sats = output
+                    .satoshis
+                    .ok_or(TransactionError::MissingOutputValue)?;
                 if sats > MAX_MONEY {
                     return Err(TransactionError::InvalidFormat(format!(
                         "verification failed: output {out_idx} of {txid} exceeds MAX_MONEY ({sats})"

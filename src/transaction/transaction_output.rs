@@ -35,6 +35,11 @@ impl TransactionOutput {
     /// Wire format: satoshis(8 LE) + varint(script_len) + script
     pub fn from_binary(reader: &mut impl Read) -> Result<Self, TransactionError> {
         let satoshis = read_u64_le(reader)?;
+        if satoshis > i64::MAX as u64 {
+            return Err(TransactionError::InvalidFormat(
+                "output satoshis cannot be negative".to_string(),
+            ));
+        }
         let script_len = read_varint(reader)?;
         let script_bytes = if script_len > 0 {
             read_bounded_bytes(reader, script_len)?
