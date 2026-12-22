@@ -6,14 +6,16 @@
 //!
 //! Translated from TS SDK SessionManager.ts and Go SDK session_manager.go.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 
 use indexmap::IndexSet;
 
 use super::types::PeerSession;
-use crate::primitives::hash::sha256;
 
 type SessionRank = (bool, bool, u64, u64);
+type Hash128 = (u64, u64);
 
 /// Default idle TTL for a session: 15 minutes.
 ///
@@ -58,37 +60,6 @@ pub const MAX_INITIAL_REQUEST_NONCES_GLOBAL: usize = 100_000;
 /// anti-replay protection (matches TS `SessionManager.ts`).
 pub const MAX_INITIAL_REQUEST_NONCES_PER_IDENTITY: usize = 256;
 
-/// Hash a per-message nonce into a fixed 128-bit digest (`SHA-256(nonce)[..16]`).
-///
-/// Eliminates per-entry heap allocations and reduces replay-set memory by ~4x
-/// while keeping collision probability negligible (~1.5e-29 at 100k entries).
-fn hash_nonce_128(nonce: &str) -> [u8; 16] {
-    let digest = sha256(nonce.as_bytes());
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
-    out
-}
-
-/// Hash `(identity_key, initial_nonce)` with unambiguous length-prefixed domain
-/// separation into `(identity_hash_128, pair_hash_128)`.
-fn hash_initial_request_keys(identity_key: &str, initial_nonce: &str) -> ([u8; 16], [u8; 16]) {
-    let id_digest = sha256(identity_key.as_bytes());
-    let mut id_hash = [0u8; 16];
-    id_hash.copy_from_slice(&id_digest[..16]);
-
-    let id_bytes = identity_key.as_bytes();
-    let nonce_bytes = initial_nonce.as_bytes();
-    let mut buf = Vec::with_capacity(8 + id_bytes.len() + nonce_bytes.len());
-    buf.extend_from_slice(&(id_bytes.len() as u64).to_be_bytes());
-    buf.extend_from_slice(id_bytes);
-    buf.extend_from_slice(nonce_bytes);
-    let pair_digest = sha256(&buf);
-    let mut pair_hash = [0u8; 16];
-    pair_hash.copy_from_slice(&pair_digest[..16]);
-
-    (id_hash, pair_hash)
-}
-
 fn shrink_hash_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, min_cap: usize) {
     let target = map.len().max(min_cap);
     if map.capacity() > target.saturating_mul(4) {
@@ -127,9 +98,9 @@ struct SessionMeta {
     /// Monotonic local activity order for deterministic LRU eviction when
     /// several sessions are touched in the same wall-clock millisecond.
     last_used_order: u64,
-    /// Membership set of 128-bit SHA-256 nonce digests for O(1) replay detection
-    /// with zero per-entry heap allocations.
-    seen: HashSet<[u8; 16]>,
+    /// Membership set of 128-bit keyed SipHash nonce digests for O(1) replay
+    /// detection with zero per-entry heap allocations.
+    seen: HashSet<Hash128>,
 }
 
 /// Manages authenticated peer sessions with dual-index tracking.
@@ -156,16 +127,21 @@ pub struct SessionManager {
     seen_nonce_cap: usize,
     /// Monotonic activity counter. Internal only; it never reaches the wire.
     activity_sequence: u64,
+    /// Two independent keyed SipHash hashers (fresh OS-random keys per
+    /// `SessionManager` instance) producing 128-bit in-memory replay digests
+    /// with zero heap allocations and hash-flooding DoS resistance.
+    hasher_lo: RandomState,
+    hasher_hi: RandomState,
     /// Bounded `hash(identity_key, initial_nonce) -> (hash(identity_key), first_seen_ms)`
     /// set preventing `initialRequest` replays (BRC-31 conformance vector .14,
     /// TS SessionManager parity).
-    initial_request_nonces: HashMap<[u8; 16], ([u8; 16], u64)>,
+    initial_request_nonces: HashMap<Hash128, (Hash128, u64)>,
     /// Global FIFO insertion order `(pair_hash, first_seen_ms)` for
     /// `initial_request_nonces` bounding and expiry pruning.
-    initial_request_order: VecDeque<([u8; 16], u64)>,
+    initial_request_order: VecDeque<(Hash128, u64)>,
     /// Per-identity FIFO insertion order (`identity_hash -> queue of pair_hash`)
     /// for `initial_request_nonces` bounding.
-    initial_request_per_identity: HashMap<[u8; 16], VecDeque<[u8; 16]>>,
+    initial_request_per_identity: HashMap<Hash128, VecDeque<Hash128>>,
 }
 
 impl SessionManager {
@@ -186,10 +162,49 @@ impl SessionManager {
             idle_ttl_ms,
             seen_nonce_cap: seen_nonce_cap.max(1),
             activity_sequence: 0,
+            hasher_lo: RandomState::new(),
+            hasher_hi: RandomState::new(),
             initial_request_nonces: HashMap::new(),
             initial_request_order: VecDeque::new(),
             initial_request_per_identity: HashMap::new(),
         }
+    }
+
+    /// Hash a per-message nonce into a fixed 128-bit keyed SipHash digest.
+    ///
+    /// Eliminates per-entry heap allocations and reduces replay-set memory by ~4x
+    /// while keeping collision probability negligible (~1.5e-29 at 100k entries).
+    fn hash_nonce_128(&self, nonce: &str) -> Hash128 {
+        let bytes = nonce.as_bytes();
+        (
+            self.hasher_lo.hash_one(bytes),
+            self.hasher_hi.hash_one(bytes),
+        )
+    }
+
+    /// Hash `(identity_key, initial_nonce)` with unambiguous length-prefixed domain
+    /// separation into `(identity_hash_128, pair_hash_128)` with zero heap allocations.
+    fn hash_initial_request_keys(
+        &self,
+        identity_key: &str,
+        initial_nonce: &str,
+    ) -> (Hash128, Hash128) {
+        let id = identity_key.as_bytes();
+        let nonce = initial_nonce.as_bytes();
+
+        let id_hash = (self.hasher_lo.hash_one(id), self.hasher_hi.hash_one(id));
+
+        let mut h_lo = self.hasher_lo.build_hasher();
+        h_lo.write_usize(id.len());
+        h_lo.write(id);
+        h_lo.write(nonce);
+
+        let mut h_hi = self.hasher_hi.build_hasher();
+        h_hi.write_usize(id.len());
+        h_hi.write(id);
+        h_hi.write(nonce);
+
+        (id_hash, (h_lo.finish(), h_hi.finish()))
     }
 
     /// The configured idle TTL in milliseconds.
@@ -445,16 +460,19 @@ impl SessionManager {
         }
         self.activity_sequence = self.activity_sequence.saturating_add(1);
         let last_used_order = self.activity_sequence;
-        let meta = self
-            .session_meta
-            .entry(session_nonce.to_string())
-            .or_insert_with(|| SessionMeta {
-                last_used_ms: now_ms,
-                last_used_order,
-                seen: HashSet::new(),
-            });
-        meta.last_used_ms = now_ms;
-        meta.last_used_order = last_used_order;
+        if let Some(meta) = self.session_meta.get_mut(session_nonce) {
+            meta.last_used_ms = now_ms;
+            meta.last_used_order = last_used_order;
+        } else {
+            self.session_meta.insert(
+                session_nonce.to_string(),
+                SessionMeta {
+                    last_used_ms: now_ms,
+                    last_used_order,
+                    seen: HashSet::new(),
+                },
+            );
+        }
     }
 
     /// True if the session has recorded activity AND has been idle longer than
@@ -516,32 +534,36 @@ impl SessionManager {
             return MarkSeen::SessionGone;
         }
         let cap = self.seen_nonce_cap();
-        let nonce_hash = hash_nonce_128(message_nonce);
+        let nonce_hash = self.hash_nonce_128(message_nonce);
 
         // Check replay and cap BEFORE touching TTL/MRU metadata so replayed or
         // rejected messages can never extend session lifetime or LRU priority.
-        if let Some(meta) = self.session_meta.get(session_nonce) {
+        if let Some(meta) = self.session_meta.get_mut(session_nonce) {
             if meta.seen.contains(&nonce_hash) {
                 return MarkSeen::Replay;
             }
             if meta.seen.len() >= cap {
                 return MarkSeen::CapExceeded;
             }
+            self.activity_sequence = self.activity_sequence.saturating_add(1);
+            meta.last_used_ms = now_ms;
+            meta.last_used_order = self.activity_sequence;
+            meta.seen.insert(nonce_hash);
+            return MarkSeen::Fresh;
         }
 
         self.activity_sequence = self.activity_sequence.saturating_add(1);
         let last_used_order = self.activity_sequence;
-        let meta = self
-            .session_meta
-            .entry(session_nonce.to_string())
-            .or_insert_with(|| SessionMeta {
+        let mut seen = HashSet::new();
+        seen.insert(nonce_hash);
+        self.session_meta.insert(
+            session_nonce.to_string(),
+            SessionMeta {
                 last_used_ms: now_ms,
                 last_used_order,
-                seen: HashSet::new(),
-            });
-        meta.last_used_ms = now_ms;
-        meta.last_used_order = last_used_order;
-        meta.seen.insert(nonce_hash);
+                seen,
+            },
+        );
         MarkSeen::Fresh
     }
 
@@ -565,7 +587,8 @@ impl SessionManager {
 
         self.prune_expired_initial_request_nonces(now_ms);
 
-        let (identity_hash, pair_hash) = hash_initial_request_keys(identity_key, initial_nonce);
+        let (identity_hash, pair_hash) =
+            self.hash_initial_request_keys(identity_key, initial_nonce);
         if let Some(&(_, seen_at)) = self.initial_request_nonces.get(&pair_hash) {
             if now_ms.saturating_sub(seen_at) <= self.idle_ttl_ms {
                 return false;
@@ -1113,5 +1136,27 @@ mod tests {
         let exact = "b".repeat(MAX_AUTH_NONCE_BYTES);
         assert!(mgr.claim_initial_request_nonce("id_A", &exact, now));
         assert!(!mgr.claim_initial_request_nonce("id_A", &exact, now));
+    }
+
+    #[test]
+    fn test_keyed_siphash_domain_separation_and_per_instance_keys() {
+        let mut mgr_a = SessionManager::new();
+        let mgr_b = SessionManager::new();
+        let now = 5_000;
+
+        // Length-prefixed domain separation: ("ab", "c") vs ("a", "bc") must not collide.
+        let (_, pair_ab_c) = mgr_a.hash_initial_request_keys("ab", "c");
+        let (_, pair_a_bc) = mgr_a.hash_initial_request_keys("a", "bc");
+        assert_ne!(pair_ab_c, pair_a_bc);
+        assert!(mgr_a.claim_initial_request_nonce("ab", "c", now));
+        assert!(mgr_a.claim_initial_request_nonce("a", "bc", now));
+        assert!(!mgr_a.claim_initial_request_nonce("ab", "c", now));
+        assert!(!mgr_a.claim_initial_request_nonce("a", "bc", now));
+
+        // Independent lo/hi hashers within an instance and across instances.
+        let digest_a = mgr_a.hash_nonce_128("nonce-value");
+        let digest_b = mgr_b.hash_nonce_128("nonce-value");
+        assert_ne!(digest_a.0, digest_a.1);
+        assert_ne!(digest_a, digest_b);
     }
 }

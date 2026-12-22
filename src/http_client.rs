@@ -167,7 +167,7 @@ impl Resolve for PublicIpOnlyResolver {
 }
 
 /// Maximum number of idle pooled connections retained per host (F-09).
-const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 8;
+const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 32;
 
 /// Idle timeout before closing pooled keep-alive connections (F-09).
 const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
