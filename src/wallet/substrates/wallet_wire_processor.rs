@@ -84,9 +84,10 @@ impl<W: WalletInterface> WalletWireProcessor<W> {
                 internalize_action::serialize_internalize_action_result(&result)
             }
             WalletWireCall::ListOutputs => {
-                let args = list_outputs::deserialize_list_outputs_args(&frame.params)?;
+                let (args, spendable) =
+                    list_outputs::deserialize_list_outputs_args_with_encoding(&frame.params)?;
                 let result = self.wallet.list_outputs(args, originator).await?;
-                list_outputs::serialize_list_outputs_result(&result)
+                list_outputs::serialize_list_outputs_result_with_encoding(&result, spendable)
             }
             WalletWireCall::RelinquishOutput => {
                 let args = relinquish_output::deserialize_relinquish_output_args(&frame.params)?;

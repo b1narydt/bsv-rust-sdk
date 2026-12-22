@@ -79,7 +79,7 @@ impl CachedKeyDeriver {
 
         // Check cache with read lock
         {
-            let cache = self.cache.read().unwrap();
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(CachedValue::Private(pk)) = cache.get(&cache_key) {
                 return Ok(pk.clone());
             }
@@ -105,7 +105,7 @@ impl CachedKeyDeriver {
 
         // Check cache with read lock
         {
-            let cache = self.cache.read().unwrap();
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(CachedValue::Public(pk)) = cache.get(&cache_key) {
                 return Ok(pk.clone());
             }
@@ -130,7 +130,7 @@ impl CachedKeyDeriver {
 
         // Check cache with read lock
         {
-            let cache = self.cache.read().unwrap();
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(CachedValue::Symmetric(bytes)) = cache.get(&cache_key) {
                 return SymmetricKey::from_bytes(bytes).map_err(WalletError::from);
             }
@@ -141,9 +141,7 @@ impl CachedKeyDeriver {
             .derive_symmetric_key(protocol, key_id, counterparty)?;
         let bytes = result.to_bytes();
         self.cache_set(cache_key, CachedValue::Symmetric(bytes));
-        // Re-derive to return (bytes already cached)
-        self.key_deriver
-            .derive_symmetric_key(protocol, key_id, counterparty)
+        Ok(result)
     }
 
     /// Reveal the counterparty shared secret as a public key point.
@@ -173,7 +171,7 @@ impl CachedKeyDeriver {
     /// Returns the number of entries currently in the cache.
     #[cfg(test)]
     pub(crate) fn cache_len(&self) -> usize {
-        self.cache.read().unwrap().len()
+        self.cache.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Build a cache key string from the derivation parameters.
@@ -196,7 +194,7 @@ impl CachedKeyDeriver {
 
     /// Insert a value into the cache, clearing all entries if max size exceeded.
     fn cache_set(&self, key: String, value: CachedValue) {
-        let mut cache = self.cache.write().unwrap();
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= self.max_cache_size {
             cache.clear();
         }

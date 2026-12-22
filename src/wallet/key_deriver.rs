@@ -77,7 +77,10 @@ impl KeyDeriver {
 
         // Fast path: read lock, return a clone if present.
         {
-            let cache = self.shared_secret_cache.read().unwrap();
+            let cache = self
+                .shared_secret_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(secret) = cache.get(&cache_key) {
                 return Ok(secret.clone());
             }
@@ -86,7 +89,10 @@ impl KeyDeriver {
         // Slow path: compute the ECDH point-multiply, then insert.
         let secret = self.root_key.derive_shared_secret(counterparty_pubkey)?;
 
-        let mut cache = self.shared_secret_cache.write().unwrap();
+        let mut cache = self
+            .shared_secret_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         // Coarse eviction: if at capacity, clear all and start fresh. Bounds
         // growth for long-lived relays with many distinct peers.
         if cache.len() >= MAX_SHARED_SECRET_CACHE_SIZE && !cache.contains_key(&cache_key) {
@@ -99,7 +105,10 @@ impl KeyDeriver {
     /// Returns the number of cached counterparty shared secrets (test-only).
     #[cfg(test)]
     fn shared_secret_cache_len(&self) -> usize {
-        self.shared_secret_cache.read().unwrap().len()
+        self.shared_secret_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Returns a reference to the root private key.

@@ -273,6 +273,17 @@ pub struct Counterparty {
     pub public_key: Option<PublicKey>,
 }
 
+impl Counterparty {
+    /// Returns `true` when this counterparty is `Uninitialized` with no public key.
+    ///
+    /// Used by serde `skip_serializing_if` so unset counterparties are omitted
+    /// from JSON payloads rather than serialized as `""` (which TS/Go servers
+    /// reject as an invalid counterparty string).
+    pub fn is_uninitialized(&self) -> bool {
+        self.counterparty_type == CounterpartyType::Uninitialized && self.public_key.is_none()
+    }
+}
+
 impl Default for Counterparty {
     /// Default to `Uninitialized` — the sentinel that `ProtoWallet::default_counterparty()`
     /// substitutes with the correct per-op default (`self` for most crypto ops,

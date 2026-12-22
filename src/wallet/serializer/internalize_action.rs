@@ -59,11 +59,11 @@ pub fn deserialize_internalize_action_args(
 ) -> Result<InternalizeActionArgs, WalletError> {
     let mut r = std::io::Cursor::new(data);
     let tx_len = read_varint(&mut r)?;
-    let tx = read_raw_bytes(&mut r, tx_len as usize)?;
+    let tx = read_exact_bounded(&mut r, tx_len)?;
     let output_count = read_varint(&mut r)?;
-    let mut outputs = Vec::with_capacity(output_count as usize);
+    let mut outputs = Vec::with_capacity(bounded_capacity(output_count)?);
     for _ in 0..output_count {
-        let output_index = read_varint(&mut r)? as u32;
+        let output_index = read_varint_u32(&mut r)?;
         let protocol_byte = read_byte(&mut r)?;
         let output = match protocol_byte {
             PROTOCOL_WALLET_PAYMENT => {
