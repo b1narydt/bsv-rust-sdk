@@ -272,7 +272,9 @@ fn p0_1_checkmultisig_accepts_valid_1of2_signature() {
     };
 
     let scope = SIGHASH_ALL | SIGHASH_FORKID;
-    let preimage = tx.sighash_preimage(0, scope, 1000, &locking_script).unwrap();
+    let preimage = tx
+        .sighash_preimage(0, scope, 1000, &locking_script)
+        .unwrap();
     let digest = hash256(preimage.bytes());
     let sig = ecdsa_sign(&digest, k2.bn(), true).unwrap();
     let tx_sig = TransactionSignature::new(sig, scope);
@@ -507,7 +509,10 @@ fn p0_4_merkle_path_rejects_lone_leaf_nonzero_offset() {
             duplicate: false,
         }]],
     );
-    assert!(err.is_err(), "MerklePath::new must reject lone leaf at offset != 0");
+    assert!(
+        err.is_err(),
+        "MerklePath::new must reject lone leaf at offset != 0"
+    );
 
     // Also guard direct struct construction in compute_root
     let forged = MerklePath {
@@ -572,10 +577,25 @@ fn p0_5_merkle_path_combine_rejects_conflicts_and_stays_atomic() {
         500,
         vec![
             vec![
-                MerklePathLeaf { offset: 0, hash: Some(a.clone()), txid: true, duplicate: false },
-                MerklePathLeaf { offset: 1, hash: Some(b.clone()), txid: false, duplicate: false },
+                MerklePathLeaf {
+                    offset: 0,
+                    hash: Some(a.clone()),
+                    txid: true,
+                    duplicate: false,
+                },
+                MerklePathLeaf {
+                    offset: 1,
+                    hash: Some(b.clone()),
+                    txid: false,
+                    duplicate: false,
+                },
             ],
-            vec![MerklePathLeaf { offset: 1, hash: Some(h_cd.clone()), txid: false, duplicate: false }],
+            vec![MerklePathLeaf {
+                offset: 1,
+                hash: Some(h_cd.clone()),
+                txid: false,
+                duplicate: false,
+            }],
         ],
     )
     .unwrap();
@@ -584,10 +604,25 @@ fn p0_5_merkle_path_combine_rejects_conflicts_and_stays_atomic() {
         500,
         vec![
             vec![
-                MerklePathLeaf { offset: 2, hash: Some(c.clone()), txid: true, duplicate: false },
-                MerklePathLeaf { offset: 3, hash: Some(d.clone()), txid: false, duplicate: false },
+                MerklePathLeaf {
+                    offset: 2,
+                    hash: Some(c.clone()),
+                    txid: true,
+                    duplicate: false,
+                },
+                MerklePathLeaf {
+                    offset: 3,
+                    hash: Some(d.clone()),
+                    txid: false,
+                    duplicate: false,
+                },
             ],
-            vec![MerklePathLeaf { offset: 0, hash: Some(h_ab.clone()), txid: false, duplicate: false }],
+            vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(h_ab.clone()),
+                txid: false,
+                duplicate: false,
+            }],
         ],
     )
     .unwrap();
@@ -604,10 +639,25 @@ fn p0_5_merkle_path_combine_rejects_conflicts_and_stays_atomic() {
         block_height: 500,
         path: vec![
             vec![
-                MerklePathLeaf { offset: 0, hash: Some(a.clone()), txid: true, duplicate: false },
-                MerklePathLeaf { offset: 1, hash: Some("ff".repeat(32)), txid: false, duplicate: false },
+                MerklePathLeaf {
+                    offset: 0,
+                    hash: Some(a.clone()),
+                    txid: true,
+                    duplicate: false,
+                },
+                MerklePathLeaf {
+                    offset: 1,
+                    hash: Some("ff".repeat(32)),
+                    txid: false,
+                    duplicate: false,
+                },
             ],
-            vec![MerklePathLeaf { offset: 1, hash: Some(h_cd), txid: false, duplicate: false }],
+            vec![MerklePathLeaf {
+                offset: 1,
+                hash: Some(h_cd),
+                txid: false,
+                duplicate: false,
+            }],
         ],
     };
     assert!(mp_a.combine(&conflicting).is_err());
@@ -631,13 +681,8 @@ async fn p0_6_sighash_forkid_required_and_chronicle_otda_supported() {
     );
 
     // 2. Standard SIGHASH_ALL | SIGHASH_FORKID succeeds
-    let tx_forkid = make_signed_p2pkh_spend_tx(
-        &key,
-        parent.clone(),
-        9_000,
-        SIGHASH_ALL | SIGHASH_FORKID,
-        1,
-    );
+    let tx_forkid =
+        make_signed_p2pkh_spend_tx(&key, parent.clone(), 9_000, SIGHASH_ALL | SIGHASH_FORKID, 1);
     assert!(tx_forkid.verify_scripts_only().await.unwrap());
 
     // 3. Chronicle OTDA (SIGHASH_ALL | SIGHASH_FORKID | SIGHASH_CHRONICLE on tx version >= 2)
@@ -728,7 +773,8 @@ fn p0_7_spend_core_opcodes_parity() {
     let mut lock = Script::new();
     lock.write_op_code(Op::OpCat);
     lock.write_op_code(Op::OpSha256);
-    lock.write_bin(&bsv::primitives::hash::sha256(b"helloworld")).unwrap();
+    lock.write_bin(&bsv::primitives::hash::sha256(b"helloworld"))
+        .unwrap();
     lock.write_op_code(Op::OpEqual);
     assert!(eval_spend(unlock, lock, 1).unwrap());
 
@@ -949,27 +995,47 @@ fn p1_2_schnorr_verify_rejects_infinity_off_curve_and_out_of_range_z() {
     let big_s = big_b.point().mul(a.bn());
 
     let proof = schnorr_generate_proof(&a, &big_a, &big_b, &big_s).unwrap();
-    assert!(schnorr_verify_proof(big_a.point(), big_b.point(), &big_s, &proof));
+    assert!(schnorr_verify_proof(
+        big_a.point(),
+        big_b.point(),
+        &big_s,
+        &proof
+    ));
 
     // Point at infinity in any input or proof field -> false
     let inf = Point::infinity();
     assert!(!schnorr_verify_proof(&inf, big_b.point(), &big_s, &proof));
     assert!(!schnorr_verify_proof(big_a.point(), &inf, &big_s, &proof));
-    assert!(!schnorr_verify_proof(big_a.point(), big_b.point(), &inf, &proof));
+    assert!(!schnorr_verify_proof(
+        big_a.point(),
+        big_b.point(),
+        &inf,
+        &proof
+    ));
 
     let bad_r = SchnorrProof {
         r_point: inf.clone(),
         s_prime: proof.s_prime.clone(),
         z: proof.z.clone(),
     };
-    assert!(!schnorr_verify_proof(big_a.point(), big_b.point(), &big_s, &bad_r));
+    assert!(!schnorr_verify_proof(
+        big_a.point(),
+        big_b.point(),
+        &big_s,
+        &bad_r
+    ));
 
     let bad_sp = SchnorrProof {
         r_point: proof.r_point.clone(),
         s_prime: inf,
         z: proof.z.clone(),
     };
-    assert!(!schnorr_verify_proof(big_a.point(), big_b.point(), &big_s, &bad_sp));
+    assert!(!schnorr_verify_proof(
+        big_a.point(),
+        big_b.point(),
+        &big_s,
+        &bad_sp
+    ));
 
     // z >= n -> false
     let n = &Curve::secp256k1().n;
@@ -978,7 +1044,12 @@ fn p1_2_schnorr_verify_rejects_infinity_off_curve_and_out_of_range_z() {
         s_prime: proof.s_prime.clone(),
         z: proof.z.add(n),
     };
-    assert!(!schnorr_verify_proof(big_a.point(), big_b.point(), &big_s, &bad_z));
+    assert!(!schnorr_verify_proof(
+        big_a.point(),
+        big_b.point(),
+        &big_s,
+        &bad_z
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -990,7 +1061,10 @@ fn p1_3_bignumber_minimal_zero_and_i64_min() {
     assert!(BigNumber::from_script_num(&[0x00], true, None).is_err());
     assert!(BigNumber::from_script_num(&[0x80], true, None).is_err());
     assert_eq!(
-        BigNumber::from_script_num(&[], true, None).unwrap().to_number().unwrap(),
+        BigNumber::from_script_num(&[], true, None)
+            .unwrap()
+            .to_number()
+            .unwrap(),
         0
     );
     assert_eq!(
@@ -1040,7 +1114,8 @@ fn p1_5_ecies_electrum_framing_and_constant_time_eq() {
     assert_eq!(pt, b"hello world");
 
     // Round-trip with no_key = true
-    let ct_nokey = ECIES::electrum_encrypt(b"no key payload", &bob_pub, Some(&alice), true).unwrap();
+    let ct_nokey =
+        ECIES::electrum_encrypt(b"no key payload", &bob_pub, Some(&alice), true).unwrap();
     let pt_nokey = ECIES::electrum_decrypt(&ct_nokey, &bob, Some(&alice_pub)).unwrap();
     assert_eq!(pt_nokey, b"no key payload");
 
@@ -1087,7 +1162,10 @@ fn p1_6_and_p1_7_script_to_asm_and_unmatched_endif() {
     assert_eq!(script.chunks().len(), 2);
     assert_eq!(script.chunks()[0].op, Op::OpEndIf);
     assert_eq!(script.chunks()[1].op, Op::OpReturn);
-    assert_eq!(script.chunks()[1].data.as_deref(), Some(&[0xaa, 0xbb, 0xcc][..]));
+    assert_eq!(
+        script.chunks()[1].data.as_deref(),
+        Some(&[0xaa, 0xbb, 0xcc][..])
+    );
 
     // P1-7: Truncated OP_PUSHDATA4 with u32::MAX must not panic/wrap
     let huge_push = Script::from_binary(&[Op::OpPushData4.to_byte(), 0xff, 0xff, 0xff, 0xff, 0x01]);
@@ -1222,8 +1300,8 @@ mod network_parity_tests {
             .mount(&server2)
             .await;
 
-        let authed = WhatsOnChainTracker::with_url("main", &server2.uri())
-            .with_api_key("test-secret-key");
+        let authed =
+            WhatsOnChainTracker::with_url("main", &server2.uri()).with_api_key("test-secret-key");
         assert!(authed
             .is_valid_root_for_height(&valid_root, 200)
             .await
@@ -1238,8 +1316,7 @@ mod network_parity_tests {
         Mock::given(method("GET"))
             .and(path("/api/v1/chain/tip/longest"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "height": 850_123 })),
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "height": 850_123 })),
             )
             .mount(&server)
             .await;
@@ -1259,9 +1336,15 @@ mod network_parity_tests {
 
         let client = HeadersClient::new(&server.uri(), None);
         assert_eq!(client.current_height().await.unwrap(), 850_123);
-        assert!(client.is_valid_root_for_height(&root, 850_000).await.unwrap());
+        assert!(client
+            .is_valid_root_for_height(&root, 850_000)
+            .await
+            .unwrap());
         // Mismatched height or root must fail
-        assert!(!client.is_valid_root_for_height(&root, 850_001).await.unwrap());
+        assert!(!client
+            .is_valid_root_for_height(&root, 850_001)
+            .await
+            .unwrap());
         assert!(!client
             .is_valid_root_for_height(&"ef".repeat(32), 850_000)
             .await

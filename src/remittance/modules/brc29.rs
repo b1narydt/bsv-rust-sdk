@@ -473,9 +473,7 @@ fn find_and_verify_bound_output(
         .map(|(i, _)| i as u32)
         .collect();
     if matches.len() != 1 {
-        return Err(
-            "wallet transaction must contain exactly one requested payment output".into(),
-        );
+        return Err("wallet transaction must contain exactly one requested payment output".into());
     }
     let idx = matches[0];
     if let Some(req) = requested_index {
@@ -715,8 +713,9 @@ impl RemittanceModule for Brc29RemittanceModule {
                     return Ok(AcceptSettlementResult::Terminate {
                         termination: Termination {
                             code: "brc29.internalize_failed".to_string(),
-                            message: "locking script provider substituted a non-P2PKH recipient script"
-                                .to_string(),
+                            message:
+                                "locking script provider substituted a non-P2PKH recipient script"
+                                    .to_string(),
                             details: None,
                         },
                     });

@@ -623,7 +623,13 @@ pub fn deserialize_request_payload(payload: &[u8]) -> Result<DeserializedRequest
     let method = if method_len == 0 || method_len == VARINT_ABSENT {
         "GET".to_string()
     } else {
-        let bytes = read_checked_slice(payload, &mut pos, method_len, MAX_AUTH_METHOD_BYTES, "method")?;
+        let bytes = read_checked_slice(
+            payload,
+            &mut pos,
+            method_len,
+            MAX_AUTH_METHOD_BYTES,
+            "method",
+        )?;
         read_strict_utf8(bytes, "method")?
     };
 
@@ -643,7 +649,13 @@ pub fn deserialize_request_payload(payload: &[u8]) -> Result<DeserializedRequest
     let search = if search_len == 0 || search_len == VARINT_ABSENT {
         String::new()
     } else {
-        let bytes = read_checked_slice(payload, &mut pos, search_len, MAX_AUTH_QUERY_BYTES, "search")?;
+        let bytes = read_checked_slice(
+            payload,
+            &mut pos,
+            search_len,
+            MAX_AUTH_QUERY_BYTES,
+            "search",
+        )?;
         read_strict_utf8(bytes, "search")?
     };
 
@@ -695,9 +707,7 @@ pub fn deserialize_request_payload(payload: &[u8]) -> Result<DeserializedRequest
         total_header_bytes = total_header_bytes
             .checked_add(key.len())
             .and_then(|n| n.checked_add(val.len()))
-            .ok_or_else(|| {
-                AuthError::InvalidMessage("total header bytes overflow".to_string())
-            })?;
+            .ok_or_else(|| AuthError::InvalidMessage("total header bytes overflow".to_string()))?;
         if total_header_bytes > MAX_AUTH_TOTAL_HEADER_BYTES {
             return Err(AuthError::InvalidMessage(format!(
                 "total request headers size exceeds maximum allowed {MAX_AUTH_TOTAL_HEADER_BYTES} bytes"

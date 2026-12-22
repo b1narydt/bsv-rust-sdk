@@ -57,7 +57,9 @@ fn parse_outpoint(outpoint: &str) -> Option<(String, usize)> {
 }
 
 /// Resolve canonical input outpoint from a TransactionInput.
-fn tx_input_outpoint(input: &crate::transaction::TransactionInput) -> Result<String, ServicesError> {
+fn tx_input_outpoint(
+    input: &crate::transaction::TransactionInput,
+) -> Result<String, ServicesError> {
     let txid = if let Some(ref s) = input.source_txid {
         s.to_ascii_lowercase()
     } else if let Some(ref src_tx) = input.source_transaction {
@@ -147,7 +149,11 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
                 .custom_instructions
                 .as_deref()
                 .and_then(|ci| serde_json::from_str::<serde_json::Value>(ci).ok())
-                .and_then(|v| v.get("keyID").and_then(|k| k.as_str()).map(|s| s.to_string()))
+                .and_then(|v| {
+                    v.get("keyID")
+                        .and_then(|k| k.as_str())
+                        .map(|s| s.to_string())
+                })
                 .unwrap_or_else(|| identity_key.to_string());
 
             let (locking_script, satoshis) = if let (Some(ref beef), Some((txid, vout))) =
@@ -157,9 +163,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
                     .find_txid(&txid)
                     .and_then(|btx| btx.tx.as_ref())
                     .ok_or_else(|| {
-                        ServicesError::Identity(format!(
-                            "Contacts BEEF missing transaction {txid}"
-                        ))
+                        ServicesError::Identity(format!("Contacts BEEF missing transaction {txid}"))
                     })?;
                 let src_out = src_tx.outputs.get(vout).ok_or_else(|| {
                     ServicesError::Identity(format!(
@@ -270,10 +274,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
                 Err(err) => {
                     let _ = self
                         .wallet
-                        .abort_action(
-                            AbortActionArgs { reference },
-                            self.originator.as_deref(),
-                        )
+                        .abort_action(AbortActionArgs { reference }, self.originator.as_deref())
                         .await;
                     return Err(err);
                 }

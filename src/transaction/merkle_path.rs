@@ -244,8 +244,8 @@ impl MerklePath {
                             "non-duplicate merkle leaf missing hash".to_string(),
                         )
                     })?;
-                    let mut hash_bytes = from_hex(h)
-                        .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+                    let mut hash_bytes =
+                        from_hex(h).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
                     if hash_bytes.len() != 32 {
                         return Err(TransactionError::InvalidFormat(format!(
                             "merkle leaf hash must be 32 bytes, got {}",

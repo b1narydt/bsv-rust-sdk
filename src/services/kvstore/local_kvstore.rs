@@ -14,8 +14,8 @@ use crate::services::ServicesError;
 use crate::transaction::beef::Beef;
 use crate::wallet::interfaces::{
     AbortActionArgs, CreateActionArgs, CreateActionInput, CreateActionOptions, CreateActionOutput,
-    DecryptArgs, EncryptArgs, ListOutputsArgs, ListOutputsResult, OutputInclude, SignActionArgs,
-    SignActionSpend, QueryMode, VerifySignatureArgs, WalletInterface,
+    DecryptArgs, EncryptArgs, ListOutputsArgs, ListOutputsResult, OutputInclude, QueryMode,
+    SignActionArgs, SignActionSpend, VerifySignatureArgs, WalletInterface,
 };
 use crate::wallet::types::{
     BooleanDefaultFalse, BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol,
@@ -42,7 +42,9 @@ fn parse_outpoint(outpoint: &str) -> Option<(String, usize)> {
     Some((txid.to_ascii_lowercase(), vout))
 }
 
-fn tx_input_outpoint(input: &crate::transaction::TransactionInput) -> Result<String, ServicesError> {
+fn tx_input_outpoint(
+    input: &crate::transaction::TransactionInput,
+) -> Result<String, ServicesError> {
     let txid = if let Some(ref s) = input.source_txid {
         s.to_ascii_lowercase()
     } else if let Some(ref src_tx) = input.source_transaction {
@@ -264,7 +266,9 @@ impl<W: WalletInterface> LocalKvStore<W> {
                     )
                     .await
                     .map_err(|e| {
-                        ServicesError::KvStore(format!("KVStore signature verification failed: {e}"))
+                        ServicesError::KvStore(format!(
+                            "KVStore signature verification failed: {e}"
+                        ))
                     })?;
                 if !verify.valid {
                     return Err(ServicesError::KvStore(
@@ -284,7 +288,11 @@ impl<W: WalletInterface> LocalKvStore<W> {
         Ok(authenticated)
     }
 
-    async fn decode_value_field(&self, key: &str, value_field: &[u8]) -> Result<String, ServicesError> {
+    async fn decode_value_field(
+        &self,
+        key: &str,
+        value_field: &[u8],
+    ) -> Result<String, ServicesError> {
         let plaintext = if self.config.encrypt {
             let (protocol_id, key_id) = self.get_protocol(key);
             self.wallet
@@ -301,7 +309,9 @@ impl<W: WalletInterface> LocalKvStore<W> {
                     self.config.originator.as_deref(),
                 )
                 .await
-                .map_err(|e| ServicesError::KvStore(format!("Failed to decrypt KVStore value: {e}")))?
+                .map_err(|e| {
+                    ServicesError::KvStore(format!("Failed to decrypt KVStore value: {e}"))
+                })?
                 .plaintext
         } else {
             value_field.to_vec()
@@ -408,7 +418,9 @@ impl<W: WalletInterface> LocalKvStore<W> {
                     self.config.originator.as_deref(),
                 )
                 .await
-                .map_err(|e| ServicesError::KvStore(format!("Failed to sign KVStore action: {e}")))?;
+                .map_err(|e| {
+                    ServicesError::KvStore(format!("Failed to sign KVStore action: {e}"))
+                })?;
 
             let txid = if let Some(ref tx_bytes) = signed.tx {
                 let tx = Beef::from_binary_strict(tx_bytes)
@@ -530,7 +542,9 @@ impl<W: WalletInterface> LocalKvStore<W> {
                     self.config.originator.as_deref(),
                 )
                 .await
-                .map_err(|e| ServicesError::KvStore(format!("Failed to encrypt KVStore value: {e}")))?
+                .map_err(|e| {
+                    ServicesError::KvStore(format!("Failed to encrypt KVStore value: {e}"))
+                })?
                 .ciphertext
         } else {
             value.as_bytes().to_vec()

@@ -147,15 +147,15 @@ impl Broadcaster for ARC {
                 .header("XDeployment-ID", &self.deployment_id)
                 .json(&serde_json::json!({ "rawTx": raw_tx }))
         } else {
-            let body_bytes = tx
-                .to_bytes_ef()
-                .or_else(|_| tx.to_bytes())
-                .map_err(|e| BroadcastFailure {
-                    status: 0,
-                    code: "SERIALIZE_ERROR".to_string(),
-                    description: format!("failed to serialize transaction: {}", e),
-                    ..Default::default()
-                })?;
+            let body_bytes =
+                tx.to_bytes_ef()
+                    .or_else(|_| tx.to_bytes())
+                    .map_err(|e| BroadcastFailure {
+                        status: 0,
+                        code: "SERIALIZE_ERROR".to_string(),
+                        description: format!("failed to serialize transaction: {}", e),
+                        ..Default::default()
+                    })?;
             self.client
                 .post(format!("{}/v1/tx", self.url))
                 .header("Content-Type", "application/octet-stream")

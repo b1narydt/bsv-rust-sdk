@@ -958,24 +958,25 @@ impl Transaction {
             }
 
             // Locktime finality check for non-final sequences
-            if tx.lock_time > 0 && tx.inputs.iter().any(|i| i.sequence != 0xffff_ffff) {
-                if tx.lock_time < LOCKTIME_THRESHOLD {
-                    if let Some(ct) = chain_tracker {
-                        let tip = match cached_tip {
-                            Some(t) => t,
-                            None => {
-                                let fetched = ct.current_height().await.ok();
-                                cached_tip = Some(fetched);
-                                fetched
-                            }
-                        };
-                        if let Some(tip_height) = tip {
-                            if tx.lock_time > tip_height {
-                                return Err(TransactionError::InvalidFormat(format!(
-                                    "verification failed: transaction {txid} is not final (lock_time {} > tip {tip_height})",
-                                    tx.lock_time
-                                )));
-                            }
+            if tx.lock_time > 0
+                && tx.lock_time < LOCKTIME_THRESHOLD
+                && tx.inputs.iter().any(|i| i.sequence != 0xffff_ffff)
+            {
+                if let Some(ct) = chain_tracker {
+                    let tip = match cached_tip {
+                        Some(t) => t,
+                        None => {
+                            let fetched = ct.current_height().await.ok();
+                            cached_tip = Some(fetched);
+                            fetched
+                        }
+                    };
+                    if let Some(tip_height) = tip {
+                        if tx.lock_time > tip_height {
+                            return Err(TransactionError::InvalidFormat(format!(
+                                "verification failed: transaction {txid} is not final (lock_time {} > tip {tip_height})",
+                                tx.lock_time
+                            )));
                         }
                     }
                 }

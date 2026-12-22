@@ -135,9 +135,8 @@ impl ChainTracker for HeadersClient {
                     let resp_height = item.get("blockHeight").and_then(|v| v.as_u64());
                     item_state == Some("CONFIRMED")
                         && resp_height == Some(height as u64)
-                        && resp_root.is_some_and(|r| {
-                            is_valid_hex_hash(r) && r.eq_ignore_ascii_case(root)
-                        })
+                        && resp_root
+                            .is_some_and(|r| is_valid_hex_hash(r) && r.eq_ignore_ascii_case(root))
                 }));
             }
             return Ok(matches_optional_root_and_height(&body, root, height));
@@ -177,14 +176,11 @@ impl ChainTracker for HeadersClient {
             TransactionError::InvalidFormat(format!("failed to parse response: {}", e))
         })?;
 
-        let height = body
-            .get("height")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| {
-                TransactionError::InvalidFormat(
-                    "missing height field in longest tip response".to_string(),
-                )
-            })?;
+        let height = body.get("height").and_then(|v| v.as_u64()).ok_or_else(|| {
+            TransactionError::InvalidFormat(
+                "missing height field in longest tip response".to_string(),
+            )
+        })?;
         u32::try_from(height).map_err(|_| {
             TransactionError::InvalidFormat(format!("tip height {height} exceeds u32::MAX"))
         })
@@ -316,7 +312,10 @@ mod tests {
             .await;
 
         let client = HeadersClient::new(&mock_server.uri(), None);
-        assert!(!client.is_valid_root_for_height(VALID_ROOT, 100000).await.unwrap());
+        assert!(!client
+            .is_valid_root_for_height(VALID_ROOT, 100000)
+            .await
+            .unwrap());
         assert!(!client.is_valid_root_for_height("", 100000).await.unwrap());
     }
 
