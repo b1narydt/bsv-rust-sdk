@@ -13,7 +13,6 @@ use crate::auth::certificates::certificate::{base64_decode, base64_encode, AuthC
 use crate::auth::error::AuthError;
 use crate::primitives::public_key::PublicKey;
 use crate::primitives::random::random_bytes;
-use crate::primitives::symmetric_key::SymmetricKey;
 use crate::wallet::interfaces::{
     Certificate, CertificateType, DecryptArgs, EncryptArgs, GetPublicKeyArgs, SerialNumber,
     WalletInterface,
@@ -47,19 +46,16 @@ impl Deref for MasterCertificate {
 /// [`MasterCertificate::issue_certificate_for_subject`] when the caller does not
 /// mint a real revocation output.
 ///
-/// This is byte-for-byte identical to the TS SDK default
-/// (`getRevocationOutpoint = async (_serial) => '00'.repeat(32)`): 64 hex zeros
-/// with **no** `.vout` suffix. The absence of the `.vout` suffix is load-bearing
-/// — it changes how the outpoint is serialized in the signing preimage (see
-/// `AuthCertificate::to_binary_for_signing`). Do not "helpfully" append `.0`.
+/// Mirrors the TS SDK default (`getRevocationOutpoint = async (_serial) => '00'.repeat(32)`):
+/// 64 hex zeros. During binary serialization, bare TXIDs without a `.vout` suffix
+/// default `outputIndex` to `0` (`0x00`), matching TS SDK `Certificate.ts` and Go SDK.
 pub fn default_revocation_outpoint() -> String {
     "00".repeat(32)
 }
 
 /// The default `get_revocation_outpoint` callback for
 /// [`MasterCertificate::issue_certificate_for_subject`], reproducing the TS SDK
-/// default exactly: it ignores the serial and returns [`default_revocation_outpoint`]
-/// (`'00'.repeat(32)`).
+/// default (`'00'.repeat(32)`).
 ///
 /// Pass this (with `serial_number: None`) to issue a certificate with the default
 /// placeholder revocation outpoint.
@@ -177,7 +173,9 @@ impl MasterCertificate {
             let field_revelation_key = decrypt_result.plaintext;
 
             // Verify the key actually decrypts the field (validation step)
-            let sym_key = SymmetricKey::from_bytes(&field_revelation_key)?;
+            let sym_key = crate::auth::certificates::certificate::symmetric_key_from_legacy_bytes(
+                &field_revelation_key,
+            )?;
             let encrypted_field_value = base64_decode(&fields[field_name])?;
             let _ = sym_key.decrypt(&encrypted_field_value).map_err(|_| {
                 AuthError::CertificateValidation(format!(
@@ -364,7 +362,9 @@ impl MasterCertificate {
                 )
                 .await?;
 
-            let sym_key = SymmetricKey::from_bytes(&decrypt_result.plaintext)?;
+            let sym_key = crate::auth::certificates::certificate::symmetric_key_from_legacy_bytes(
+                &decrypt_result.plaintext,
+            )?;
             let encrypted_field_bytes = base64_decode(encrypted_value)?;
             let plaintext_bytes = sym_key.decrypt(&encrypted_field_bytes)?;
             let plaintext = String::from_utf8(plaintext_bytes).map_err(|e| {

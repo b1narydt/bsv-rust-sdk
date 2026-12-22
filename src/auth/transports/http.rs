@@ -5,6 +5,7 @@
 //! and Go simplified_http_transport.go.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::Client;
@@ -16,8 +17,33 @@ use crate::auth::error::AuthError;
 use crate::auth::types::{AuthMessage, MessageType};
 
 // ---------------------------------------------------------------------------
-// Auth header constants
+// Auth header & transport safety constants
 // ---------------------------------------------------------------------------
+
+/// Default maximum HTTP response body size for authenticated general responses (16 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default maximum HTTP response body size for handshake / non-general responses (1 MiB).
+pub const DEFAULT_MAX_HANDSHAKE_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Default TCP/TLS connect timeout for `SimplifiedHTTPTransport`.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default per-request timeout for `SimplifiedHTTPTransport`.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum error body preview captured in [`AuthError::HttpStatus`].
+const MAX_ERROR_BODY_PREVIEW_BYTES: usize = 4096;
+
+/// BRC-104 request payload deserializer bounds (P1-5).
+const MAX_AUTH_REQUEST_HEADERS: usize = 512;
+const MAX_AUTH_HEADER_KEY_BYTES: usize = 1024;
+const MAX_AUTH_HEADER_VALUE_BYTES: usize = 32 * 1024;
+const MAX_AUTH_PAYMENT_HEADER_VALUE_BYTES: usize = 256 * 1024;
+const MAX_AUTH_TOTAL_HEADER_BYTES: usize = 256 * 1024;
+const MAX_AUTH_METHOD_BYTES: usize = 64;
+const MAX_AUTH_PATH_BYTES: usize = 32 * 1024;
+const MAX_AUTH_QUERY_BYTES: usize = 32 * 1024;
 
 /// BSV Auth protocol version header.
 pub const HEADER_AUTH_VERSION: &str = "x-bsv-auth-version";
@@ -46,6 +72,85 @@ pub const HEADER_MESSAGE_TYPE: &str = "x-bsv-auth-message-type";
 /// Request ID header.
 pub const HEADER_REQUEST_ID: &str = "x-bsv-auth-request-id";
 
+fn default_http_client() -> Client {
+    // P1-1: Never follow redirects automatically (prevents replaying
+    // x-bsv-auth-*, authorization, x-bsv-payment, and body to a third-party
+    // origin and breaking BRC-104 path/host signatures), and enforce default
+    // connect/request timeouts against slowloris / hung sockets.
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+/// Stream a response body up to `max_bytes`, checking declared `Content-Length`
+/// upfront and enforcing an incremental byte ceiling per chunk (P1-1).
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, AuthError> {
+    if let Some(content_len) = response.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(AuthError::TransportError(format!(
+                "HTTP response body size {} exceeds maximum allowed {} bytes",
+                content_len, max_bytes
+            )));
+        }
+    }
+
+    let initial_cap = response
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| AuthError::TransportError(format!("failed to read response body: {}", e)))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(AuthError::TransportError(format!(
+                "HTTP response body exceeded maximum allowed {} bytes",
+                max_bytes
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
+
+/// Stream a bounded preview of an unsigned/error HTTP response body without
+/// buffering arbitrarily large payloads (P1-1 / P1-2).
+async fn read_bounded_error_preview(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < max_bytes {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 // ---------------------------------------------------------------------------
 // SimplifiedHTTPTransport
 // ---------------------------------------------------------------------------
@@ -64,6 +169,8 @@ pub const HEADER_REQUEST_ID: &str = "x-bsv-auth-request-id";
 pub struct SimplifiedHTTPTransport {
     base_url: String,
     client: Client,
+    max_response_bytes: usize,
+    max_handshake_response_bytes: usize,
     /// Sender half for incoming messages.
     incoming_tx: mpsc::Sender<AuthMessage>,
     /// Receiver half, wrapped for interior mutability (take-once pattern).
@@ -75,15 +182,38 @@ pub struct SimplifiedHTTPTransport {
 impl SimplifiedHTTPTransport {
     /// Create a new SimplifiedHTTPTransport targeting the given base URL.
     ///
-    /// Creates an mpsc channel with buffer size 32 for incoming messages.
+    /// Configures `reqwest::Client` with no automatic redirects, a 10-second
+    /// connect timeout, a 30-second request timeout, and a 16 MiB response body
+    /// ceiling (1 MiB for handshake/non-general endpoints).
     pub fn new(base_url: &str) -> Self {
+        Self::with_client(base_url, default_http_client())
+    }
+
+    /// Create a new SimplifiedHTTPTransport using a caller-supplied `reqwest::Client`.
+    pub fn with_client(base_url: &str, client: Client) -> Self {
         let (tx, rx) = mpsc::channel(32);
         SimplifiedHTTPTransport {
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: Client::new(),
+            client,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_handshake_response_bytes: DEFAULT_MAX_HANDSHAKE_RESPONSE_BYTES,
             incoming_tx: tx,
             incoming_rx: std::sync::Mutex::new(Some(rx)),
         }
+    }
+
+    /// Configure the maximum buffered response body size (in bytes) for general
+    /// HTTP responses. Handshake responses remain additionally capped at
+    /// [`DEFAULT_MAX_HANDSHAKE_RESPONSE_BYTES`] unless a smaller limit is set.
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+
+    /// Update the maximum buffered response body size (in bytes) for general
+    /// HTTP responses.
+    pub fn set_max_response_bytes(&mut self, max_bytes: usize) {
+        self.max_response_bytes = max_bytes;
     }
 
     /// Send a non-general auth message (InitialRequest, InitialResponse, etc.)
@@ -107,31 +237,41 @@ impl SimplifiedHTTPTransport {
             })?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let body_text = response.text().await.unwrap_or_default();
-            return Err(AuthError::TransportError(format!(
-                "HTTP {} from {}: {}",
-                status, url, body_text
-            )));
+            let status = response.status().as_u16();
+            let retry_after = extract_retry_after(response.headers());
+            let body_preview =
+                read_bounded_error_preview(response, MAX_ERROR_BODY_PREVIEW_BYTES).await;
+            return Err(AuthError::HttpStatus {
+                status,
+                retry_after,
+                body: body_preview,
+            });
         }
 
-        let response_text = response.text().await.map_err(|e| {
-            AuthError::TransportError(format!("failed to read response body: {}", e))
+        let cap = self
+            .max_response_bytes
+            .min(self.max_handshake_response_bytes);
+        let response_bytes = read_bounded_body(response, cap).await?;
+        let response_text = String::from_utf8(response_bytes).map_err(|e| {
+            AuthError::SerializationError(format!("non-UTF-8 auth response body: {}", e))
         })?;
 
+        let response_optional = matches!(
+            message.message_type,
+            MessageType::InitialResponse
+                | MessageType::CertificateResponse
+                | MessageType::CertificateRequest
+        );
+
         if response_text.is_empty() {
-            // For messages that don't expect a response body (e.g., CertificateResponse),
-            // an empty or non-parseable response is acceptable.
-            if message.message_type == MessageType::CertificateResponse
-                || message.message_type == MessageType::CertificateRequest
-            {
+            if response_optional {
                 return Ok(());
             }
             return Err(AuthError::TransportError("empty response body".to_string()));
         }
 
-        // Try to parse as AuthMessage. For certificate messages, the server
-        // may return a simple JSON ack that isn't a valid AuthMessage.
+        // Try to parse as AuthMessage. For non-initialRequest control messages,
+        // the peer/server may return a simple JSON ack that isn't an AuthMessage.
         match serde_json::from_str::<AuthMessage>(&response_text) {
             Ok(response_msg) => {
                 self.incoming_tx.send(response_msg).await.map_err(|e| {
@@ -139,10 +279,7 @@ impl SimplifiedHTTPTransport {
                 })?;
             }
             Err(_) => {
-                // Non-AuthMessage response is acceptable for certificate messages
-                if message.message_type != MessageType::CertificateResponse
-                    && message.message_type != MessageType::CertificateRequest
-                {
+                if !response_optional {
                     return Err(AuthError::SerializationError(format!(
                         "failed to deserialize auth response: {}",
                         response_text
@@ -210,21 +347,26 @@ impl SimplifiedHTTPTransport {
             AuthError::TransportError(format!("HTTP request to {} failed: {}", url, e))
         })?;
 
-        // Check for required auth headers in the response
+        // Check for required auth headers in the response.
+        // P1-2: Preserve status code, Retry-After header, and bounded body
+        // preview on unsigned HTTP responses (e.g. 429, 502, 503, 302, 401).
         let version = response
             .headers()
             .get(HEADER_AUTH_VERSION)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
 
-        if version.is_none() {
-            let status = response.status();
-            let _body_bytes = response.bytes().await.unwrap_or_default();
-            return Err(AuthError::TransportError(format!(
-                "HTTP {} from {} without valid BSV authentication",
-                status, url
-            )));
-        }
+        let Some(version) = version else {
+            let status = response.status().as_u16();
+            let retry_after = extract_retry_after(response.headers());
+            let body_preview =
+                read_bounded_error_preview(response, MAX_ERROR_BODY_PREVIEW_BYTES).await;
+            return Err(AuthError::HttpStatus {
+                status,
+                retry_after,
+                body: body_preview,
+            });
+        };
 
         let identity_key = response
             .headers()
@@ -291,44 +433,23 @@ impl SimplifiedHTTPTransport {
         }
         sort_signed_headers(&mut included_headers);
 
-        let body_bytes = response.bytes().await.map_err(|e| {
-            AuthError::TransportError(format!("failed to read response body: {}", e))
-        })?;
+        // P1-1: Bounded streaming read prevents OOM from oversized responses.
+        let body_bytes = read_bounded_body(response, self.max_response_bytes).await?;
 
-        // Build payload matching TS SDK format:
-        // requestId (raw bytes from base64) + varint status + headers + body
-        let mut payload_out: Vec<u8> = Vec::new();
+        let request_id_bytes = resp_request_id
+            .as_deref()
+            .and_then(|rid| base64_decode(rid).ok())
+            .unwrap_or_default();
 
-        // Request ID bytes (base64-decoded)
-        if let Some(ref rid) = resp_request_id {
-            if let Ok(decoded) = base64_decode(rid) {
-                payload_out.extend_from_slice(&decoded);
-            }
-        }
+        let payload_out = serialize_response_payload(
+            &request_id_bytes,
+            status_code,
+            &included_headers,
+            &body_bytes,
+        );
 
-        // Status code as varint
-        write_varint(&mut payload_out, status_code as u64);
-
-        // Number of included headers
-        write_varint(&mut payload_out, included_headers.len() as u64);
-        for (key, value) in &included_headers {
-            let key_bytes = key.as_bytes();
-            write_varint(&mut payload_out, key_bytes.len() as u64);
-            payload_out.extend_from_slice(key_bytes);
-            let value_bytes = value.as_bytes();
-            write_varint(&mut payload_out, value_bytes.len() as u64);
-            payload_out.extend_from_slice(value_bytes);
-        }
-
-        // Body
-        write_varint(&mut payload_out, body_bytes.len() as u64);
-        if !body_bytes.is_empty() {
-            payload_out.extend_from_slice(&body_bytes);
-        }
-
-        // SAFETY: version is guaranteed Some -- the is_none() check above returns Err early.
         let response_msg = AuthMessage {
-            version: version.unwrap_or_else(|| "0.1".to_string()),
+            version,
             message_type: msg_type,
             identity_key,
             nonce: resp_nonce,
@@ -346,6 +467,43 @@ impl SimplifiedHTTPTransport {
 
         Ok(())
     }
+}
+
+/// Serialize a BRC-104 HTTP response into its canonical signed payload format:
+/// `requestId (raw bytes) + varint(status) + varint(nHeaders) + (key, val)* + varint(bodyLen | -1) + body`.
+///
+/// Empty response bodies are encoded with signed `varint(-1)` (`0xff`×9) per
+/// BRC-104 §§6.7.3 & 6.9 and conformance vectors `auth.brc31-handshake.17`–`.20` (P0-1).
+pub fn serialize_response_payload(
+    request_id_bytes: &[u8],
+    status_code: u16,
+    headers: &[(String, String)],
+    body_bytes: &[u8],
+) -> Vec<u8> {
+    let mut sorted_headers = headers.to_vec();
+    sort_signed_headers(&mut sorted_headers);
+
+    let mut payload_out: Vec<u8> = Vec::new();
+    payload_out.extend_from_slice(request_id_bytes);
+    write_varint(&mut payload_out, status_code as u64);
+    write_varint(&mut payload_out, sorted_headers.len() as u64);
+    for (key, value) in &sorted_headers {
+        let key_bytes = key.as_bytes();
+        write_varint(&mut payload_out, key_bytes.len() as u64);
+        payload_out.extend_from_slice(key_bytes);
+        let value_bytes = value.as_bytes();
+        write_varint(&mut payload_out, value_bytes.len() as u64);
+        payload_out.extend_from_slice(value_bytes);
+    }
+
+    if body_bytes.is_empty() {
+        write_varint(&mut payload_out, VARINT_ABSENT);
+    } else {
+        write_varint(&mut payload_out, body_bytes.len() as u64);
+        payload_out.extend_from_slice(body_bytes);
+    }
+
+    payload_out
 }
 
 fn sort_signed_headers(headers: &mut [(String, String)]) {
@@ -376,12 +534,18 @@ impl Transport for SimplifiedHTTPTransport {
 // ---------------------------------------------------------------------------
 
 /// Deserialized HTTP request from an AuthMessage general payload.
-struct DeserializedRequest {
-    request_id: String,
-    method: String,
-    url_postfix: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeserializedRequest {
+    /// Base64-encoded 32-byte request ID.
+    pub request_id: String,
+    /// HTTP method (e.g., `"GET"`, `"POST"`).
+    pub method: String,
+    /// Combined path and query string (e.g., `"/api/test?q=1"`).
+    pub url_postfix: String,
+    /// Signed request headers.
+    pub headers: HashMap<String, String>,
+    /// Request body bytes (empty when absent).
+    pub body: Vec<u8>,
 }
 
 /// Sentinel value representing "absent/none" in varint-encoded payloads.
@@ -389,9 +553,43 @@ struct DeserializedRequest {
 /// to indicate an absent field (empty query string, no body, etc.).
 const VARINT_ABSENT: u64 = u64::MAX;
 
-/// Returns true if a varint-encoded length represents actual data (not absent and not zero).
-fn varint_has_data(len: u64) -> bool {
-    len > 0 && len != VARINT_ABSENT
+/// Checked slice reader for BRC-104 binary payloads (P1-5).
+fn read_checked_slice<'a>(
+    payload: &'a [u8],
+    pos: &mut usize,
+    raw_len: u64,
+    max_len: usize,
+    field: &str,
+) -> Result<&'a [u8], AuthError> {
+    if (raw_len as i64) < 0 {
+        return Err(AuthError::InvalidMessage(format!(
+            "negative length varint for {field}"
+        )));
+    }
+    let len = usize::try_from(raw_len)
+        .map_err(|_| AuthError::InvalidMessage(format!("length overflow for {field}")))?;
+    if len > max_len {
+        return Err(AuthError::InvalidMessage(format!(
+            "{field} length {len} exceeds maximum allowed {max_len} bytes"
+        )));
+    }
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| AuthError::InvalidMessage(format!("offset overflow reading {field}")))?;
+    if end > payload.len() {
+        return Err(AuthError::InvalidMessage(format!(
+            "payload truncated at {field}"
+        )));
+    }
+    let slice = &payload[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn read_strict_utf8(slice: &[u8], field: &str) -> Result<String, AuthError> {
+    std::str::from_utf8(slice)
+        .map(|s| s.to_string())
+        .map_err(|_| AuthError::InvalidMessage(format!("invalid UTF-8 in {field}")))
 }
 
 /// Deserialize a general message payload into an HTTP request structure.
@@ -403,8 +601,11 @@ fn varint_has_data(len: u64) -> bool {
 /// - varint + bytes: search/query string
 /// - varint: number of headers, then for each: varint+key, varint+value
 /// - varint + bytes: body
-fn deserialize_request_payload(payload: &[u8]) -> Result<DeserializedRequest, AuthError> {
-    let mut pos = 0;
+///
+/// Enforces overflow-safe checked arithmetic, strict UTF-8, header/field size
+/// limits, and exact trailing-byte exhaustion (P1-5).
+pub fn deserialize_request_payload(payload: &[u8]) -> Result<DeserializedRequest, AuthError> {
+    let mut pos = 0usize;
 
     if payload.len() < 32 {
         return Err(AuthError::InvalidMessage(
@@ -416,106 +617,122 @@ fn deserialize_request_payload(payload: &[u8]) -> Result<DeserializedRequest, Au
     let request_id = base64_encode(&payload[..32]);
     pos += 32;
 
-    // Method
+    // Method (optional: -1 or 0 defaults to GET)
     let (method_len, consumed) = read_varint(&payload[pos..])?;
     pos += consumed;
-    let method = if varint_has_data(method_len) {
-        let end = pos + method_len as usize;
-        if end > payload.len() {
-            return Err(AuthError::InvalidMessage(
-                "payload truncated at method".to_string(),
-            ));
-        }
-        let m = String::from_utf8_lossy(&payload[pos..end]).to_string();
-        pos = end;
-        m
-    } else {
+    let method = if method_len == 0 || method_len == VARINT_ABSENT {
         "GET".to_string()
+    } else {
+        let bytes = read_checked_slice(
+            payload,
+            &mut pos,
+            method_len,
+            MAX_AUTH_METHOD_BYTES,
+            "method",
+        )?;
+        read_strict_utf8(bytes, "method")?
     };
 
-    // Path
+    // Path (optional: -1 or 0 means empty)
     let (path_len, consumed) = read_varint(&payload[pos..])?;
     pos += consumed;
-    let path = if varint_has_data(path_len) {
-        let end = pos + path_len as usize;
-        if end > payload.len() {
-            return Err(AuthError::InvalidMessage(
-                "payload truncated at path".to_string(),
-            ));
-        }
-        let p = String::from_utf8_lossy(&payload[pos..end]).to_string();
-        pos = end;
-        p
-    } else {
+    let path = if path_len == 0 || path_len == VARINT_ABSENT {
         String::new()
+    } else {
+        let bytes = read_checked_slice(payload, &mut pos, path_len, MAX_AUTH_PATH_BYTES, "path")?;
+        read_strict_utf8(bytes, "path")?
     };
 
-    // Search/query string
+    // Search/query string (optional: -1 or 0 means empty)
     let (search_len, consumed) = read_varint(&payload[pos..])?;
     pos += consumed;
-    let search = if varint_has_data(search_len) {
-        let end = pos + search_len as usize;
-        if end > payload.len() {
-            return Err(AuthError::InvalidMessage(
-                "payload truncated at search".to_string(),
-            ));
-        }
-        let s = String::from_utf8_lossy(&payload[pos..end]).to_string();
-        pos = end;
-        s
-    } else {
+    let search = if search_len == 0 || search_len == VARINT_ABSENT {
         String::new()
+    } else {
+        let bytes = read_checked_slice(
+            payload,
+            &mut pos,
+            search_len,
+            MAX_AUTH_QUERY_BYTES,
+            "search",
+        )?;
+        read_strict_utf8(bytes, "search")?
     };
 
     // Headers
     let (n_headers_raw, consumed) = read_varint(&payload[pos..])?;
     pos += consumed;
-    let n_headers = if n_headers_raw == VARINT_ABSENT {
+    let n_headers: usize = if n_headers_raw == VARINT_ABSENT {
         0
     } else {
-        n_headers_raw
+        if (n_headers_raw as i64) < 0 {
+            return Err(AuthError::InvalidMessage(
+                "negative header count in request payload".to_string(),
+            ));
+        }
+        let n = usize::try_from(n_headers_raw).map_err(|_| {
+            AuthError::InvalidMessage("header count overflow in request payload".to_string())
+        })?;
+        if n > MAX_AUTH_REQUEST_HEADERS {
+            return Err(AuthError::InvalidMessage(format!(
+                "request header count {n} exceeds maximum allowed {MAX_AUTH_REQUEST_HEADERS}"
+            )));
+        }
+        n
     };
-    let mut headers = HashMap::new();
+    let mut headers = HashMap::with_capacity(n_headers.min(32));
+    let mut total_header_bytes = 0usize;
     for _ in 0..n_headers {
         let (key_len, consumed) = read_varint(&payload[pos..])?;
         pos += consumed;
-        let key_end = pos + key_len as usize;
-        if key_end > payload.len() {
-            return Err(AuthError::InvalidMessage(
-                "payload truncated at header key".to_string(),
-            ));
-        }
-        let key = String::from_utf8_lossy(&payload[pos..key_end]).to_string();
-        pos = key_end;
+        let key_bytes = read_checked_slice(
+            payload,
+            &mut pos,
+            key_len,
+            MAX_AUTH_HEADER_KEY_BYTES,
+            "header key",
+        )?;
+        let key = read_strict_utf8(key_bytes, "header key")?;
 
         let (val_len, consumed) = read_varint(&payload[pos..])?;
         pos += consumed;
-        let val_end = pos + val_len as usize;
-        if val_end > payload.len() {
-            return Err(AuthError::InvalidMessage(
-                "payload truncated at header value".to_string(),
-            ));
+        let val_cap = if key.eq_ignore_ascii_case("x-bsv-payment") {
+            MAX_AUTH_PAYMENT_HEADER_VALUE_BYTES
+        } else {
+            MAX_AUTH_HEADER_VALUE_BYTES
+        };
+        let val_bytes = read_checked_slice(payload, &mut pos, val_len, val_cap, "header value")?;
+        let val = read_strict_utf8(val_bytes, "header value")?;
+
+        total_header_bytes = total_header_bytes
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(val.len()))
+            .ok_or_else(|| AuthError::InvalidMessage("total header bytes overflow".to_string()))?;
+        if total_header_bytes > MAX_AUTH_TOTAL_HEADER_BYTES {
+            return Err(AuthError::InvalidMessage(format!(
+                "total request headers size exceeds maximum allowed {MAX_AUTH_TOTAL_HEADER_BYTES} bytes"
+            )));
         }
-        let val = String::from_utf8_lossy(&payload[pos..val_end]).to_string();
-        pos = val_end;
 
         headers.insert(key, val);
     }
 
-    // Body
+    // Body (optional: -1 or 0 means empty)
     let (body_len, consumed) = read_varint(&payload[pos..])?;
     pos += consumed;
-    let body = if varint_has_data(body_len) {
-        let end = pos + body_len as usize;
-        if end > payload.len() {
-            return Err(AuthError::InvalidMessage(
-                "payload truncated at body".to_string(),
-            ));
-        }
-        payload[pos..end].to_vec()
-    } else {
+    let body = if body_len == 0 || body_len == VARINT_ABSENT {
         Vec::new()
+    } else {
+        let remaining = payload.len().saturating_sub(pos);
+        read_checked_slice(payload, &mut pos, body_len, remaining, "body")?.to_vec()
     };
+
+    if pos != payload.len() {
+        return Err(AuthError::InvalidMessage(format!(
+            "request payload has {} unexpected trailing bytes",
+            payload.len() - pos
+        )));
+    }
 
     Ok(DeserializedRequest {
         request_id,

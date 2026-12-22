@@ -6,10 +6,10 @@
 //! Translated from Go SDK websocket_transport.go.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use super::Transport;
 use crate::auth::error::AuthError;
@@ -55,16 +55,22 @@ impl Default for WsOptions {
 pub struct WebSocketTransport {
     url: String,
     options: WsOptions,
-    /// Sender for outgoing messages (write task reads from this).
+    /// Sender for outgoing messages (driver task reads from this).
     outgoing_tx: mpsc::Sender<AuthMessage>,
-    /// Receiver for outgoing messages (consumed by the write task).
+    /// Receiver for outgoing messages (owned by the active driver task).
     outgoing_rx: Arc<Mutex<Option<mpsc::Receiver<AuthMessage>>>>,
     /// Sender for incoming messages.
     incoming_tx: mpsc::Sender<AuthMessage>,
     /// Receiver for incoming messages (take-once via subscribe).
-    incoming_rx: Arc<Mutex<Option<mpsc::Receiver<AuthMessage>>>>,
+    /// Uses `std::sync::Mutex` because `subscribe()` is a sync fn invoked from
+    /// inside Tokio async tasks (e.g. `Peer::new`), where `tokio::sync::Mutex::blocking_lock`
+    /// panics.
+    incoming_rx: StdMutex<Option<mpsc::Receiver<AuthMessage>>>,
     /// Whether the transport is currently connected.
     connected: Arc<AtomicBool>,
+    /// Shutdown signal broadcast to terminate the background connection driver
+    /// cleanly on `disconnect()` or `Drop`.
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl WebSocketTransport {
@@ -75,6 +81,7 @@ impl WebSocketTransport {
         let opts = options.unwrap_or_default();
         let (outgoing_tx, outgoing_rx) = mpsc::channel(32);
         let (incoming_tx, incoming_rx) = mpsc::channel(32);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
         WebSocketTransport {
             url: url.to_string(),
@@ -82,107 +89,144 @@ impl WebSocketTransport {
             outgoing_tx,
             outgoing_rx: Arc::new(Mutex::new(Some(outgoing_rx))),
             incoming_tx,
-            incoming_rx: Arc::new(Mutex::new(Some(incoming_rx))),
+            incoming_rx: StdMutex::new(Some(incoming_rx)),
             connected: Arc::new(AtomicBool::new(false)),
+            shutdown_tx,
         }
     }
 
-    /// Establish the WebSocket connection and spawn read/write background tasks.
+    /// Establish the WebSocket connection and spawn the unified connection driver task.
     ///
-    /// The read task deserializes incoming JSON text frames into AuthMessages
-    /// and pushes them to the incoming channel. The write task reads from the
-    /// outgoing channel and sends messages as JSON text frames.
+    /// The driver owns both the read and write halves of the active WebSocket stream
+    /// inside a single `tokio::select!` loop. Incoming JSON text frames are
+    /// deserialized into `AuthMessage`s and pushed to the incoming channel, while
+    /// outgoing messages are serialized and written to the active sink.
     ///
-    /// If the connection drops and `options.reconnect` is true, the read task
-    /// will attempt to reconnect with exponential backoff.
+    /// If the connection drops and `options.reconnect` is true, the driver reconnects
+    /// with bounded exponential backoff and replaces both halves atomically so sends
+    /// continue working after reconnect.
     pub async fn connect(&self) -> Result<(), AuthError> {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::connect_async;
         use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-        let (ws_stream, _response) = connect_async(&self.url).await.map_err(|e| {
-            AuthError::TransportError(format!("WebSocket connect to {} failed: {}", self.url, e))
-        })?;
-
-        self.connected.store(true, Ordering::SeqCst);
-
-        let (write_half, read_half) = ws_stream.split();
-
-        // Take the outgoing receiver (only valid on first connect)
-        let outgoing_rx = {
+        // Take the outgoing receiver before dialing so concurrent `connect()` calls
+        // cannot spawn competing drivers.
+        let mut outgoing_rx = {
             let mut guard = self.outgoing_rx.lock().await;
-            guard.take()
+            guard.take().ok_or_else(|| {
+                AuthError::TransportError("WebSocket transport is already connected".to_string())
+            })?
         };
 
-        // Spawn write task
-        if let Some(mut rx) = outgoing_rx {
-            let mut write_half = write_half;
-            tokio::spawn(async move {
-                while let Some(msg) = rx.recv().await {
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        if write_half.send(WsMessage::Text(json)).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            });
-        }
+        let ws_stream = match connect_async(&self.url).await {
+            Ok((ws_stream, _response)) => ws_stream,
+            Err(e) => {
+                // Restore outgoing_rx so the caller can retry connect().
+                *self.outgoing_rx.lock().await = Some(outgoing_rx);
+                return Err(AuthError::TransportError(format!(
+                    "WebSocket connect to {} failed: {}",
+                    self.url, e
+                )));
+            }
+        };
 
-        // Spawn read task with auto-reconnect
+        let _ = self.shutdown_tx.send(false);
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        self.connected.store(true, Ordering::SeqCst);
+
+        let (mut write_half, mut read_half) = ws_stream.split();
         let incoming_tx = self.incoming_tx.clone();
         let connected = self.connected.clone();
+        let outgoing_rx_slot = self.outgoing_rx.clone();
         let url = self.url.clone();
         let options = self.options.clone();
 
         tokio::spawn(async move {
-            let mut read_half = read_half;
             loop {
-                // Process messages from the read half
-                while let Some(result) = read_half.next().await {
-                    match result {
-                        Ok(WsMessage::Text(text)) => {
-                            if let Ok(auth_msg) = serde_json::from_str::<AuthMessage>(&text) {
-                                if incoming_tx.send(auth_msg).await.is_err() {
-                                    // Receiver dropped, stop reading
-                                    connected.store(false, Ordering::SeqCst);
-                                    return;
+                let mut should_reconnect = false;
+                let mut restore_outgoing_rx = false;
+
+                loop {
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                let _ = write_half.send(WsMessage::Close(None)).await;
+                                restore_outgoing_rx = changed.is_ok();
+                                break;
+                            }
+                        }
+                        outgoing = outgoing_rx.recv() => {
+                            match outgoing {
+                                Some(msg) => {
+                                    if let Ok(json) = serde_json::to_string(&msg) {
+                                        if write_half.send(WsMessage::Text(json)).await.is_err() {
+                                            should_reconnect = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                None => {
+                                    let _ = write_half.send(WsMessage::Close(None)).await;
+                                    break;
                                 }
                             }
                         }
-                        Ok(WsMessage::Close(_)) => {
-                            break;
-                        }
-                        Err(_) => {
-                            break;
-                        }
-                        _ => {
-                            // Ignore ping/pong/binary frames
+                        incoming = read_half.next() => {
+                            match incoming {
+                                Some(Ok(WsMessage::Text(text))) => {
+                                    if let Ok(auth_msg) = serde_json::from_str::<AuthMessage>(&text) {
+                                        if incoming_tx.send(auth_msg).await.is_err() {
+                                            restore_outgoing_rx = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
+                                    should_reconnect = true;
+                                    break;
+                                }
+                                Some(Ok(_)) => {
+                                    // Ignore ping/pong/binary frames
+                                }
+                            }
                         }
                     }
                 }
 
-                // Connection lost
                 connected.store(false, Ordering::SeqCst);
 
-                if !options.reconnect {
+                if !should_reconnect || !options.reconnect || *shutdown_rx.borrow() {
+                    if restore_outgoing_rx {
+                        *outgoing_rx_slot.lock().await = Some(outgoing_rx);
+                    }
                     return;
                 }
 
-                // Attempt reconnect with exponential backoff
+                // Attempt reconnect with capped exponential backoff (no shift overflow).
                 let mut reconnected = false;
                 for attempt in 0..options.max_retries {
-                    let delay = options.backoff_ms * (1u64 << attempt);
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    let shift = attempt.min(10);
+                    let delay = options.backoff_ms.saturating_mul(1u64 << shift);
+
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                if changed.is_ok() {
+                                    *outgoing_rx_slot.lock().await = Some(outgoing_rx);
+                                }
+                                return;
+                            }
+                        }
+                    }
 
                     match connect_async(&url).await {
-                        Ok((ws_stream, _)) => {
-                            let (_new_write, new_read) = ws_stream.split();
+                        Ok((new_ws_stream, _)) => {
+                            let (new_write, new_read) = new_ws_stream.split();
+                            write_half = new_write;
                             read_half = new_read;
                             connected.store(true, Ordering::SeqCst);
-                            // Note: write half is not reconnected here -- outgoing messages
-                            // sent during disconnect will be dropped. A full reconnect would
-                            // require coordination with the write task. For now we restore
-                            // the read side to resume receiving.
                             reconnected = true;
                             break;
                         }
@@ -193,7 +237,7 @@ impl WebSocketTransport {
                 }
 
                 if !reconnected {
-                    // Max retries exhausted
+                    *outgoing_rx_slot.lock().await = Some(outgoing_rx);
                     return;
                 }
             }
@@ -204,16 +248,24 @@ impl WebSocketTransport {
 
     /// Disconnect the transport.
     ///
-    /// Sets connected to false. The write task will exit when the outgoing
-    /// sender is dropped (or when WebSocketTransport is dropped).
+    /// Signals the background driver task to close the WebSocket stream and stop
+    /// any pending reconnect loop.
     pub async fn disconnect(&self) -> Result<(), AuthError> {
         self.connected.store(false, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
         Ok(())
     }
 
     /// Check whether the transport is currently connected.
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for WebSocketTransport {
+    fn drop(&mut self) {
+        self.connected.store(false, Ordering::SeqCst);
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
@@ -234,8 +286,9 @@ impl Transport for WebSocketTransport {
     }
 
     fn subscribe(&self) -> mpsc::Receiver<AuthMessage> {
-        let mut guard = self.incoming_rx.blocking_lock();
-        guard
+        self.incoming_rx
+            .lock()
+            .expect("incoming_rx mutex poisoned")
             .take()
             // SAFETY: subscribe() is a take-once API -- callers must only invoke once per transport.
             .expect("subscribe() can only be called once per transport")
