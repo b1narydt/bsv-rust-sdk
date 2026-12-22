@@ -11,17 +11,22 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
 
-use super::admin_token_template::OverlayAdminTokenTemplate;
+use super::admin_token_template::{validate_overlay_host_url, OverlayAdminTokenTemplate};
 use super::host_reputation::HostReputationTracker;
 use super::types::{
     LookupAnswer, LookupOutputEntry, LookupQuestion, LookupResolverConfig, Network,
 };
 use crate::services::ServicesError;
+use crate::transaction::beef::Beef;
 
 /// Maximum wait time for SLAP tracker queries (ms).
 const MAX_TRACKER_WAIT_TIME_MS: u64 = 5000;
 /// Default request timeout (ms).
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
+/// Maximum number of outputs accepted in a single binary lookup response.
+const MAX_LOOKUP_OUTPUTS: usize = 100_000;
+/// Maximum context byte length for a single lookup output entry (16 MiB).
+const MAX_LOOKUP_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of overlay hosts queried at once.
 ///
 /// Lookup is network-bound, so a fixed socket/request cap keeps fan-out and
@@ -71,9 +76,13 @@ impl LookupResolver {
             .slap_trackers
             .unwrap_or_else(|| config.network.default_slap_trackers());
         let allow_http = config.network == Network::Local;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
 
         LookupResolver {
-            client: reqwest::Client::new(),
+            client,
             network: config.network,
             slap_trackers,
             host_overrides: config.host_overrides,
@@ -246,14 +255,16 @@ impl LookupResolver {
         Ok(all_hosts)
     }
 
-    /// Extract host domains from a SLAP tracker answer.
+    /// Extract verified host domains from a SLAP tracker answer.
     fn extract_hosts_from_answer(&self, answer: &LookupAnswer, service: &str) -> Vec<String> {
         let mut hosts = Vec::new();
         if let LookupAnswer::OutputList { outputs } = answer {
             for output in outputs {
-                if let Ok(parsed) = OverlayAdminTokenTemplate::decode_from_beef(
+                if let Ok(parsed) = OverlayAdminTokenTemplate::decode_from_beef_verified(
                     &output.beef,
                     output.output_index as usize,
+                    Some("SLAP"),
+                    self.allow_http,
                 ) {
                     if parsed.protocol == "SLAP"
                         && parsed.topic_or_service == service
@@ -274,15 +285,10 @@ impl LookupResolver {
         question: &LookupQuestion,
         timeout_ms: u64,
     ) -> Result<LookupAnswer, ServicesError> {
-        // Validate URL scheme.
-        if !self.allow_http && !host.starts_with("https:") {
-            return Err(ServicesError::Http(format!(
-                "HTTPS required but host URL is: {}",
-                host
-            )));
-        }
+        // Validate URL scheme and origin (rejects non-HTTPS / private hosts unless Local).
+        let normalized_host = validate_overlay_host_url(host, self.allow_http)?;
 
-        let url = format!("{}/lookup", host);
+        let url = format!("{normalized_host}/lookup");
         let started_at = Instant::now();
 
         let result = self
@@ -302,12 +308,19 @@ impl LookupResolver {
 
         match result {
             Ok(response) => {
-                if !response.status().is_success() {
-                    let mut rep = self.reputation.write().await;
-                    rep.record_failure(host, Some(&format!("HTTP {}", response.status().as_u16())));
+                let status = response.status();
+                if !status.is_success() {
+                    let code = status.as_u16();
+                    // 4xx responses (except 408 Request Timeout and 429 Too Many Requests)
+                    // are treated as neutral rather than host failures (TS LookupResolver parity).
+                    let should_penalize =
+                        code == 408 || code == 429 || !(400..500).contains(&code);
+                    if should_penalize {
+                        let mut rep = self.reputation.write().await;
+                        rep.record_failure(host, Some(&format!("HTTP {code}")));
+                    }
                     return Err(ServicesError::Http(format!(
-                        "Lookup failed: HTTP {}",
-                        response.status()
+                        "Lookup failed: HTTP {status}"
                     )));
                 }
 
@@ -318,7 +331,14 @@ impl LookupResolver {
                     .unwrap_or("")
                     .to_string();
 
-                let answer = if content_type == "application/octet-stream" {
+                let mime_essence = content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+
+                let answer = if mime_essence == "application/octet-stream" {
                     let bytes = response
                         .bytes()
                         .await
@@ -331,14 +351,12 @@ impl LookupResolver {
                         .map_err(|e| ServicesError::Serialization(e.to_string()))?
                 };
 
-                // Record success.
-                let is_valid =
-                    matches!(&answer, LookupAnswer::OutputList { outputs } if !outputs.is_empty());
-                let mut rep = self.reputation.write().await;
-                if is_valid {
+                // Record success for any well-formed LookupAnswer, including empty
+                // OutputList and FreeformResult (do not penalize healthy hosts for
+                // returning zero matching results or freeform payloads).
+                {
+                    let mut rep = self.reputation.write().await;
                     rep.record_success(host, latency_ms);
-                } else {
-                    rep.record_failure(host, Some("Invalid lookup response"));
                 }
 
                 Ok(answer)
@@ -351,14 +369,35 @@ impl LookupResolver {
         }
     }
 
-    /// Parse a binary overlay response (application/octet-stream).
+    /// Parse a binary overlay response (`application/octet-stream`).
     ///
-    /// Format: varint(count) [32-byte txid, varint(outputIndex), varint(contextLen), context...]* [BEEF]
-    fn parse_binary_response(&self, data: &[u8]) -> Result<LookupAnswer, ServicesError> {
+    /// Format: `varint(count) [32-byte txid, varint(outputIndex), varint(contextLen), context...]* [BEEF]`
+    ///
+    /// Extracts a per-entry AtomicBEEF (`beef.to_binary_atomic(&txid)`) for each
+    /// outpoint so every `LookupOutputEntry` resolves to its own subject transaction
+    /// rather than cloning the shared multi-transaction BEEF (TS `LookupResolver.ts:969-1005`).
+    pub(crate) fn parse_binary_response(&self, data: &[u8]) -> Result<LookupAnswer, ServicesError> {
         let mut pos = 0;
-        let n_outpoints = read_varint(data, &mut pos)?;
+        let n_outpoints_u64 = read_varint_u64(data, &mut pos)?;
+        let n_outpoints = usize::try_from(n_outpoints_u64).map_err(|_| {
+            ServicesError::Serialization("binary response: outpoint count overflow".to_string())
+        })?;
+        if n_outpoints > MAX_LOOKUP_OUTPUTS {
+            return Err(ServicesError::Serialization(format!(
+                "binary response: outpoint count {n_outpoints} exceeds maximum {MAX_LOOKUP_OUTPUTS}"
+            )));
+        }
+        // Each outpoint requires at least 32 (txid) + 1 (outputIndex) + 1 (contextLen) = 34 bytes.
+        let min_bytes = n_outpoints.checked_mul(34).ok_or_else(|| {
+            ServicesError::Serialization("binary response: outpoint size overflow".to_string())
+        })?;
+        if min_bytes > data.len().saturating_sub(pos) {
+            return Err(ServicesError::Serialization(
+                "binary response: declared outpoint count exceeds remaining bytes".to_string(),
+            ));
+        }
 
-        let mut outpoints = Vec::new();
+        let mut outpoints = Vec::with_capacity(n_outpoints);
         for _ in 0..n_outpoints {
             if pos + 32 > data.len() {
                 return Err(ServicesError::Serialization(
@@ -368,10 +407,26 @@ impl LookupResolver {
             let txid = hex_encode(&data[pos..pos + 32]);
             pos += 32;
 
-            let output_index = read_varint(data, &mut pos)? as u32;
-            let context_length = read_varint(data, &mut pos)?;
+            let output_index_u64 = read_varint_u64(data, &mut pos)?;
+            let output_index = u32::try_from(output_index_u64).map_err(|_| {
+                ServicesError::Serialization(
+                    "binary response: output index exceeds u32::MAX".to_string(),
+                )
+            })?;
+
+            let context_length_u64 = read_varint_u64(data, &mut pos)?;
+            let context_length = usize::try_from(context_length_u64).map_err(|_| {
+                ServicesError::Serialization(
+                    "binary response: context length overflow".to_string(),
+                )
+            })?;
+            if context_length > MAX_LOOKUP_CONTEXT_BYTES {
+                return Err(ServicesError::Serialization(format!(
+                    "binary response: context length {context_length} exceeds maximum"
+                )));
+            }
             let context = if context_length > 0 {
-                if pos + context_length > data.len() {
+                if context_length > data.len().saturating_sub(pos) {
                     return Err(ServicesError::Serialization(
                         "binary response: truncated context".to_string(),
                     ));
@@ -386,24 +441,61 @@ impl LookupResolver {
             outpoints.push((txid, output_index, context));
         }
 
-        // Remaining data is BEEF.
-        let beef = if pos < data.len() {
-            data[pos..].to_vec()
-        } else {
-            Vec::new()
-        };
+        if outpoints.is_empty() {
+            return Ok(LookupAnswer::OutputList {
+                outputs: Vec::new(),
+            });
+        }
 
-        let outputs = outpoints
-            .into_iter()
-            .map(|(_txid, output_index, context)| LookupOutputEntry {
-                beef: beef.clone(),
+        // Remaining data is the shared BEEF containing all referenced transactions.
+        if pos >= data.len() {
+            return Err(ServicesError::Serialization(
+                "binary response: missing trailing BEEF payload".to_string(),
+            ));
+        }
+        let beef_obj = Beef::from_binary(&mut std::io::Cursor::new(&data[pos..])).map_err(|e| {
+            ServicesError::Serialization(format!("binary response: failed to parse BEEF: {e}"))
+        })?;
+
+        let mut beef_by_txid: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut outputs = Vec::with_capacity(outpoints.len());
+        for (txid, output_index, context) in outpoints {
+            let atomic_beef = if let Some(cached) = beef_by_txid.get(&txid) {
+                cached.clone()
+            } else {
+                let bytes = beef_obj.to_binary_atomic(&txid).map_err(|e| {
+                    ServicesError::Serialization(format!(
+                        "binary response: txid {txid} missing or invalid in BEEF: {e}"
+                    ))
+                })?;
+                beef_by_txid.insert(txid.clone(), bytes.clone());
+                bytes
+            };
+
+            outputs.push(LookupOutputEntry {
+                beef: atomic_beef,
                 output_index,
                 context,
-            })
-            .collect();
+            });
+        }
 
         Ok(LookupAnswer::OutputList { outputs })
     }
+}
+
+/// Compute a canonical deduplication key `(subject_txid, output_index)` for a
+/// lookup output entry so identical outpoints served with different BEEF ancestry
+/// deduplicate cleanly. Falls back to raw BEEF hex if `beef` is not parseable BEEF.
+fn output_dedup_key(output: &LookupOutputEntry) -> String {
+    if let Ok(parsed) = Beef::from_binary(&mut std::io::Cursor::new(&output.beef)) {
+        if let Some(txid) = parsed
+            .atomic_txid
+            .or_else(|| parsed.txs.last().map(|t| t.txid.clone()))
+        {
+            return format!("{}.{}", txid, output.output_index);
+        }
+    }
+    format!("{}.{}", hex_encode(&output.beef), output.output_index)
 }
 
 /// Collect host answers while preserving best-effort aggregation semantics.
@@ -432,7 +524,7 @@ where
             Ok(LookupAnswer::OutputList { outputs }) => {
                 any_success = true;
                 for output in outputs {
-                    let key = format!("{}.{}", hex_encode(&output.beef), output.output_index);
+                    let key = output_dedup_key(&output);
                     outputs_map.entry(key).or_insert(output);
                 }
             }
@@ -459,8 +551,8 @@ where
     })
 }
 
-/// Read a varint from a byte slice at the given position.
-fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, ServicesError> {
+/// Read a varint (`u64`) from a byte slice at the given position.
+fn read_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64, ServicesError> {
     if *pos >= data.len() {
         return Err(ServicesError::Serialization(
             "varint: unexpected end of data".to_string(),
@@ -469,14 +561,14 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, ServicesError> {
     let first = data[*pos];
     *pos += 1;
     match first {
-        0..=0xfc => Ok(first as usize),
+        0..=0xfc => Ok(first as u64),
         0xfd => {
             if *pos + 2 > data.len() {
                 return Err(ServicesError::Serialization(
                     "varint: truncated u16".to_string(),
                 ));
             }
-            let val = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as usize;
+            let val = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as u64;
             *pos += 2;
             Ok(val)
         }
@@ -488,7 +580,7 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, ServicesError> {
             }
             let val =
                 u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]])
-                    as usize;
+                    as u64;
             *pos += 4;
             Ok(val)
         }
@@ -507,7 +599,7 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize, ServicesError> {
                 data[*pos + 5],
                 data[*pos + 6],
                 data[*pos + 7],
-            ]) as usize;
+            ]);
             *pos += 8;
             Ok(val)
         }
@@ -607,7 +699,7 @@ mod tests {
     fn test_read_varint_single_byte() {
         let data = [0x42];
         let mut pos = 0;
-        assert_eq!(read_varint(&data, &mut pos).unwrap(), 0x42);
+        assert_eq!(read_varint_u64(&data, &mut pos).unwrap(), 0x42);
         assert_eq!(pos, 1);
     }
 
@@ -615,7 +707,7 @@ mod tests {
     fn test_read_varint_two_byte() {
         let data = [0xfd, 0x00, 0x01];
         let mut pos = 0;
-        assert_eq!(read_varint(&data, &mut pos).unwrap(), 256);
+        assert_eq!(read_varint_u64(&data, &mut pos).unwrap(), 256);
         assert_eq!(pos, 3);
     }
 

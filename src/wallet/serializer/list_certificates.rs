@@ -40,13 +40,13 @@ pub fn deserialize_list_certificates_args(
     let mut r = std::io::Cursor::new(data);
     // Certifiers
     let certifiers_len = read_varint(&mut r)?;
-    let mut certifiers = Vec::with_capacity(certifiers_len as usize);
+    let mut certifiers = Vec::with_capacity(bounded_capacity(certifiers_len)?);
     for _ in 0..certifiers_len {
         certifiers.push(read_public_key(&mut r)?);
     }
     // Types
     let types_len = read_varint(&mut r)?;
-    let mut types = Vec::with_capacity(types_len as usize);
+    let mut types = Vec::with_capacity(bounded_capacity(types_len)?);
     for _ in 0..types_len {
         let mut type_bytes = [0u8; 32];
         let tb = read_raw_bytes(&mut r, SIZE_TYPE)?;
@@ -113,8 +113,8 @@ pub fn deserialize_list_certificates_result(
     data: &[u8],
 ) -> Result<ListCertificatesResult, WalletError> {
     let mut r = std::io::Cursor::new(data);
-    let total_certificates = read_varint(&mut r)? as u32;
-    let mut certificates = Vec::with_capacity(total_certificates as usize);
+    let total_certificates = read_varint_u32(&mut r)?;
+    let mut certificates = Vec::with_capacity(bounded_capacity(total_certificates as u64)?);
     for _ in 0..total_certificates {
         // Certificate from length-prefixed bytes
         let cert_bytes = read_bytes(&mut r)?;
@@ -123,7 +123,7 @@ pub fn deserialize_list_certificates_result(
         let keyring_flag = read_byte(&mut r)?;
         let keyring = if keyring_flag == 1 {
             let keyring_len = read_varint(&mut r)?;
-            let mut map = IndexMap::with_capacity(keyring_len as usize);
+            let mut map = IndexMap::with_capacity(bounded_capacity(keyring_len)?);
             for _ in 0..keyring_len {
                 let key = read_string(&mut r)?;
                 let value_bytes = read_bytes(&mut r)?;

@@ -9,9 +9,15 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use super::types::{contact_protocol, Contact};
+use crate::script::locking_script::LockingScript;
+use crate::script::templates::push_drop::{self, LockPosition, PushDrop};
+use crate::script::templates::ScriptTemplateUnlock;
 use crate::services::ServicesError;
+use crate::transaction::beef::Beef;
 use crate::wallet::interfaces::{
-    CreateHmacArgs, DecryptArgs, EncryptArgs, ListOutputsArgs, OutputInclude,
+    AbortActionArgs, CreateActionArgs, CreateActionInput, CreateActionOptions, CreateActionOutput,
+    CreateHmacArgs, DecryptArgs, EncryptArgs, ListOutputsArgs, OutputInclude, SignActionArgs,
+    SignActionSpend,
 };
 use crate::wallet::types::{
     BooleanDefaultFalse, BooleanDefaultTrue, Counterparty, CounterpartyType,
@@ -30,6 +36,41 @@ where
     Fut: std::future::Future,
 {
     (index, future.await)
+}
+
+/// Source UTXO metadata extracted from `list_outputs` for spending a PushDrop contact output.
+struct ContactSpendSpec {
+    outpoint: String,
+    key_id: String,
+    satoshis: u64,
+    locking_script: LockingScript,
+}
+
+/// Parse a canonical `"<64-hex-txid>.<vout>"` outpoint string.
+fn parse_outpoint(outpoint: &str) -> Option<(String, usize)> {
+    let (txid, vout_str) = outpoint.split_once('.')?;
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let vout: usize = vout_str.parse().ok()?;
+    Some((txid.to_ascii_lowercase(), vout))
+}
+
+/// Resolve canonical input outpoint from a TransactionInput.
+fn tx_input_outpoint(input: &crate::transaction::TransactionInput) -> Result<String, ServicesError> {
+    let txid = if let Some(ref s) = input.source_txid {
+        s.to_ascii_lowercase()
+    } else if let Some(ref src_tx) = input.source_transaction {
+        src_tx
+            .id()
+            .map_err(|e| ServicesError::Identity(format!("Failed to compute input txid: {e}")))?
+            .to_ascii_lowercase()
+    } else {
+        return Err(ServicesError::Identity(
+            "Signable contact transaction input is missing source txid".to_string(),
+        ));
+    };
+    Ok(format!("{txid}.{}", input.source_output_index))
 }
 
 /// ContactsManager manages contacts with an in-memory cache and wallet-backed
@@ -57,30 +98,252 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
         }
     }
 
-    /// Add or update a contact in the cache and wallet storage.
-    ///
-    /// Encrypts the contact data with the wallet and stores it in the
-    /// "contacts" basket with an HMAC tag for efficient lookup.
-    pub async fn add_contact(&self, contact: &Contact) -> Result<(), ServicesError> {
-        // Update in-memory cache.
-        {
-            let mut cache = self.cache.write().await;
-            cache.insert(contact.identity_key.clone(), contact.clone());
+    /// Collect spendable existing contact outputs for a given identity key tag.
+    async fn find_existing_contact_spends(
+        &self,
+        tag_str: &str,
+        identity_key: &str,
+    ) -> Result<(Option<Vec<u8>>, Vec<ContactSpendSpec>), ServicesError> {
+        let list_result = self
+            .wallet
+            .list_outputs(
+                ListOutputsArgs {
+                    basket: "contacts".to_string(),
+                    tags: vec![tag_str.to_string()],
+                    tag_query_mode: None,
+                    include: Some(OutputInclude::EntireTransactions),
+                    include_custom_instructions: BooleanDefaultFalse(Some(true)),
+                    include_tags: BooleanDefaultFalse(Some(false)),
+                    include_labels: BooleanDefaultFalse(Some(false)),
+                    limit: Some(100),
+                    offset: None,
+                    seek_permission: BooleanDefaultTrue(Some(true)),
+                },
+                self.originator.as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                ServicesError::Identity(format!("Failed to list existing contact outputs: {e}"))
+            })?;
+
+        if list_result.outputs.is_empty() {
+            return Ok((None, Vec::new()));
         }
 
+        let parsed_beef = match list_result.beef.as_deref() {
+            Some(bytes) if !bytes.is_empty() => Some(
+                Beef::from_binary_strict(bytes)
+                    .map_err(|e| ServicesError::Identity(format!("Invalid contacts BEEF: {e}")))?,
+            ),
+            _ => None,
+        };
+
+        let mut specs = Vec::new();
+        for output in &list_result.outputs {
+            if !output.spendable {
+                continue;
+            }
+            let key_id = output
+                .custom_instructions
+                .as_deref()
+                .and_then(|ci| serde_json::from_str::<serde_json::Value>(ci).ok())
+                .and_then(|v| v.get("keyID").and_then(|k| k.as_str()).map(|s| s.to_string()))
+                .unwrap_or_else(|| identity_key.to_string());
+
+            let (locking_script, satoshis) = if let (Some(ref beef), Some((txid, vout))) =
+                (&parsed_beef, parse_outpoint(&output.outpoint))
+            {
+                let src_tx = beef
+                    .find_txid(&txid)
+                    .and_then(|btx| btx.tx.as_ref())
+                    .ok_or_else(|| {
+                        ServicesError::Identity(format!(
+                            "Contacts BEEF missing transaction {txid}"
+                        ))
+                    })?;
+                let src_out = src_tx.outputs.get(vout).ok_or_else(|| {
+                    ServicesError::Identity(format!(
+                        "Contacts BEEF output index {vout} out of bounds for {txid}"
+                    ))
+                })?;
+                (
+                    src_out.locking_script.clone(),
+                    src_out.satoshis.unwrap_or(output.satoshis),
+                )
+            } else if let Some(ref script_bytes) = output.locking_script {
+                (LockingScript::from_binary(script_bytes), output.satoshis)
+            } else {
+                return Err(ServicesError::Identity(format!(
+                    "Contact output {} is missing source BEEF and locking script",
+                    output.outpoint
+                )));
+            };
+
+            specs.push(ContactSpendSpec {
+                outpoint: output.outpoint.clone(),
+                key_id,
+                satoshis,
+                locking_script,
+            });
+        }
+
+        Ok((list_result.beef, specs))
+    }
+
+    /// Sign any PushDrop inputs in a signable contact transaction and finalize via `sign_action`.
+    async fn complete_contact_action(
+        &self,
+        create_result: crate::wallet::interfaces::CreateActionResult,
+        spends_meta: &[ContactSpendSpec],
+    ) -> Result<(), ServicesError> {
+        if let Some(signable) = create_result.signable_transaction {
+            let reference = signable.reference.clone();
+            let sign_outcome: Result<HashMap<u32, SignActionSpend>, ServicesError> = async {
+                let beef = Beef::from_binary_strict(&signable.tx).map_err(|e| {
+                    ServicesError::Identity(format!("Invalid signable contact BEEF: {e}"))
+                })?;
+                let tx = beef.into_transaction().map_err(|e| {
+                    ServicesError::Identity(format!(
+                        "Failed to extract signable contact transaction: {e}"
+                    ))
+                })?;
+
+                let by_outpoint: HashMap<String, &ContactSpendSpec> = spends_meta
+                    .iter()
+                    .map(|s| (s.outpoint.to_ascii_lowercase(), s))
+                    .collect();
+
+                let pushdrop = PushDrop::new(self.wallet.as_ref(), self.originator.clone());
+                let scope = PushDrop::<W>::default_sighash_type() as u32;
+                let mut spends = HashMap::new();
+
+                for (idx, input) in tx.inputs.iter().enumerate() {
+                    let outpoint = tx_input_outpoint(input)?;
+                    if let Some(spec) = by_outpoint.get(&outpoint) {
+                        let preimage = tx
+                            .sighash_preimage(idx, scope, spec.satoshis, &spec.locking_script)
+                            .map_err(|e| {
+                                ServicesError::Identity(format!(
+                                    "Failed to compute contact sighash preimage: {e}"
+                                ))
+                            })?;
+                        let unlocking_script = pushdrop
+                            .unlock(
+                                contact_protocol(),
+                                &spec.key_id,
+                                Counterparty {
+                                    counterparty_type: CounterpartyType::Self_,
+                                    public_key: None,
+                                },
+                            )
+                            .sign(&preimage)
+                            .await
+                            .map_err(|e| {
+                                ServicesError::Identity(format!(
+                                    "Failed to sign contact PushDrop input: {e}"
+                                ))
+                            })?;
+                        spends.insert(
+                            idx as u32,
+                            SignActionSpend {
+                                unlocking_script: unlocking_script.to_binary(),
+                                sequence_number: None,
+                            },
+                        );
+                    }
+                }
+
+                if spends.len() != spends_meta.len() {
+                    return Err(ServicesError::Identity(format!(
+                        "Signable contact transaction matched {} of {} expected contact inputs",
+                        spends.len(),
+                        spends_meta.len()
+                    )));
+                }
+
+                Ok(spends)
+            }
+            .await;
+
+            let spends = match sign_outcome {
+                Ok(spends) => spends,
+                Err(err) => {
+                    let _ = self
+                        .wallet
+                        .abort_action(
+                            AbortActionArgs { reference },
+                            self.originator.as_deref(),
+                        )
+                        .await;
+                    return Err(err);
+                }
+            };
+
+            let signed = self
+                .wallet
+                .sign_action(
+                    SignActionArgs {
+                        reference,
+                        spends,
+                        options: None,
+                    },
+                    self.originator.as_deref(),
+                )
+                .await
+                .map_err(|e| {
+                    ServicesError::Identity(format!("Failed to sign contact action: {e}"))
+                })?;
+
+            if signed.tx.is_none() && signed.txid.is_none() {
+                return Err(ServicesError::Identity(
+                    "Wallet sign_action returned neither tx nor txid for contact action"
+                        .to_string(),
+                ));
+            }
+            return Ok(());
+        }
+
+        if create_result.tx.is_none() && create_result.txid.is_none() {
+            return Err(ServicesError::Identity(
+                "Wallet create_action returned neither tx, txid, nor signable_transaction for contact action"
+                    .to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Add or update a contact in the cache and wallet storage.
+    ///
+    /// Encrypts the contact data with the wallet, locks it into a PushDrop
+    /// token, spends any previous contact output for this identity key, and
+    /// persists the new output in the `"contacts"` basket via `create_action`
+    /// (and `sign_action` when updating).
+    pub async fn add_contact(&self, contact: &Contact) -> Result<(), ServicesError> {
         // Compute HMAC of identity key for tag-based lookup.
-        let _hmac_tag = self.compute_identity_hmac(&contact.identity_key).await?;
+        let hmac_tag = self.compute_identity_hmac(&contact.identity_key).await?;
+        let tag_str = format!("identityKey {}", hex_encode(&hmac_tag));
+
+        // Check for existing outputs for this identity key so updates spend them.
+        let (existing_beef, existing_spends) = self
+            .find_existing_contact_spends(&tag_str, &contact.identity_key)
+            .await?;
+
+        let key_id = existing_spends
+            .first()
+            .map(|s| s.key_id.clone())
+            .unwrap_or_else(|| contact.identity_key.clone());
 
         // Encrypt contact data.
         let contact_json =
             serde_json::to_vec(contact).map_err(|e| ServicesError::Serialization(e.to_string()))?;
 
-        let _encrypt_result = self
+        let encrypt_result = self
             .wallet
             .encrypt(
                 EncryptArgs {
                     protocol_id: contact_protocol(),
-                    key_id: contact.identity_key.clone(),
+                    key_id: key_id.clone(),
                     counterparty: Counterparty {
                         counterparty_type: CounterpartyType::Self_,
                         public_key: None,
@@ -95,23 +358,154 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
             .await
             .map_err(|e| ServicesError::Identity(format!("Failed to encrypt contact: {}", e)))?;
 
-        // In a full implementation, we would create a PushDrop token with the
-        // encrypted data and store it in the contacts basket via createAction.
-        // For now, the cache serves as the primary store.
+        // Build PushDrop locking script containing the encrypted contact payload.
+        let locking_script = PushDrop::new(self.wallet.as_ref(), self.originator.clone())
+            .lock(
+                vec![encrypt_result.ciphertext],
+                contact_protocol(),
+                &key_id,
+                Counterparty {
+                    counterparty_type: CounterpartyType::Self_,
+                    public_key: None,
+                },
+                false,
+                true,
+                LockPosition::Before,
+            )
+            .await
+            .map_err(|e| {
+                ServicesError::Identity(format!("Failed to lock contact PushDrop token: {e}"))
+            })?;
+
+        let inputs: Vec<CreateActionInput> = existing_spends
+            .iter()
+            .map(|spec| CreateActionInput {
+                outpoint: spec.outpoint.clone(),
+                input_description: "Spend previous contact output".to_string(),
+                unlocking_script: None,
+                unlocking_script_length: Some(74),
+                sequence_number: None,
+            })
+            .collect();
+
+        let label_name = if contact.name.is_empty() {
+            contact.identity_key.chars().take(10).collect::<String>()
+        } else {
+            contact.name.clone()
+        };
+        let is_update = !inputs.is_empty();
+        let custom_instructions = serde_json::json!({ "keyID": key_id }).to_string();
+
+        let create_result = self
+            .wallet
+            .create_action(
+                CreateActionArgs {
+                    description: if is_update {
+                        "Update Contact".to_string()
+                    } else {
+                        "Save Contact".to_string()
+                    },
+                    input_beef: if is_update { existing_beef } else { None },
+                    inputs: if is_update { Some(inputs) } else { None },
+                    outputs: Some(vec![CreateActionOutput {
+                        locking_script: Some(locking_script.to_binary()),
+                        satoshis: 1,
+                        output_description: if is_update {
+                            format!("Updated Contact: {label_name}")
+                        } else {
+                            format!("New Contact: {label_name}")
+                        },
+                        basket: Some("contacts".to_string()),
+                        custom_instructions: Some(custom_instructions),
+                        tags: Some(vec![tag_str]),
+                    }]),
+                    lock_time: None,
+                    version: None,
+                    labels: None,
+                    options: Some(CreateActionOptions {
+                        accept_delayed_broadcast: BooleanDefaultTrue(Some(false)),
+                        randomize_outputs: BooleanDefaultTrue(Some(false)),
+                        ..Default::default()
+                    }),
+                    reference: None,
+                },
+                self.originator.as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                ServicesError::Identity(format!("Failed to create contact action: {e}"))
+            })?;
+
+        self.complete_contact_action(create_result, &existing_spends)
+            .await?;
+
+        // Persist succeeded — now update in-memory cache.
+        {
+            let mut cache = self.cache.write().await;
+            cache.insert(contact.identity_key.clone(), contact.clone());
+        }
 
         Ok(())
     }
 
     /// Remove a contact from the cache and wallet storage.
+    ///
+    /// Looks up any existing outputs tagged with the identity key's HMAC in the
+    /// `"contacts"` basket and spends them without creating a replacement output.
     pub async fn remove_contact(&self, identity_key: &str) -> Result<(), ServicesError> {
-        // Remove from in-memory cache.
+        let hmac_tag = self.compute_identity_hmac(identity_key).await?;
+        let tag_str = format!("identityKey {}", hex_encode(&hmac_tag));
+
+        let (existing_beef, existing_spends) = self
+            .find_existing_contact_spends(&tag_str, identity_key)
+            .await?;
+
+        if !existing_spends.is_empty() {
+            let inputs: Vec<CreateActionInput> = existing_spends
+                .iter()
+                .map(|spec| CreateActionInput {
+                    outpoint: spec.outpoint.clone(),
+                    input_description: "Spend contact output to remove".to_string(),
+                    unlocking_script: None,
+                    unlocking_script_length: Some(74),
+                    sequence_number: None,
+                })
+                .collect();
+
+            let create_result = self
+                .wallet
+                .create_action(
+                    CreateActionArgs {
+                        description: "Remove Contact".to_string(),
+                        input_beef: existing_beef,
+                        inputs: Some(inputs),
+                        outputs: Some(vec![]),
+                        lock_time: None,
+                        version: None,
+                        labels: None,
+                        options: Some(CreateActionOptions {
+                            accept_delayed_broadcast: BooleanDefaultTrue(Some(false)),
+                            randomize_outputs: BooleanDefaultTrue(Some(false)),
+                            ..Default::default()
+                        }),
+                        reference: None,
+                    },
+                    self.originator.as_deref(),
+                )
+                .await
+                .map_err(|e| {
+                    ServicesError::Identity(format!("Failed to create contact removal action: {e}"))
+                })?;
+
+            self.complete_contact_action(create_result, &existing_spends)
+                .await?;
+        }
+
+        // Remove from in-memory cache after wallet spend completes.
         {
             let mut cache = self.cache.write().await;
             cache.remove(identity_key);
         }
-
-        // In a full implementation, we would find the contact's UTXO via HMAC
-        // tag lookup and spend it (without creating a replacement output).
 
         Ok(())
     }
@@ -332,12 +726,23 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
         Ok(result.hmac)
     }
 
-    /// Attempt to decrypt contact data from a locking script.
+    /// Decode a PushDrop locking script and decrypt the contact payload in `fields[0]`.
     async fn decrypt_contact_data(
         &self,
-        ciphertext: &[u8],
+        locking_script_bytes: &[u8],
         key_id: &str,
     ) -> Result<Contact, ServicesError> {
+        let locking_script = LockingScript::from_binary(locking_script_bytes);
+        let decoded = push_drop::decode(&locking_script)
+            .or_else(|_| push_drop::decode_with_position(&locking_script, LockPosition::After))
+            .map_err(|e| {
+                ServicesError::Identity(format!("Failed to decode contact PushDrop script: {e}"))
+            })?;
+
+        let ciphertext = decoded.fields.first().ok_or_else(|| {
+            ServicesError::Identity("Contact PushDrop token has no ciphertext field".to_string())
+        })?;
+
         let result = self
             .wallet
             .decrypt(
@@ -348,7 +753,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
                         counterparty_type: CounterpartyType::Self_,
                         public_key: None,
                     },
-                    ciphertext: ciphertext.to_vec(),
+                    ciphertext: ciphertext.clone(),
                     privileged: false,
                     privileged_reason: None,
                     seek_permission: None,
@@ -364,10 +769,11 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
 
     async fn decrypt_contact_data_with_owned_key(
         &self,
-        ciphertext: &[u8],
+        locking_script_bytes: &[u8],
         key_id: String,
     ) -> Result<Contact, ServicesError> {
-        self.decrypt_contact_data(ciphertext, &key_id).await
+        self.decrypt_contact_data(locking_script_bytes, &key_id)
+            .await
     }
 }
 
@@ -625,9 +1031,20 @@ mod tests {
     }
 
     fn output(key_id: &str) -> Output {
+        use crate::script::op::Op;
+        use crate::script::script::Script;
+        use crate::script::script_chunk::ScriptChunk;
+        let pubkey_der = crate::wallet::anyone_pubkey().to_der();
+        let data = key_id.as_bytes().to_vec();
+        let script = Script::from_chunks(vec![
+            ScriptChunk::new_raw(pubkey_der.len() as u8, Some(pubkey_der)),
+            ScriptChunk::new_opcode(Op::OpCheckSig),
+            ScriptChunk::new_raw(data.len() as u8, Some(data)),
+            ScriptChunk::new_opcode(Op::OpDrop),
+        ]);
         Output {
             satoshis: 1,
-            locking_script: Some(key_id.as_bytes().to_vec()),
+            locking_script: Some(LockingScript::from_script(script).to_binary()),
             spendable: true,
             custom_instructions: Some(format!(r#"{{"keyID":"{key_id}"}}"#)),
             tags: None,

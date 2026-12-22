@@ -3,7 +3,7 @@
 //! Translates the TS SDK IdentityClient.ts. Provides identity resolution by
 //! key or attributes, with ContactsManager cache override support.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -12,12 +12,20 @@ use super::contacts_manager::ContactsManager;
 use super::types::{
     default_identity, Contact, DisplayableIdentity, IdentityClientOptions, KnownIdentityTypes,
 };
+use crate::script::templates::push_drop::{LockPosition, PushDrop};
+use crate::services::overlay_tools::lookup_resolver::LookupResolver;
+use crate::services::overlay_tools::topic_broadcaster::TopicBroadcaster;
+use crate::services::overlay_tools::types::{
+    LookupResolverConfig, Network as OverlayNetwork, TopicBroadcasterConfig,
+};
 use crate::services::ServicesError;
 use crate::wallet::interfaces::{
-    CertificateType, DiscoverByAttributesArgs, DiscoverByIdentityKeyArgs, IdentityCertificate,
-    ProveCertificateArgs,
+    CertificateType, CreateActionArgs, CreateActionOptions, CreateActionOutput,
+    DiscoverByAttributesArgs, DiscoverByIdentityKeyArgs, IdentityCertificate, ProveCertificateArgs,
 };
-use crate::wallet::types::BooleanDefaultFalse;
+use crate::wallet::types::{
+    BooleanDefaultFalse, BooleanDefaultTrue, Counterparty, CounterpartyType,
+};
 use crate::wallet::WalletInterface;
 
 /// IdentityClient resolves displayable identities from the overlay network
@@ -31,10 +39,11 @@ pub struct IdentityClient<W: WalletInterface + ?Sized> {
     /// Contacts manager with in-memory cache.
     contacts_manager: ContactsManager<W>,
     /// Configuration options.
-    #[allow(dead_code)]
     options: IdentityClientOptions,
     /// Optional originator domain name.
     originator: Option<String>,
+    /// Optional pre-configured TopicBroadcaster (e.g. with a custom facilitator for testing).
+    broadcaster: Option<TopicBroadcaster>,
 }
 
 impl<W: WalletInterface + ?Sized> IdentityClient<W> {
@@ -50,7 +59,14 @@ impl<W: WalletInterface + ?Sized> IdentityClient<W> {
             contacts_manager,
             options: options.unwrap_or_default(),
             originator,
+            broadcaster: None,
         }
+    }
+
+    /// Attach a custom [`TopicBroadcaster`] for `tm_identity` broadcasts.
+    pub fn with_broadcaster(mut self, broadcaster: TopicBroadcaster) -> Self {
+        self.broadcaster = Some(broadcaster);
+        self
     }
 
     /// Access the underlying ContactsManager.
@@ -154,7 +170,8 @@ impl<W: WalletInterface + ?Sized> IdentityClient<W> {
     /// verifiable certificate and broadcasting it to the identity overlay.
     ///
     /// This creates a PushDrop token containing the certificate with a keyring
-    /// for the "anyone" verifier, and broadcasts it to the tm_identity topic.
+    /// for the "anyone" verifier, creates the wallet action, and broadcasts the
+    /// resulting BEEF transaction to the `tm_identity` topic.
     pub async fn publicly_reveal_attributes(
         &self,
         certificate: &crate::wallet::interfaces::Certificate,
@@ -166,22 +183,39 @@ impl<W: WalletInterface + ?Sized> IdentityClient<W> {
             ));
         }
 
-        if let Some(fields) = &certificate.fields {
-            if fields.is_empty() {
+        let cert_fields = match &certificate.fields {
+            Some(fields) if !fields.is_empty() => fields,
+            _ => {
                 return Err(ServicesError::Identity(
                     "Public reveal failed: Certificate has no fields to reveal!".to_string(),
                 ));
             }
-        } else {
-            return Err(ServicesError::Identity(
-                "Public reveal failed: Certificate has no fields to reveal!".to_string(),
-            ));
+        };
+
+        let mut requested_fields = HashSet::new();
+        for field_name in fields_to_reveal {
+            if field_name.is_empty() {
+                return Err(ServicesError::Identity(
+                    "Public reveal failed: invalid certificate field name!".to_string(),
+                ));
+            }
+            if !requested_fields.insert(field_name.as_str()) {
+                return Err(ServicesError::Identity(
+                    "Public reveal failed: duplicate certificate field name!".to_string(),
+                ));
+            }
+            if !cert_fields.contains_key(field_name) {
+                return Err(ServicesError::Identity(
+                    "Public reveal failed: requested field is not present in the certificate!"
+                        .to_string(),
+                ));
+            }
         }
 
         // Use PrivateKey(1) as the "anyone" verifier.
         let anyone_public = crate::wallet::anyone_pubkey();
 
-        let _prove_result = self
+        let prove_result = self
             .wallet
             .prove_certificate(
                 ProveCertificateArgs {
@@ -196,14 +230,128 @@ impl<W: WalletInterface + ?Sized> IdentityClient<W> {
             .await
             .map_err(|e| ServicesError::Identity(format!("Failed to prove certificate: {}", e)))?;
 
-        // In a full implementation, we would:
-        // 1. Build a PushDrop locking script with the certificate + keyring
-        // 2. Create a transaction via wallet.create_action
-        // 3. Broadcast to tm_identity topic via TopicBroadcaster
-        //
-        // This requires Transaction construction which depends on the full
-        // PushDrop template integration. The wallet proof step above validates
-        // the certificate and produces the keyring needed.
+        // Ensure the wallet returned a keyring covering only the requested fields.
+        if prove_result.keyring_for_verifier.len() != requested_fields.len()
+            || prove_result
+                .keyring_for_verifier
+                .keys()
+                .any(|k| !requested_fields.contains(k.as_str()))
+        {
+            return Err(ServicesError::Identity(
+                "Public reveal failed: wallet returned a keyring for unrequested fields!"
+                    .to_string(),
+            ));
+        }
+
+        // Assemble `{ ...certificate, keyring }` matching TS `IdentityClient.publiclyRevealAttributes`.
+        let mut cert_json = serde_json::to_value(certificate).map_err(|e| {
+            ServicesError::Serialization(format!("Failed to serialize certificate: {e}"))
+        })?;
+        let obj = cert_json.as_object_mut().ok_or_else(|| {
+            ServicesError::Serialization("Serialized certificate is not a JSON object".to_string())
+        })?;
+        obj.insert(
+            "keyring".to_string(),
+            serde_json::to_value(&prove_result.keyring_for_verifier).map_err(|e| {
+                ServicesError::Serialization(format!("Failed to serialize keyring: {e}"))
+            })?,
+        );
+        let payload_bytes = serde_json::to_vec(&cert_json).map_err(|e| {
+            ServicesError::Serialization(format!("Failed to encode revealed certificate: {e}"))
+        })?;
+
+        // Build PushDrop locking script with `counterparty = 'anyone'`, `for_self = true`, `include_signature = true`.
+        let locking_script = PushDrop::new(self.wallet.as_ref(), self.originator.clone())
+            .lock(
+                vec![payload_bytes],
+                self.options.protocol_id.clone(),
+                &self.options.key_id,
+                Counterparty {
+                    counterparty_type: CounterpartyType::Anyone,
+                    public_key: None,
+                },
+                true,
+                true,
+                LockPosition::Before,
+            )
+            .await
+            .map_err(|e| ServicesError::Identity(format!("Failed to lock identity token: {e}")))?;
+
+        // Create transaction via wallet.
+        let create_result = self
+            .wallet
+            .create_action(
+                CreateActionArgs {
+                    description: "Create a new Identity Token".to_string(),
+                    input_beef: None,
+                    inputs: None,
+                    outputs: Some(vec![CreateActionOutput {
+                        locking_script: Some(locking_script.to_binary()),
+                        satoshis: self.options.token_amount,
+                        output_description: "Identity Token".to_string(),
+                        basket: None,
+                        custom_instructions: None,
+                        tags: None,
+                    }]),
+                    lock_time: None,
+                    version: None,
+                    labels: None,
+                    options: Some(CreateActionOptions {
+                        randomize_outputs: BooleanDefaultTrue(Some(false)),
+                        ..Default::default()
+                    }),
+                    reference: None,
+                },
+                self.originator.as_deref(),
+            )
+            .await
+            .map_err(|e| {
+                ServicesError::Identity(format!("Public reveal failed: create_action failed: {e}"))
+            })?;
+
+        let tx_bytes = create_result.tx.ok_or_else(|| {
+            ServicesError::Identity(
+                "Public reveal failed: wallet create_action did not return a transaction!"
+                    .to_string(),
+            )
+        })?;
+
+        // Broadcast to the tm_identity overlay topic.
+        let broadcast_result = if let Some(ref broadcaster) = self.broadcaster {
+            broadcaster.broadcast_beef(tx_bytes).await
+        } else {
+            let network = self
+                .wallet
+                .get_network(self.originator.as_deref())
+                .await
+                .map_err(|e| {
+                    ServicesError::Identity(format!("Public reveal failed: get_network: {e}"))
+                })?;
+            let overlay_network = match network.network.as_str() {
+                "testnet" => OverlayNetwork::Testnet,
+                _ => OverlayNetwork::Mainnet,
+            };
+            let resolver = LookupResolver::new(LookupResolverConfig {
+                network: overlay_network.clone(),
+                ..Default::default()
+            });
+            let broadcaster = TopicBroadcaster::new(
+                vec!["tm_identity".to_string()],
+                TopicBroadcasterConfig {
+                    network: overlay_network,
+                    ..Default::default()
+                },
+                resolver,
+            )?;
+            broadcaster.broadcast_beef(tx_bytes).await
+        };
+
+        broadcast_result.map_err(|failure| {
+            ServicesError::Overlay(format!(
+                "Public reveal broadcast failed ({}): {}",
+                failure.code, failure.description
+            ))
+        })?;
 
         Ok(())
     }

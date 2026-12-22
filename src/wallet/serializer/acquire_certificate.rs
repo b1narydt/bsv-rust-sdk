@@ -130,7 +130,7 @@ pub fn deserialize_acquire_certificate_args(
         // Keyring for subject
         let kr_count = read_varint(&mut r)?;
         let keyring_for_subject = if kr_count > 0 {
-            let mut map = IndexMap::with_capacity(kr_count as usize);
+            let mut map = IndexMap::with_capacity(bounded_capacity(kr_count)?);
             for _ in 0..kr_count {
                 let key = String::from_utf8(read_bytes(&mut r)?)
                     .map_err(|e| WalletError::Internal(e.to_string()))?;
