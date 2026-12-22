@@ -228,21 +228,6 @@ impl Transaction {
         Ok((index, ptr_to_txid))
     }
 
-    /// Index every owned placement in this source tree by transaction id.
-    ///
-    /// A proof tree reconstructed from BEEF can contain the same transaction
-    /// more than once: one placement owns its ancestry and the others are
-    /// leaves. Consumers use this index to resolve a leaf's inputs through the
-    /// complete placement elsewhere in the tree. A placement carrying a proof
-    /// is preferred because a proven transaction terminates ancestry walks;
-    /// among unproven placements, one carrying source transactions wins over
-    /// a bare leaf.
-    pub(crate) fn source_transaction_index(
-        &self,
-    ) -> Result<HashMap<String, &Transaction>, TransactionError> {
-        Ok(self.source_transaction_index_with_ids()?.0)
-    }
-
     /// Collect this transaction and its ancestor chain into a [`Beef`] container
     /// with the specified BEEF version (`BEEF_V1` or `BEEF_V2`).
     fn build_beef(&self, version: u32) -> Result<crate::transaction::beef::Beef, TransactionError> {
@@ -250,20 +235,34 @@ impl Transaction {
         use crate::transaction::beef_tx::BeefTx;
 
         let mut beef = Beef::new(version);
-        let mut seen = HashSet::new();
-        let txid_index = self.source_transaction_index()?;
+        let mut seen: HashSet<String> = HashSet::new();
+        let (txid_index, mut ptr_to_txid) = self.source_transaction_index_with_ids()?;
 
-        fn collect(
-            tx: &Transaction,
-            beef: &mut Beef,
-            seen: &mut HashSet<String>,
-            txid_index: &HashMap<String, &Transaction>,
-        ) -> Result<(), TransactionError> {
-            let txid = tx.id()?;
-            if seen.contains(&txid) {
-                return Ok(());
+        // Explicit post-order stack `(tx, expanded)` avoids thread-stack overflow
+        // on deep unmined transaction chains while preserving ancestor-before-child
+        // insertion order.
+        let mut stack: Vec<(&Transaction, bool)> = vec![(self, false)];
+
+        while let Some((tx, expanded)) = stack.pop() {
+            let ptr = tx as *const Transaction as usize;
+            let txid = if let Some(cached) = ptr_to_txid.get(&ptr) {
+                cached.clone()
+            } else {
+                let computed = tx.id()?;
+                ptr_to_txid.insert(ptr, computed.clone());
+                computed
+            };
+
+            if expanded {
+                let btx = BeefTx::from_tx(tx.clone(), None)?;
+                beef.remove_existing_txid(&btx.txid);
+                beef.txs.push(btx);
+                continue;
             }
-            seen.insert(txid.clone());
+
+            if !seen.insert(txid.clone()) {
+                continue;
+            }
 
             // Use the best placement known for this txid. In particular, a
             // proven placement must win over an unproven leaf placement.
@@ -276,13 +275,27 @@ impl Transaction {
                 beef.remove_existing_txid(&btx.txid);
                 beef.txs.push(btx);
             } else {
-                // Unproven tx: recurse into source transactions first.
-                for input in &tx.inputs {
+                // Unproven tx: emit after all source transactions have been processed.
+                stack.push((tx, true));
+                for input in tx.inputs.iter().rev() {
                     let source_tx = if let Some(source) = input.source_transaction.as_deref() {
-                        let source_txid = source.id()?;
+                        let source_ptr = source as *const Transaction as usize;
+                        let source_txid = if let Some(cached) = ptr_to_txid.get(&source_ptr) {
+                            cached.clone()
+                        } else {
+                            let computed = source.id()?;
+                            ptr_to_txid.insert(source_ptr, computed.clone());
+                            computed
+                        };
                         txid_index.get(&source_txid).copied().unwrap_or(source)
                     } else if let Some(source_txid) = input.source_txid.as_deref() {
-                        txid_index.get(source_txid).copied().ok_or_else(|| {
+                        let looked_up = if source_txid.bytes().any(|b| b.is_ascii_uppercase()) {
+                            let lower = source_txid.to_ascii_lowercase();
+                            txid_index.get(lower.as_str()).copied()
+                        } else {
+                            txid_index.get(source_txid).copied()
+                        };
+                        looked_up.ok_or_else(|| {
                             TransactionError::BeefError(format!(
                                 "input spending {source_txid}:{} has no source transaction and tx {txid} has no merkle proof — cannot build BEEF",
                                 input.source_output_index,
@@ -296,17 +309,10 @@ impl Transaction {
                             txid,
                         )));
                     };
-                    collect(source_tx, beef, seen, txid_index)?;
+                    stack.push((source_tx, false));
                 }
-                let btx = BeefTx::from_tx(tx.clone(), None)?;
-                beef.remove_existing_txid(&btx.txid);
-                beef.txs.push(btx);
             }
-
-            Ok(())
         }
-
-        collect(self, &mut beef, &mut seen, &txid_index)?;
 
         if beef.bumps.is_empty() {
             return Err(TransactionError::BeefError(

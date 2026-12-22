@@ -48,6 +48,7 @@ pub(crate) mod http_client;
 pub mod primitives;
 pub mod script;
 pub mod services;
+pub mod totp;
 pub mod transaction;
 pub mod wallet;
 

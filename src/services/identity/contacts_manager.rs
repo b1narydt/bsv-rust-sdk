@@ -4,8 +4,7 @@
 //! backed by wallet encrypted storage with HMAC lookup optimization.
 
 use futures_util::{stream::FuturesUnordered, StreamExt};
-use indexmap::IndexMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -80,13 +79,65 @@ fn tx_input_outpoint(
 /// Matches the 1,000-entry `list_outputs` refresh ceiling.
 const MAX_CACHED_CONTACTS: usize = 1_000;
 
-fn insert_contact_cached(cache: &mut IndexMap<String, Contact>, contact: Contact) {
-    if cache.contains_key(&contact.identity_key) {
-        cache.shift_remove(&contact.identity_key);
-    } else if cache.len() >= MAX_CACHED_CONTACTS {
-        cache.shift_remove_index(0);
+/// Bounded O(1) recency-ordered contact cache backed by `HashMap` + `VecDeque`
+/// generation tracking (eliminating O(N) `IndexMap::shift_remove` shifts).
+#[derive(Default)]
+struct ContactCache {
+    entries: HashMap<String, (Contact, u64)>,
+    order: VecDeque<(String, u64)>,
+    next_gen: u64,
+}
+
+impl ContactCache {
+    fn new() -> Self {
+        Self::default()
     }
-    cache.insert(contact.identity_key.clone(), contact);
+
+    fn insert(&mut self, contact: Contact) {
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let key = contact.identity_key.clone();
+
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_CACHED_CONTACTS {
+                let Some((oldest_key, oldest_gen)) = self.order.pop_front() else {
+                    break;
+                };
+                let is_live = self
+                    .entries
+                    .get(&oldest_key)
+                    .map(|(_, g)| *g == oldest_gen)
+                    .unwrap_or(false);
+                if is_live {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+
+        self.entries.insert(key.clone(), (contact, gen));
+        self.order.push_back((key, gen));
+
+        if self.order.len() > MAX_CACHED_CONTACTS * 4 {
+            self.order.retain(|(k, g)| {
+                self.entries
+                    .get(k)
+                    .map(|(_, cur)| *cur == *g)
+                    .unwrap_or(false)
+            });
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    fn get(&self, key: &str) -> Option<&Contact> {
+        self.entries.get(key).map(|(c, _)| c)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Contact> {
+        self.entries.values().map(|(c, _)| c)
+    }
 }
 
 /// ContactsManager manages contacts with an in-memory cache and wallet-backed
@@ -95,9 +146,9 @@ fn insert_contact_cached(cache: &mut IndexMap<String, Contact>, contact: Contact
 pub struct ContactsManager<W: WalletInterface + ?Sized> {
     /// Reference to the wallet for crypto operations and storage.
     wallet: Arc<W>,
-    /// Thread-safe in-memory contact cache keyed by identity key (insertion-ordered
-    /// for deterministic FIFO/recency eviction).
-    cache: Arc<RwLock<IndexMap<String, Contact>>>,
+    /// Thread-safe in-memory contact cache keyed by identity key (O(1) bounded
+    /// recency eviction).
+    cache: Arc<RwLock<ContactCache>>,
     /// Whether the cache has been populated from the wallet.
     cache_loaded: Arc<RwLock<bool>>,
     /// Optional originator domain name.
@@ -109,7 +160,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
     pub fn new(wallet: Arc<W>, originator: Option<String>) -> Self {
         ContactsManager {
             wallet,
-            cache: Arc::new(RwLock::new(IndexMap::new())),
+            cache: Arc::new(RwLock::new(ContactCache::new())),
             cache_loaded: Arc::new(RwLock::new(false)),
             originator,
         }
@@ -458,7 +509,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
         // Persist succeeded — now update in-memory cache.
         {
             let mut cache = self.cache.write().await;
-            insert_contact_cached(&mut cache, contact.clone());
+            cache.insert(contact.clone());
         }
 
         Ok(())
@@ -520,7 +571,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
         // Remove from in-memory cache after wallet spend completes.
         {
             let mut cache = self.cache.write().await;
-            cache.shift_remove(identity_key);
+            cache.remove(identity_key);
         }
 
         Ok(())
@@ -580,7 +631,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
                                 Ok(contact) => {
                                     // Update cache.
                                     let mut cache = self.cache.write().await;
-                                    insert_contact_cached(&mut cache, contact.clone());
+                                    cache.insert(contact.clone());
                                     return Ok(Some(contact));
                                 }
                                 Err(_) => continue,
@@ -695,10 +746,10 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
         // wallet output order so duplicate identity keys retain the previous
         // sequential behavior: the later output wins. Failures remain skipped.
         decrypted.sort_unstable_by_key(|(index, _)| *index);
-        let mut new_cache = IndexMap::new();
+        let mut new_cache = ContactCache::new();
         for (_, contact) in decrypted {
             if let Ok(contact) = contact {
-                insert_contact_cached(&mut new_cache, contact);
+                new_cache.insert(contact);
             }
         }
 

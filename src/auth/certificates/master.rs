@@ -344,6 +344,73 @@ impl MasterCertificate {
         MasterCertificate::new(certificate, master_keyring)
     }
 
+    /// Decrypt a single field using the subject's or certifier's wallet.
+    ///
+    /// Mirrors TS `MasterCertificate.decryptField`. Avoids decrypting unrelated
+    /// certificate fields when only one field is needed.
+    pub async fn decrypt_field<W: WalletInterface + ?Sized>(
+        &self,
+        wallet: &W,
+        counterparty: &PublicKey,
+        field_name: &str,
+    ) -> Result<String, AuthError> {
+        if self.master_keyring.is_empty() {
+            return Err(AuthError::CertificateValidation(
+                "a MasterCertificate must have a valid master_keyring".to_string(),
+            ));
+        }
+
+        let encrypted_value = self
+            .certificate
+            .fields
+            .as_ref()
+            .and_then(|fields| fields.get(field_name))
+            .ok_or_else(|| {
+                AuthError::CertificateValidation(format!(
+                    "certificate field '{field_name}' not found"
+                ))
+            })?;
+
+        let master_key_b64 = self.master_keyring.get(field_name).ok_or_else(|| {
+            AuthError::CertificateValidation(format!(
+                "master_keyring is missing entry for field '{field_name}'"
+            ))
+        })?;
+        let master_key_encrypted = base64_decode(master_key_b64)?;
+
+        let (protocol, key_id) =
+            AuthCertificate::get_certificate_field_encryption_details(field_name, None);
+
+        let decrypt_result = wallet
+            .decrypt(
+                DecryptArgs {
+                    ciphertext: master_key_encrypted,
+                    protocol_id: protocol,
+                    key_id,
+                    counterparty: Counterparty {
+                        counterparty_type: CounterpartyType::Other,
+                        public_key: Some(counterparty.clone()),
+                    },
+                    privileged: false,
+                    privileged_reason: None,
+                    seek_permission: None,
+                },
+                None,
+            )
+            .await?;
+
+        let sym_key = crate::auth::certificates::certificate::symmetric_key_from_legacy_bytes(
+            &decrypt_result.plaintext,
+        )?;
+        let encrypted_field_bytes = base64_decode(encrypted_value)?;
+        let plaintext_bytes = sym_key.decrypt(&encrypted_field_bytes)?;
+        String::from_utf8(plaintext_bytes).map_err(|e| {
+            AuthError::CertificateValidation(format!(
+                "decrypted field '{field_name}' is not valid UTF-8: {e}"
+            ))
+        })
+    }
+
     /// Decrypt all fields using the subject's or certifier's wallet.
     ///
     /// Decrypts the master keyring entries and uses them to decrypt field values.
@@ -362,43 +429,11 @@ impl MasterCertificate {
         let fields = self.certificate.fields.clone().unwrap_or_default();
         let mut decrypted = IndexMap::new();
 
-        for (field_name, encrypted_value) in &fields {
-            let master_key_encrypted = match self.master_keyring.get(field_name) {
-                Some(k) => base64_decode(k)?,
-                None => continue, // Field not in master keyring, skip
-            };
-
-            let (protocol, key_id) =
-                AuthCertificate::get_certificate_field_encryption_details(field_name, None);
-
-            let decrypt_result = wallet
-                .decrypt(
-                    DecryptArgs {
-                        ciphertext: master_key_encrypted,
-                        protocol_id: protocol,
-                        key_id,
-                        counterparty: Counterparty {
-                            counterparty_type: CounterpartyType::Other,
-                            public_key: Some(counterparty.clone()),
-                        },
-                        privileged: false,
-                        privileged_reason: None,
-                        seek_permission: None,
-                    },
-                    None,
-                )
-                .await?;
-
-            let sym_key = crate::auth::certificates::certificate::symmetric_key_from_legacy_bytes(
-                &decrypt_result.plaintext,
-            )?;
-            let encrypted_field_bytes = base64_decode(encrypted_value)?;
-            let plaintext_bytes = sym_key.decrypt(&encrypted_field_bytes)?;
-            let plaintext = String::from_utf8(plaintext_bytes).map_err(|e| {
-                AuthError::CertificateValidation(format!(
-                    "decrypted field '{field_name}' is not valid UTF-8: {e}"
-                ))
-            })?;
+        for field_name in fields.keys() {
+            if !self.master_keyring.contains_key(field_name) {
+                continue; // Field not in master keyring, skip
+            }
+            let plaintext = self.decrypt_field(wallet, counterparty, field_name).await?;
             decrypted.insert(field_name.clone(), plaintext);
         }
 

@@ -156,6 +156,7 @@ impl<W: WalletInterface> GlobalKvStore<W> {
     pub fn new(wallet: W, config: KvStoreConfig) -> Result<Self, ServicesError> {
         let network = match config.network_preset.as_str() {
             "testnet" => Network::Testnet,
+            "teratestnet" => Network::TeraTestnet,
             "local" => Network::Local,
             _ => Network::Mainnet,
         };

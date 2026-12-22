@@ -25,6 +25,8 @@ pub use beef_tx::BeefTx;
 pub use broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 pub use chain_tracker::ChainTracker;
 pub use error::TransactionError;
+#[cfg(feature = "network")]
+pub use fee_model::LivePolicy;
 pub use fee_model::{FeeModel, SatoshisPerKilobyte};
 pub use merkle_path::{MerklePath, MerklePathLeaf};
 pub use sighash_preimage::SighashPreimage;

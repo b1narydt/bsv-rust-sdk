@@ -738,7 +738,8 @@ impl TopicBroadcaster {
             })
             .await;
 
-        let mut host_acks: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut host_acks: HashMap<String, HashSet<String>> =
+            HashMap::with_capacity(interested_hosts.len());
         let mut success_count = 0u32;
         let mut host_errors: Vec<(String, String)> = Vec::new();
 
@@ -762,6 +763,10 @@ impl TopicBroadcaster {
                     success_count += 1;
                 }
                 Err(e) => {
+                    // Record every interested host (including failed/timed-out hosts)
+                    // with an empty ack set so `require_from_all_hosts` cannot be
+                    // silently bypassed (TS SHIPBroadcaster.ts:615-616).
+                    host_acks.insert(host.clone(), HashSet::new());
                     host_errors.push((host, e.to_string()));
                 }
             }
@@ -1109,10 +1114,10 @@ mod tests {
 
     /// Wire-form parity test (low-level): asserts that the outbound HTTP
     /// request from `send_to_host` matches canonical @bsv/sdk
-    /// SHIPBroadcaster.ts (lines 96-99):
+    /// SHIPBroadcaster.ts:
     ///   POST <host>/submit
     ///   Content-Type: application/octet-stream
-    ///   X-Topics: JSON-stringified topics array (e.g. `["tm_test"]`)
+    ///   X-Topics: comma-separated topic names (OpenAPI simple array encoding, e.g. `tm_test`)
     ///   Body: binary BEEF bytes
     ///
     /// This test only covers the wire form of a single send, not the full
@@ -2161,5 +2166,96 @@ mod tests {
             "subsequent call should succeed after cancelled leader: {:?}",
             recovery_res.err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_require_from_all_hosts_fails_when_one_of_two_hosts_errors() {
+        struct OneOkOneFailFacilitator {
+            ok_host: String,
+        }
+
+        #[async_trait]
+        impl OverlayBroadcastFacilitator for OneOkOneFailFacilitator {
+            async fn send(
+                &self,
+                host: &str,
+                _tagged_beef: &TaggedBEEF,
+            ) -> Result<STEAK, ServicesError> {
+                if host == self.ok_host {
+                    let mut steak = STEAK::new();
+                    steak.insert(
+                        "tm_test".to_string(),
+                        crate::services::overlay_tools::AdmittanceInstructions {
+                            outputs_to_admit: vec![0],
+                            coins_to_retain: vec![],
+                            coins_removed: None,
+                        },
+                    );
+                    Ok(steak)
+                } else {
+                    Err(ServicesError::Http("simulated HTTP 500".into()))
+                }
+            }
+        }
+
+        let mut manual_hosts = HashMap::new();
+        manual_hosts.insert(
+            "https://host-a.example".to_string(),
+            HashSet::from(["tm_test".to_string()]),
+        );
+        manual_hosts.insert(
+            "https://host-b.example".to_string(),
+            HashSet::from(["tm_test".to_string()]),
+        );
+
+        let broadcaster = TopicBroadcaster::new_with_manual_hosts(
+            vec!["tm_test".to_string()],
+            TopicBroadcasterConfig {
+                network: Network::Mainnet,
+                ack_policy: AckPolicy {
+                    require_from_all_hosts: Some(AckTopics::All),
+                    require_from_any_host: None,
+                    require_from_specific_hosts: HashMap::new(),
+                },
+                ..Default::default()
+            },
+            LookupResolver::for_network(Network::Local),
+            manual_hosts,
+        )
+        .expect("broadcaster")
+        .with_facilitator(Arc::new(OneOkOneFailFacilitator {
+            ok_host: "https://host-a.example".to_string(),
+        }));
+
+        let mut tx = Transaction::new();
+        tx.add_input(crate::transaction::TransactionInput {
+            source_txid: Some("00".repeat(32)),
+            source_output_index: 0,
+            ..Default::default()
+        })
+        .expect("add_input");
+        tx.add_output(crate::transaction::TransactionOutput {
+            satoshis: Some(1000),
+            locking_script: crate::script::locking_script::LockingScript::from_binary(&[0x51]),
+            ..Default::default()
+        })
+        .expect("add_output");
+        let txid = tx.id().expect("txid");
+        let leaf = crate::transaction::merkle_path::MerklePathLeaf {
+            offset: 0,
+            hash: Some(txid),
+            txid: true,
+            duplicate: false,
+        };
+        tx.merkle_path = Some(
+            crate::transaction::merkle_path::MerklePath::new(100, vec![vec![leaf]])
+                .expect("merkle path"),
+        );
+        let beef = tx.to_beef().expect("valid beef");
+        let err = broadcaster
+            .broadcast_beef(beef)
+            .await
+            .expect_err("must fail when 1 of 2 hosts fails under require_from_all_hosts");
+        assert_eq!(err.code, "ERR_REQUIRE_ACK_FROM_ALL_HOSTS_FAILED");
     }
 }

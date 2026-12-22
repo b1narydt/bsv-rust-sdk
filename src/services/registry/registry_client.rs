@@ -177,6 +177,7 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
             let network = self.get_network().await?;
             let overlay_network = match network.as_str() {
                 "testnet" => OverlayNetwork::Testnet,
+                "teratestnet" => OverlayNetwork::TeraTestnet,
                 "local" => OverlayNetwork::Local,
                 _ => OverlayNetwork::Mainnet,
             };

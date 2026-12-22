@@ -611,17 +611,29 @@ impl Beef {
     /// so a leaf placement can use ancestry owned by another placement.
     /// Returns the entry for `tx` itself.
     pub fn merge_transaction(&mut self, tx: &Transaction) -> Result<BeefTx, TransactionError> {
-        let root_txid = tx.id()?;
-        let txid_index = tx.source_transaction_index()?;
+        let (txid_index, mut ptr_to_txid) = tx.source_transaction_index_with_ids()?;
+        let root_ptr = tx as *const Transaction as usize;
+        let root_txid = if let Some(cached) = ptr_to_txid.get(&root_ptr) {
+            cached.clone()
+        } else {
+            tx.id()?
+        };
         let mut visited: HashSet<String> = HashSet::new();
         let mut stack: Vec<&Transaction> = vec![tx];
 
         while let Some(current) = stack.pop() {
-            let txid = current.id()?;
-            if !visited.insert(txid) {
+            let current_ptr = current as *const Transaction as usize;
+            let txid = if let Some(cached) = ptr_to_txid.get(&current_ptr) {
+                cached.clone()
+            } else {
+                let computed = current.id()?;
+                ptr_to_txid.insert(current_ptr, computed.clone());
+                computed
+            };
+            if !visited.insert(txid.clone()) {
                 continue;
             }
-            let current = txid_index.get(&current.id()?).copied().unwrap_or(current);
+            let current = txid_index.get(&txid).copied().unwrap_or(current);
             let bump_index = match &current.merkle_path {
                 Some(mp) => Some(self.merge_bump(mp)?),
                 None => None,
@@ -632,10 +644,23 @@ impl Beef {
                 // Pushed in reverse so inputs pop in forward order.
                 for input in current.inputs.iter().rev() {
                     if let Some(source) = input.source_transaction.as_deref() {
-                        let source_txid = source.id()?;
+                        let source_ptr = source as *const Transaction as usize;
+                        let source_txid = if let Some(cached) = ptr_to_txid.get(&source_ptr) {
+                            cached.clone()
+                        } else {
+                            let computed = source.id()?;
+                            ptr_to_txid.insert(source_ptr, computed.clone());
+                            computed
+                        };
                         stack.push(txid_index.get(&source_txid).copied().unwrap_or(source));
                     } else if let Some(source_txid) = input.source_txid.as_deref() {
-                        if let Some(source) = txid_index.get(source_txid) {
+                        let looked_up = if source_txid.bytes().any(|b| b.is_ascii_uppercase()) {
+                            let lower = source_txid.to_ascii_lowercase();
+                            txid_index.get(lower.as_str()).copied()
+                        } else {
+                            txid_index.get(source_txid).copied()
+                        };
+                        if let Some(source) = looked_up {
                             stack.push(source);
                         }
                     }

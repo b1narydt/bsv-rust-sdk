@@ -201,7 +201,7 @@ impl WebSocketTransport {
             let mut pending_text: Option<String> = None;
             loop {
                 let mut should_reconnect = false;
-                let mut restore_outgoing_rx = false;
+                let mut channel_closed = false;
 
                 // Retry any message whose write triggered a disconnect before
                 // pulling new frames from `outgoing_rx`.
@@ -225,7 +225,9 @@ impl WebSocketTransport {
                                     write_half.send(WsMessage::Close(None)),
                                 )
                                 .await;
-                                restore_outgoing_rx = changed.is_ok();
+                                if changed.is_err() {
+                                    channel_closed = true;
+                                }
                                 break;
                             }
                         }
@@ -246,6 +248,7 @@ impl WebSocketTransport {
                                         write_half.send(WsMessage::Close(None)),
                                     )
                                     .await;
+                                    channel_closed = true;
                                     break;
                                 }
                             }
@@ -265,7 +268,9 @@ impl WebSocketTransport {
                                                             write_half.send(WsMessage::Close(None)),
                                                         )
                                                         .await;
-                                                        restore_outgoing_rx = changed.is_ok();
+                                                        if changed.is_err() {
+                                                            channel_closed = true;
+                                                        }
                                                         exit_loop = true;
                                                         break None;
                                                     }
@@ -274,7 +279,6 @@ impl WebSocketTransport {
                                                     match reserve_res {
                                                         Ok(permit) => break Some(permit),
                                                         Err(_) => {
-                                                            restore_outgoing_rx = true;
                                                             exit_loop = true;
                                                             break None;
                                                         }
@@ -311,7 +315,7 @@ impl WebSocketTransport {
                 connected.store(false, Ordering::SeqCst);
 
                 if !should_reconnect || !options.reconnect || *shutdown_rx.borrow() {
-                    if restore_outgoing_rx {
+                    if !channel_closed {
                         *outgoing_rx_slot.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(outgoing_rx);
                     }

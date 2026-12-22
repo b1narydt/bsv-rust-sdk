@@ -4,8 +4,9 @@
 //! given lookup service via SLAP tracker queries, caches results with TTL,
 //! and tracks host reputation for intelligent ranking.
 
+use async_trait::async_trait;
 use futures_util::{stream::FuturesUnordered, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,7 +15,8 @@ use tokio::sync::RwLock;
 use super::admin_token_template::{validate_overlay_host_url, OverlayAdminTokenTemplate};
 use super::host_reputation::HostReputationTracker;
 use super::types::{
-    LookupAnswer, LookupOutputEntry, LookupQuestion, LookupResolverConfig, Network,
+    DetailedLookupResult, HostLookupResult, LookupAnswer, LookupOutputEntry, LookupQuestion,
+    LookupResolverConfig, Network,
 };
 use crate::services::ServicesError;
 use crate::transaction::beef::Beef;
@@ -27,6 +29,9 @@ const DEFAULT_TIMEOUT_MS: u64 = 5000;
 const MAX_LOOKUP_OUTPUTS: usize = 100_000;
 /// Maximum context byte length for a single lookup output entry (16 MiB).
 const MAX_LOOKUP_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative extracted BEEF bytes across all outputs in a single binary
+/// lookup response (TS `MAX_AGGREGATED_BEEF_BYTES = 64 MiB`).
+const MAX_AGGREGATED_BEEF_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of overlay hosts queried at once.
 ///
 /// Lookup is network-bound, so a fixed socket/request cap keeps fan-out and
@@ -35,11 +40,95 @@ const MAX_LOOKUP_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
 /// per-query connection burst.
 const MAX_CONCURRENT_HOST_QUERIES: usize = 8;
 
-/// Cached host list entry with expiration.
+/// Facilitates lookup queries against an overlay host.
+///
+/// Mirrors TS `LookupFacilitator` / Go `lookup.Facilitator`, enabling custom
+/// transports, authenticated facilitators, or deterministic unit-test mocks.
+#[async_trait]
+pub trait LookupFacilitator: Send + Sync {
+    /// Execute a lookup query against `host` with a timeout in milliseconds.
+    async fn lookup(
+        &self,
+        host: &str,
+        question: &LookupQuestion,
+        timeout_ms: u64,
+    ) -> Result<LookupAnswer, ServicesError>;
+}
+
+/// Cached host list entry with expiration and generation tag for O(1) FIFO eviction.
 #[derive(Debug, Clone)]
 struct HostsCacheEntry {
     hosts: Vec<String>,
     expires_at: Instant,
+    generation: u64,
+}
+
+/// Bounded O(1) FIFO cache for resolved service host lists.
+#[derive(Debug, Default)]
+struct HostsCache {
+    entries: HashMap<String, HostsCacheEntry>,
+    order: VecDeque<(String, u64)>,
+    next_gen: u64,
+}
+
+impl HostsCache {
+    fn get(&self, service: &str, now: Instant) -> Option<Vec<String>> {
+        let entry = self.entries.get(service)?;
+        if entry.expires_at > now {
+            Some(entry.hosts.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        service: String,
+        hosts: Vec<String>,
+        expires_at: Instant,
+        max_entries: usize,
+    ) {
+        if max_entries == 0 {
+            return;
+        }
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+
+        if !self.entries.contains_key(&service) {
+            while self.entries.len() >= max_entries {
+                let Some((oldest_key, oldest_gen)) = self.order.pop_front() else {
+                    break;
+                };
+                let is_live = self
+                    .entries
+                    .get(&oldest_key)
+                    .map(|e| e.generation == oldest_gen)
+                    .unwrap_or(false);
+                if is_live {
+                    self.entries.remove(&oldest_key);
+                }
+            }
+        }
+
+        self.entries.insert(
+            service.clone(),
+            HostsCacheEntry {
+                hosts,
+                expires_at,
+                generation: gen,
+            },
+        );
+        self.order.push_back((service, gen));
+
+        if self.order.len() > max_entries.saturating_mul(4).max(16) {
+            self.order.retain(|(k, g)| {
+                self.entries
+                    .get(k)
+                    .map(|e| e.generation == *g)
+                    .unwrap_or(false)
+            });
+        }
+    }
 }
 
 /// Resolves lookup questions against overlay service hosts.
@@ -60,14 +149,16 @@ pub struct LookupResolver {
     additional_hosts: HashMap<String, Vec<String>>,
     /// Host reputation tracker.
     reputation: Arc<RwLock<HostReputationTracker>>,
-    /// Hosts cache with TTL.
-    hosts_cache: Arc<RwLock<HashMap<String, HostsCacheEntry>>>,
+    /// Hosts cache with TTL and O(1) FIFO eviction.
+    hosts_cache: Arc<RwLock<HostsCache>>,
     /// Cache TTL duration.
     cache_ttl: std::time::Duration,
     /// Maximum cache entries.
     cache_max_entries: usize,
     /// Whether to allow plain HTTP (for local development).
     allow_http: bool,
+    /// Optional custom lookup facilitator overriding HTTP transport.
+    facilitator: Option<Arc<dyn LookupFacilitator>>,
 }
 
 impl LookupResolver {
@@ -92,10 +183,11 @@ impl LookupResolver {
             host_overrides: config.host_overrides,
             additional_hosts: config.additional_hosts,
             reputation: Arc::new(RwLock::new(HostReputationTracker::new())),
-            hosts_cache: Arc::new(RwLock::new(HashMap::new())),
+            hosts_cache: Arc::new(RwLock::new(HostsCache::default())),
             cache_ttl: std::time::Duration::from_millis(config.cache_ttl_ms),
             cache_max_entries: config.cache_max_entries,
             allow_http,
+            facilitator: None,
         }
     }
 
@@ -107,6 +199,12 @@ impl LookupResolver {
         })
     }
 
+    /// Attach a custom [`LookupFacilitator`] to handle individual host queries.
+    pub fn with_facilitator(mut self, facilitator: Arc<dyn LookupFacilitator>) -> Self {
+        self.facilitator = Some(facilitator);
+        self
+    }
+
     /// Query the overlay network for a lookup answer.
     ///
     /// Discovers competent hosts, queries them in reputation order,
@@ -116,6 +214,18 @@ impl LookupResolver {
         question: &LookupQuestion,
         timeout_ms: Option<u64>,
     ) -> Result<LookupAnswer, ServicesError> {
+        Ok(self.query_detailed(question, timeout_ms).await?.answer)
+    }
+
+    /// Query the overlay network and return both the aggregated lookup answer
+    /// and per-host diagnostic records (latency + outcome).
+    ///
+    /// Mirrors TS `LookupResolver.queryDetailed`.
+    pub async fn query_detailed(
+        &self,
+        question: &LookupQuestion,
+        timeout_ms: Option<u64>,
+    ) -> Result<DetailedLookupResult, ServicesError> {
         let timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
         let mut competent_hosts = self.resolve_hosts(&question.service).await?;
 
@@ -157,9 +267,19 @@ impl LookupResolver {
 
         let host_queries: Vec<_> = available_hosts
             .iter()
-            .map(|host| self.lookup_host_with_tracking(host, question, timeout))
+            .map(|host| {
+                let host_owned = host.clone();
+                async move {
+                    let started = Instant::now();
+                    let res = self
+                        .lookup_host_with_tracking(&host_owned, question, timeout)
+                        .await;
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    (host_owned, latency_ms, res)
+                }
+            })
             .collect();
-        collect_lookup_answers(&question.service, host_queries).await
+        collect_detailed_lookup_answers(&question.service, host_queries).await
     }
 
     /// Resolve competent hosts for a service.
@@ -195,38 +315,30 @@ impl LookupResolver {
         // Check cache.
         {
             let cache = self.hosts_cache.read().await;
-            if let Some(entry) = cache.get(service) {
-                if entry.expires_at > Instant::now() {
-                    return Ok(entry.hosts.clone());
-                }
+            if let Some(hosts) = cache.get(service, Instant::now()) {
+                return Ok(hosts);
             }
         }
 
         // Discover via SLAP trackers.
         let hosts = self.find_competent_hosts(service).await?;
 
-        // Update cache.
-        {
+        // Update cache (guard Instant::checked_add against overflow panics).
+        if let Some(expires_at) = Instant::now().checked_add(self.cache_ttl) {
             let mut cache = self.hosts_cache.write().await;
-            // Bounded cache with FIFO eviction.
-            if !cache.contains_key(service) && cache.len() >= self.cache_max_entries {
-                if let Some(oldest_key) = cache.keys().next().cloned() {
-                    cache.remove(&oldest_key);
-                }
-            }
             cache.insert(
                 service.to_string(),
-                HostsCacheEntry {
-                    hosts: hosts.clone(),
-                    expires_at: Instant::now() + self.cache_ttl,
-                },
+                hosts.clone(),
+                expires_at,
+                self.cache_max_entries,
             );
         }
 
         Ok(hosts)
     }
 
-    /// Discover competent hosts for a service via SLAP trackers.
+    /// Discover competent hosts for a service via SLAP trackers concurrently,
+    /// merging unique verified hosts across all responding trackers.
     async fn find_competent_hosts(&self, service: &str) -> Result<Vec<String>, ServicesError> {
         let query = LookupQuestion {
             service: "ls_slap".to_string(),
@@ -234,25 +346,33 @@ impl LookupResolver {
         };
 
         let mut all_hosts = Vec::new();
+        let mut seen_hosts = HashSet::new();
+        let mut trackers = self.slap_trackers.iter();
+        let mut in_flight = FuturesUnordered::new();
 
-        for tracker in &self.slap_trackers {
-            match self
-                .lookup_host_with_tracking(tracker, &query, MAX_TRACKER_WAIT_TIME_MS)
-                .await
-            {
-                Ok(answer) => {
-                    let hosts = self.extract_hosts_from_answer(&answer, service);
-                    for h in hosts {
-                        if !all_hosts.contains(&h) {
-                            all_hosts.push(h);
-                        }
-                    }
-                    if !all_hosts.is_empty() {
-                        // Resolve as soon as we have hosts from any tracker.
-                        return Ok(all_hosts);
+        for tracker in trackers.by_ref().take(MAX_CONCURRENT_HOST_QUERIES) {
+            in_flight.push(self.lookup_host_with_tracking(
+                tracker,
+                &query,
+                MAX_TRACKER_WAIT_TIME_MS,
+            ));
+        }
+
+        while let Some(res) = in_flight.next().await {
+            if let Ok(answer) = res {
+                let hosts = self.extract_hosts_from_answer(&answer, service);
+                for h in hosts {
+                    if seen_hosts.insert(h.clone()) {
+                        all_hosts.push(h);
                     }
                 }
-                Err(_) => continue,
+            }
+            if let Some(tracker) = trackers.next() {
+                in_flight.push(self.lookup_host_with_tracking(
+                    tracker,
+                    &query,
+                    MAX_TRACKER_WAIT_TIME_MS,
+                ));
             }
         }
 
@@ -291,6 +411,26 @@ impl LookupResolver {
     ) -> Result<LookupAnswer, ServicesError> {
         // Validate URL scheme and origin (rejects non-HTTPS / private hosts unless Local).
         let normalized_host = validate_overlay_host_url(host, self.allow_http)?;
+
+        if let Some(ref facilitator) = self.facilitator {
+            let started_at = Instant::now();
+            let res = facilitator
+                .lookup(&normalized_host, question, timeout_ms)
+                .await;
+            let latency_ms = started_at.elapsed().as_millis() as f64;
+            match res {
+                Ok(answer) => {
+                    let mut rep = self.reputation.write().await;
+                    rep.record_success(host, latency_ms);
+                    return Ok(answer);
+                }
+                Err(e) => {
+                    let mut rep = self.reputation.write().await;
+                    rep.record_failure(host, Some(&e.to_string()));
+                    return Err(e);
+                }
+            }
+        }
 
         let url = format!("{normalized_host}/lookup");
         let started_at = Instant::now();
@@ -461,9 +601,20 @@ impl LookupResolver {
         })?;
 
         let mut beef_by_txid: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut total_beef_bytes: usize = 0;
         let mut outputs = Vec::with_capacity(outpoints.len());
         for (txid, output_index, context) in outpoints {
             let atomic_beef = if let Some(cached) = beef_by_txid.get(&txid) {
+                total_beef_bytes = total_beef_bytes.checked_add(cached.len()).ok_or_else(|| {
+                    ServicesError::Serialization(
+                        "binary response: aggregated BEEF size overflow".to_string(),
+                    )
+                })?;
+                if total_beef_bytes > MAX_AGGREGATED_BEEF_BYTES {
+                    return Err(ServicesError::Serialization(format!(
+                        "binary response: aggregated BEEF size {total_beef_bytes} exceeds maximum {MAX_AGGREGATED_BEEF_BYTES}"
+                    )));
+                }
                 cached.clone()
             } else {
                 let bytes = beef_obj.to_binary_atomic(&txid).map_err(|e| {
@@ -471,6 +622,16 @@ impl LookupResolver {
                         "binary response: txid {txid} missing or invalid in BEEF: {e}"
                     ))
                 })?;
+                total_beef_bytes = total_beef_bytes.checked_add(bytes.len()).ok_or_else(|| {
+                    ServicesError::Serialization(
+                        "binary response: aggregated BEEF size overflow".to_string(),
+                    )
+                })?;
+                if total_beef_bytes > MAX_AGGREGATED_BEEF_BYTES {
+                    return Err(ServicesError::Serialization(format!(
+                        "binary response: aggregated BEEF size {total_beef_bytes} exceeds maximum {MAX_AGGREGATED_BEEF_BYTES}"
+                    )));
+                }
                 beef_by_txid.insert(txid.clone(), bytes.clone());
                 bytes
             };
@@ -501,16 +662,18 @@ fn output_dedup_key(output: &LookupOutputEntry) -> String {
     format!("{}.{}", hex_encode(&output.beef), output.output_index)
 }
 
-/// Collect host answers while preserving best-effort aggregation semantics.
-async fn collect_lookup_answers<I, F>(
+/// Collect host answers together with per-host diagnostic records while
+/// preserving best-effort aggregation semantics.
+async fn collect_detailed_lookup_answers<I, F>(
     service: &str,
     host_queries: I,
-) -> Result<LookupAnswer, ServicesError>
+) -> Result<DetailedLookupResult, ServicesError>
 where
     I: IntoIterator<Item = F>,
-    F: Future<Output = Result<LookupAnswer, ServicesError>>,
+    F: Future<Output = (String, u64, Result<LookupAnswer, ServicesError>)>,
 {
     let mut outputs_map: HashMap<String, LookupOutputEntry> = HashMap::new();
+    let mut host_results: Vec<HostLookupResult> = Vec::new();
     let mut any_success = false;
     let mut remaining = host_queries.into_iter();
     let mut in_flight = FuturesUnordered::new();
@@ -522,20 +685,43 @@ where
         in_flight.push(host_query);
     }
 
-    while let Some(answer) = in_flight.next().await {
+    while let Some((host, latency_ms, answer)) = in_flight.next().await {
         match answer {
             Ok(LookupAnswer::OutputList { outputs }) => {
                 any_success = true;
+                host_results.push(HostLookupResult {
+                    host,
+                    latency_ms,
+                    result: Ok(LookupAnswer::OutputList {
+                        outputs: outputs.clone(),
+                    }),
+                });
                 for output in outputs {
                     let key = output_dedup_key(&output);
                     outputs_map.entry(key).or_insert(output);
                 }
             }
             Ok(LookupAnswer::FreeformResult { result }) => {
+                host_results.push(HostLookupResult {
+                    host,
+                    latency_ms,
+                    result: Ok(LookupAnswer::FreeformResult {
+                        result: result.clone(),
+                    }),
+                });
                 // Return freeform immediately.
-                return Ok(LookupAnswer::FreeformResult { result });
+                return Ok(DetailedLookupResult {
+                    answer: LookupAnswer::FreeformResult { result },
+                    host_results,
+                });
             }
-            Err(_) => {}
+            Err(e) => {
+                host_results.push(HostLookupResult {
+                    host,
+                    latency_ms,
+                    result: Err(e.to_string()),
+                });
+            }
         }
 
         if let Some(host_query) = remaining.next() {
@@ -549,9 +735,31 @@ where
         )));
     }
 
-    Ok(LookupAnswer::OutputList {
-        outputs: outputs_map.into_values().collect(),
+    Ok(DetailedLookupResult {
+        answer: LookupAnswer::OutputList {
+            outputs: outputs_map.into_values().collect(),
+        },
+        host_results,
     })
+}
+
+/// Collect host answers while preserving best-effort aggregation semantics.
+#[cfg(test)]
+async fn collect_lookup_answers<I, F>(
+    service: &str,
+    host_queries: I,
+) -> Result<LookupAnswer, ServicesError>
+where
+    I: IntoIterator<Item = F>,
+    F: Future<Output = Result<LookupAnswer, ServicesError>>,
+{
+    let wrapped = host_queries
+        .into_iter()
+        .enumerate()
+        .map(|(i, fut)| async move { (format!("host-{i}"), 0u64, fut.await) });
+    Ok(collect_detailed_lookup_answers(service, wrapped)
+        .await?
+        .answer)
 }
 
 /// Read a varint (`u64`) from a byte slice at the given position.

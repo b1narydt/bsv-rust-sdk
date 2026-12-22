@@ -25,7 +25,6 @@
     "from_array": "pre-existing; reviewed 2026-08-22",
     "from_atomic_beef": "pre-existing; reviewed 2026-08-22",
     "from_backup_format": "pre-existing; reviewed 2026-08-22",
-    "from_beef_bytes": "pre-existing; reviewed 2026-08-22",
     "from_compact": "pre-existing; reviewed 2026-08-22",
     "from_hex_ef": "pre-existing; reviewed 2026-08-22",
     "from_k": "pre-existing; reviewed 2026-08-22",
@@ -63,7 +62,7 @@
     "to_seed": "pre-existing; reviewed 2026-08-22",
     "to_wif": "pre-existing; reviewed 2026-08-22",
     "with_api_key": "pre-existing; reviewed 2026-08-22",
-    "with_cache": "pre-existing; reviewed 2026-08-22",
+    "with_facilitator": "public builder API for external callers to inject custom OverlayBroadcastFacilitator / LookupFacilitator (TS parity)",
     "with_url": "pre-existing; reviewed 2026-08-22",
     "write_request_frame": "pre-existing; reviewed 2026-08-22"
   }
