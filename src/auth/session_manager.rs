@@ -132,11 +132,15 @@ pub struct SessionManager {
     /// with zero heap allocations and hash-flooding DoS resistance.
     hasher_lo: RandomState,
     hasher_hi: RandomState,
-    /// Bounded `hash(identity_key, initial_nonce) -> (hash(identity_key), first_seen_ms)`
+    /// Monotonic insertion sequence counter for `initial_request_nonces` so
+    /// tombstones left by per-identity eviction are never confused with a
+    /// freshly re-inserted entry in the same millisecond.
+    initial_request_seq: u64,
+    /// Bounded `hash(identity_key, initial_nonce) -> (hash(identity_key), first_seen_ms, seq)`
     /// set preventing `initialRequest` replays (BRC-31 conformance vector .14,
     /// TS SessionManager parity).
-    initial_request_nonces: HashMap<Hash128, (Hash128, u64)>,
-    /// Global FIFO insertion order `(pair_hash, first_seen_ms)` for
+    initial_request_nonces: HashMap<Hash128, (Hash128, u64, u64)>,
+    /// Global FIFO insertion order `(pair_hash, seq)` for
     /// `initial_request_nonces` bounding and expiry pruning.
     initial_request_order: VecDeque<(Hash128, u64)>,
     /// Per-identity FIFO insertion order (`identity_hash -> queue of pair_hash`)
@@ -164,6 +168,7 @@ impl SessionManager {
             activity_sequence: 0,
             hasher_lo: RandomState::new(),
             hasher_hi: RandomState::new(),
+            initial_request_seq: 0,
             initial_request_nonces: HashMap::new(),
             initial_request_order: VecDeque::new(),
             initial_request_per_identity: HashMap::new(),
@@ -567,6 +572,24 @@ impl SessionManager {
         MarkSeen::Fresh
     }
 
+    /// Read-only check whether `(identity_key, initial_nonce)` is currently
+    /// claimed within the active TTL window (does not mutate or prune).
+    #[cfg(feature = "network")]
+    pub(crate) fn is_initial_request_nonce_claimed(
+        &self,
+        identity_key: &str,
+        initial_nonce: &str,
+        now_ms: u64,
+    ) -> bool {
+        if initial_nonce.is_empty() || initial_nonce.len() > MAX_AUTH_NONCE_BYTES {
+            return false;
+        }
+        let (_, pair_hash) = self.hash_initial_request_keys(identity_key, initial_nonce);
+        self.initial_request_nonces
+            .get(&pair_hash)
+            .is_some_and(|&(_, seen_at, _)| now_ms.saturating_sub(seen_at) <= self.idle_ttl_ms)
+    }
+
     /// Claim an `(identity_key, initial_nonce)` pair for `initialRequest` replay
     /// protection (BRC-31 conformance vector .14, TS `SessionManager.ts:294-336`).
     ///
@@ -589,11 +612,19 @@ impl SessionManager {
 
         let (identity_hash, pair_hash) =
             self.hash_initial_request_keys(identity_key, initial_nonce);
-        if let Some(&(_, seen_at)) = self.initial_request_nonces.get(&pair_hash) {
+        if let Some(&(owner_id_hash, seen_at, _)) = self.initial_request_nonces.get(&pair_hash) {
             if now_ms.saturating_sub(seen_at) <= self.idle_ttl_ms {
                 return false;
             }
             self.initial_request_nonces.remove(&pair_hash);
+            if let Some(queue) = self.initial_request_per_identity.get_mut(&owner_id_hash) {
+                if let Some(pos) = queue.iter().position(|p| p == &pair_hash) {
+                    queue.remove(pos);
+                }
+                if queue.is_empty() {
+                    self.initial_request_per_identity.remove(&owner_id_hash);
+                }
+            }
         }
 
         // Enforce per-identity cap (evict oldest for this identity if needed).
@@ -610,17 +641,17 @@ impl SessionManager {
 
         // Enforce global cap (evict oldest live entry globally if needed).
         while self.initial_request_nonces.len() >= MAX_INITIAL_REQUEST_NONCES_GLOBAL {
-            let Some((oldest_pair, oldest_seen_at)) = self.initial_request_order.pop_front() else {
+            let Some((oldest_pair, oldest_seq)) = self.initial_request_order.pop_front() else {
                 break;
             };
             let is_live = self
                 .initial_request_nonces
                 .get(&oldest_pair)
-                .is_some_and(|&(_, seen_at)| seen_at == oldest_seen_at);
+                .is_some_and(|&(_, _, seq)| seq == oldest_seq);
             if !is_live {
                 continue;
             }
-            if let Some((owner_id_hash, _)) = self.initial_request_nonces.remove(&oldest_pair) {
+            if let Some((owner_id_hash, _, _)) = self.initial_request_nonces.remove(&oldest_pair) {
                 if let Some(queue) = self.initial_request_per_identity.get_mut(&owner_id_hash) {
                     if let Some(pos) = queue.iter().position(|p| p == &oldest_pair) {
                         queue.remove(pos);
@@ -632,9 +663,11 @@ impl SessionManager {
             }
         }
 
+        self.initial_request_seq = self.initial_request_seq.wrapping_add(1);
+        let seq = self.initial_request_seq;
         self.initial_request_nonces
-            .insert(pair_hash, (identity_hash, now_ms));
-        self.initial_request_order.push_back((pair_hash, now_ms));
+            .insert(pair_hash, (identity_hash, now_ms, seq));
+        self.initial_request_order.push_back((pair_hash, seq));
         self.initial_request_per_identity
             .entry(identity_hash)
             .or_default()
@@ -656,28 +689,29 @@ impl SessionManager {
 
     fn compact_initial_request_order(&mut self) {
         let live = &self.initial_request_nonces;
-        self.initial_request_order.retain(|(pair_hash, seen_at)| {
-            live.get(pair_hash).is_some_and(|&(_, ts)| ts == *seen_at)
+        self.initial_request_order.retain(|(pair_hash, entry_seq)| {
+            live.get(pair_hash)
+                .is_some_and(|&(_, _, seq)| seq == *entry_seq)
         });
         shrink_vec_deque(&mut self.initial_request_order, 1024);
     }
 
     fn prune_expired_initial_request_nonces(&mut self, now_ms: u64) {
         let ttl = self.idle_ttl_ms;
-        while let Some(&(front_pair, front_seen_at)) = self.initial_request_order.front() {
+        while let Some(&(front_pair, front_seq)) = self.initial_request_order.front() {
             match self.initial_request_nonces.get(&front_pair) {
-                Some(&(_, seen_at))
-                    if seen_at == front_seen_at && now_ms.saturating_sub(seen_at) <= ttl =>
+                Some(&(_, seen_at, seq))
+                    if seq == front_seq && now_ms.saturating_sub(seen_at) <= ttl =>
                 {
                     break;
                 }
-                Some(&(_, seen_at)) if seen_at != front_seen_at => {
-                    // Stale tombstone for a key that was re-inserted with a newer timestamp.
+                Some(&(_, _, seq)) if seq != front_seq => {
+                    // Stale tombstone for a key that was re-inserted with a newer seq.
                     self.initial_request_order.pop_front();
                 }
                 _ => {
                     if let Some((expired_pair, _)) = self.initial_request_order.pop_front() {
-                        if let Some((owner_id_hash, _)) =
+                        if let Some((owner_id_hash, _, _)) =
                             self.initial_request_nonces.remove(&expired_pair)
                         {
                             if let Some(queue) =
@@ -1158,5 +1192,67 @@ mod tests {
         let digest_b = mgr_b.hash_nonce_128("nonce-value");
         assert_ne!(digest_a.0, digest_a.1);
         assert_ne!(digest_a, digest_b);
+    }
+
+    /// P1-3 regression: re-inserting an evicted `(identity, nonce)` in the SAME
+    /// millisecond must not collide with its earlier tombstone during compaction
+    /// or global-cap eviction, nor leave duplicate `per_id` entries on expiry.
+    #[test]
+    fn test_initial_request_same_ms_reinsertion_tombstone_and_per_id_cleanup() {
+        let mut mgr = SessionManager::with_config(1_000, DEFAULT_SEEN_NONCE_CAP);
+        let t = 50_000;
+
+        // 1. Insert target_nonce at timestamp `t`, then push MAX_INITIAL_REQUEST_NONCES_PER_IDENTITY
+        //    more nonces for the same identity at the exact same timestamp `t` so `target_nonce`
+        //    is evicted from `per_id` and leaves a tombstone in `initial_request_order`.
+        assert!(mgr.claim_initial_request_nonce("id_same_ms", "target_nonce", t));
+        for i in 0..MAX_INITIAL_REQUEST_NONCES_PER_IDENTITY {
+            assert!(mgr.claim_initial_request_nonce("id_same_ms", &format!("filler_{i}"), t));
+        }
+
+        // 2. Re-insert `target_nonce` in the exact same millisecond `t`.
+        assert!(
+            mgr.claim_initial_request_nonce("id_same_ms", "target_nonce", t),
+            "re-inserting evicted nonce in same ms must succeed"
+        );
+
+        // 3. Trigger compaction and verify `target_nonce` appears exactly once in
+        //    `initial_request_order` and remains live (replay rejected).
+        mgr.compact_initial_request_order();
+        let (_, target_pair_hash) = mgr.hash_initial_request_keys("id_same_ms", "target_nonce");
+        let order_matches = mgr
+            .initial_request_order
+            .iter()
+            .filter(|(pair, _)| *pair == target_pair_hash)
+            .count();
+        assert_eq!(
+            order_matches, 1,
+            "compaction must drop same-ms tombstone and keep only the live entry"
+        );
+        assert!(
+            !mgr.claim_initial_request_nonce("id_same_ms", "target_nonce", t),
+            "re-inserted nonce must still reject replays"
+        );
+
+        // 4. Verify non-monotonic/expired re-insertion removes the stale `pair_hash`
+        //    from `per_id` instead of leaving a duplicate that later evicts the live entry.
+        let mut mgr2 = SessionManager::with_config(100, DEFAULT_SEEN_NONCE_CAP);
+        // Pin front with a future timestamp so `prune_expired_initial_request_nonces`
+        // stops at front while `expiring_nonce` is already expired at `t = 500`.
+        assert!(mgr2.claim_initial_request_nonce("id_pin", "pin_future", 10_000));
+        assert!(mgr2.claim_initial_request_nonce("id_exp", "expiring_nonce", 100));
+        // Re-claim at t = 500 (> 100 + 100ms TTL): expired entry removed and re-inserted.
+        assert!(mgr2.claim_initial_request_nonce("id_exp", "expiring_nonce", 500));
+        let (id_exp_hash, exp_pair_hash) =
+            mgr2.hash_initial_request_keys("id_exp", "expiring_nonce");
+        let per_id_count = mgr2
+            .initial_request_per_identity
+            .get(&id_exp_hash)
+            .map(|q| q.iter().filter(|p| **p == exp_pair_hash).count())
+            .unwrap_or(0);
+        assert_eq!(
+            per_id_count, 1,
+            "expired re-insertion must not leave duplicate pair_hash in per_id"
+        );
     }
 }

@@ -38,6 +38,11 @@ const MAX_CACHED_PEERS: usize = 256;
 /// session idle TTL.
 const PEER_IDLE_TTL_MS: u64 = DEFAULT_SESSION_IDLE_TTL_MS;
 
+/// Minimum interval between opportunistic idle-peer pruning passes on fast-path
+/// cache hits so idle origins do not retain background tasks indefinitely until
+/// a cache miss occurs.
+const PEER_IDLE_PRUNE_INTERVAL_MS: u64 = 60_000;
+
 /// Maximum concurrent certificate-response tasks spawned per `AuthPeer` (F-03).
 const MAX_CONCURRENT_CERT_REQUESTS: usize = 16;
 
@@ -254,21 +259,17 @@ fn spawn_response_dispatchers(
             if failure.message_type != Some(crate::auth::types::MessageType::General) {
                 continue;
             }
+            // Only fail an in-flight request when the error carries an explicit
+            // 32-byte request ID matching that waiter. Falling back to a sole
+            // waiter on `request_id == None` can poison an unrelated request.
+            let Some(request_id) = failure.request_id else {
+                continue;
+            };
             let waiter = {
                 let mut routes = router
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let waiter = match failure.request_id {
-                    Some(request_id) => routes.remove(&b64_encode(&request_id)),
-                    None if routes.len() == 1 => {
-                        if let Some(sole_key) = routes.keys().next().cloned() {
-                            routes.remove(&sole_key)
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                };
+                let waiter = routes.remove(&b64_encode(&request_id));
                 shrink_router_if_oversized(&mut routes);
                 waiter
             };
@@ -358,6 +359,8 @@ pub struct AuthFetch<W: WalletInterface + Clone + 'static> {
     http_client: reqwest::Client,
     /// Monotonic sequence counter for peer LRU tracking (H-3).
     access_seq: AtomicU64,
+    /// Epoch-ms timestamp of the most recent idle-peer pruning sweep.
+    last_prune_ms: AtomicU64,
     /// Per-base-URL peers, each behind an `Arc` so the hot path can clone the
     /// handle out from under a brief read lock and operate lock-free
     /// thereafter. Bounded to [`MAX_CACHED_PEERS`] with LRU eviction (H-3).
@@ -373,6 +376,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             max_response_bytes: None,
             http_client: crate::auth::transports::http::default_http_client(),
             access_seq: AtomicU64::new(0),
+            last_prune_ms: AtomicU64::new(now_epoch_ms()),
             peers: RwLock::new(HashMap::new()),
         }
     }
@@ -1060,11 +1064,35 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         let now_ms = now_epoch_ms();
 
         // Fast path: already present and not idle-expired (read lock only).
-        if let Some(existing) = self.peers.read().await.get(base_url).cloned() {
+        // Bind outside the `if let` so the read guard is dropped before any
+        // periodic write-lock pruning pass.
+        let existing_peer = self.peers.read().await.get(base_url).cloned();
+        if let Some(existing) = existing_peer {
             let last_ms = existing.last_used_ms.load(Ordering::Relaxed);
             if now_ms.saturating_sub(last_ms) <= PEER_IDLE_TTL_MS {
                 existing.last_used.store(now_seq, Ordering::Relaxed);
                 existing.last_used_ms.store(now_ms, Ordering::Relaxed);
+
+                // Opportunistically prune idle-expired peers on a bounded
+                // cadence so stale origins do not retain background tasks until
+                // a new origin causes a cache miss.
+                let last_prune = self.last_prune_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_prune) >= PEER_IDLE_PRUNE_INTERVAL_MS
+                    && self
+                        .last_prune_ms
+                        .compare_exchange(last_prune, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let mut peers = self.peers.write().await;
+                    peers.retain(|_, peer| {
+                        now_ms.saturating_sub(peer.last_used_ms.load(Ordering::Relaxed))
+                            <= PEER_IDLE_TTL_MS
+                    });
+                    if peers.capacity() > 64 && peers.len() * 4 < peers.capacity() {
+                        let target = peers.len().max(16);
+                        peers.shrink_to(target);
+                    }
+                }
                 return Ok(existing);
             }
         }
@@ -1177,6 +1205,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         peers.retain(|_, peer| {
             now_ms.saturating_sub(peer.last_used_ms.load(Ordering::Relaxed)) <= PEER_IDLE_TTL_MS
         });
+        self.last_prune_ms.store(now_ms, Ordering::Relaxed);
         if let Some(existing) = peers.get(base_url).cloned() {
             existing.last_used.store(now_seq, Ordering::Relaxed);
             existing.last_used_ms.store(now_ms, Ordering::Relaxed);

@@ -4,6 +4,7 @@
 //! backed by wallet encrypted storage with HMAC lookup optimization.
 
 use futures_util::{stream::FuturesUnordered, StreamExt};
+use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -79,11 +80,11 @@ fn tx_input_outpoint(
 /// Matches the 1,000-entry `list_outputs` refresh ceiling.
 const MAX_CACHED_CONTACTS: usize = 1_000;
 
-fn insert_contact_cached(cache: &mut HashMap<String, Contact>, contact: Contact) {
-    if !cache.contains_key(&contact.identity_key) && cache.len() >= MAX_CACHED_CONTACTS {
-        if let Some(evict_key) = cache.keys().next().cloned() {
-            cache.remove(&evict_key);
-        }
+fn insert_contact_cached(cache: &mut IndexMap<String, Contact>, contact: Contact) {
+    if cache.contains_key(&contact.identity_key) {
+        cache.shift_remove(&contact.identity_key);
+    } else if cache.len() >= MAX_CACHED_CONTACTS {
+        cache.shift_remove_index(0);
     }
     cache.insert(contact.identity_key.clone(), contact);
 }
@@ -94,8 +95,9 @@ fn insert_contact_cached(cache: &mut HashMap<String, Contact>, contact: Contact)
 pub struct ContactsManager<W: WalletInterface + ?Sized> {
     /// Reference to the wallet for crypto operations and storage.
     wallet: Arc<W>,
-    /// Thread-safe in-memory contact cache keyed by identity key.
-    cache: Arc<RwLock<HashMap<String, Contact>>>,
+    /// Thread-safe in-memory contact cache keyed by identity key (insertion-ordered
+    /// for deterministic FIFO/recency eviction).
+    cache: Arc<RwLock<IndexMap<String, Contact>>>,
     /// Whether the cache has been populated from the wallet.
     cache_loaded: Arc<RwLock<bool>>,
     /// Optional originator domain name.
@@ -107,7 +109,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
     pub fn new(wallet: Arc<W>, originator: Option<String>) -> Self {
         ContactsManager {
             wallet,
-            cache: Arc::new(RwLock::new(HashMap::new())),
+            cache: Arc::new(RwLock::new(IndexMap::new())),
             cache_loaded: Arc::new(RwLock::new(false)),
             originator,
         }
@@ -518,7 +520,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
         // Remove from in-memory cache after wallet spend completes.
         {
             let mut cache = self.cache.write().await;
-            cache.remove(identity_key);
+            cache.shift_remove(identity_key);
         }
 
         Ok(())
@@ -693,10 +695,10 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
         // wallet output order so duplicate identity keys retain the previous
         // sequential behavior: the later output wins. Failures remain skipped.
         decrypted.sort_unstable_by_key(|(index, _)| *index);
-        let mut new_cache = HashMap::new();
+        let mut new_cache = IndexMap::new();
         for (_, contact) in decrypted {
             if let Ok(contact) = contact {
-                new_cache.insert(contact.identity_key.clone(), contact);
+                insert_contact_cached(&mut new_cache, contact);
             }
         }
 

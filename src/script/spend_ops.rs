@@ -1859,13 +1859,13 @@ fn read_lax_der_length(buf: &[u8], pos: &mut usize) -> Result<usize, ScriptError
         return Ok(first as usize);
     }
     let length_bytes = (first & 0x7f) as usize;
-    if length_bytes == 0 || *pos + length_bytes > buf.len() {
+    if length_bytes == 0 || length_bytes > buf.len().saturating_sub(*pos) {
         return Err(ScriptError::InvalidScript("Invalid DER length".to_string()));
     }
     let mut length: usize = 0;
     for _ in 0..length_bytes {
         length = length
-            .checked_shl(8)
+            .checked_mul(256)
             .ok_or_else(|| ScriptError::InvalidScript("Invalid DER length".to_string()))?
             | (buf[*pos] as usize);
         *pos += 1;
@@ -1887,7 +1887,7 @@ fn parse_lax_der_integer(
     }
     *pos += 1;
     let len = read_lax_der_length(buf, pos)?;
-    if *pos + len > seq_end {
+    if len > seq_end.saturating_sub(*pos) {
         return Err(ScriptError::InvalidScript(
             "Invalid DER integer length".to_string(),
         ));
@@ -1927,4 +1927,43 @@ fn parse_lax_checksig_signature(
     let r = parse_lax_der_integer(der, &mut pos, seq_end)?;
     let s = parse_lax_der_integer(der, &mut pos, seq_end)?;
     Ok(TransactionSignature::new(Signature::new(r, s), scope))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lax_der_oversized_length_returns_err_without_panicking() {
+        // P0-2 regression: 9-byte length encoding (overflows 64-bit usize via checked_mul(256))
+        // and 8-byte usize::MAX / wrap-around length encoding must return Err, never panic.
+        let overflow_9_bytes = [
+            0x30, 0x0e, // SEQUENCE len 14
+            0x02, 0x89, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // 9-byte len
+            0x02, 0x01, 0x01, // s
+            0x41, // sighash
+        ];
+        assert!(parse_lax_checksig_signature(&overflow_9_bytes).is_err());
+
+        // Crafted usize::MAX - 4 length that previously wrapped `*pos + len` past `seq_end`
+        // in release builds and panicked on slice indexing.
+        let mut wrap_payload = vec![
+            0x30, 0x0c, // SEQUENCE len 12
+            0x02, 0x88, // INTEGER with 8-byte length
+        ];
+        wrap_payload.extend_from_slice(&(u64::MAX - 4).to_be_bytes());
+        wrap_payload.push(0x41); // sighash
+        assert!(parse_lax_checksig_signature(&wrap_payload).is_err());
+
+        // Direct read_lax_der_length overflow check (9 non-zero high bytes).
+        let mut pos = 0;
+        let len_buf = [0x89, 0x01, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(read_lax_der_length(&len_buf, &mut pos).is_err());
+
+        // Direct 8-byte u64::MAX length in parse_lax_der_integer.
+        let mut pos = 0;
+        let mut int_buf = vec![0x02, 0x88];
+        int_buf.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(parse_lax_der_integer(&int_buf, &mut pos, int_buf.len()).is_err());
+    }
 }

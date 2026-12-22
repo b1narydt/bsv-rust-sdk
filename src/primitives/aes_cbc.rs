@@ -95,9 +95,9 @@ pub fn aes_cbc_encrypt(
 
     let mut prev_block = *iv;
 
+    let mut block = [0u8; 16];
     for i in 0..num_blocks {
         let start = i * 16;
-        let mut block = [0u8; 16];
         for j in 0..16 {
             block[j] = padded[start + j] ^ prev_block[j];
         }
@@ -106,6 +106,7 @@ pub fn aes_cbc_encrypt(
         prev_block = encrypted;
     }
 
+    block.zeroize();
     round_keys.zeroize();
     padded.zeroize();
     Ok(ciphertext)
@@ -141,6 +142,8 @@ pub fn aes_cbc_decrypt(
     let mut plaintext = Vec::with_capacity(ciphertext.len());
 
     let mut prev_block: [u8; 16] = *iv;
+    let mut decrypted = [0u8; 16];
+    let mut plain_block = [0u8; 16];
 
     for i in 0..num_blocks {
         let start = i * 16;
@@ -148,8 +151,7 @@ pub fn aes_cbc_decrypt(
         let ct_block: [u8; 16] = ciphertext[start..start + 16]
             .try_into()
             .map_err(|_| PrimitivesError::DecryptionFailed)?;
-        let decrypted = aes_decrypt_block(&ct_block, &round_keys);
-        let mut plain_block = [0u8; 16];
+        decrypted = aes_decrypt_block(&ct_block, &round_keys);
         for j in 0..16 {
             plain_block[j] = decrypted[j] ^ prev_block[j];
         }
@@ -157,6 +159,8 @@ pub fn aes_cbc_decrypt(
         prev_block = ct_block;
     }
 
+    decrypted.zeroize();
+    plain_block.zeroize();
     round_keys.zeroize();
     let res = pkcs7_unpad(&plaintext, 16);
     plaintext.zeroize();

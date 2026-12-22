@@ -17,6 +17,11 @@ use crate::primitives::utils::{from_hex, to_hex};
 /// and correspond to blocks with at least `2^64` transactions.
 pub const MAX_MERKLE_TREE_HEIGHT: usize = 63;
 
+/// Maximum total number of [`MerklePathLeaf`] entries permitted across all
+/// levels of a single deserialized BUMP to bound memory amplification from
+/// crafted 2-byte duplicate-leaf payloads.
+pub const MAX_MERKLE_PATH_TOTAL_LEAVES: usize = 65_536;
+
 /// Compact internal representation of a resolved Merkle tree node in LE wire order.
 #[derive(Clone, Copy)]
 enum NodeValue {
@@ -205,9 +210,26 @@ impl MerklePath {
             path.push(Vec::new());
         }
 
+        let mut total_leaves: usize = 0;
         for level_vec in path.iter_mut().take(tree_height) {
-            let n_leaves =
+            let n_leaves_u64 =
                 read_varint(reader).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+            let n_leaves = usize::try_from(n_leaves_u64).map_err(|_| {
+                TransactionError::InvalidFormat(format!(
+                    "Invalid merkle path: leaf count {n_leaves_u64} exceeds maximum ({MAX_MERKLE_PATH_TOTAL_LEAVES})"
+                ))
+            })?;
+            total_leaves = total_leaves.checked_add(n_leaves).ok_or_else(|| {
+                TransactionError::InvalidFormat(format!(
+                    "Invalid merkle path: total leaf count exceeds maximum ({MAX_MERKLE_PATH_TOTAL_LEAVES})"
+                ))
+            })?;
+            if total_leaves > MAX_MERKLE_PATH_TOTAL_LEAVES {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "Invalid merkle path: total leaf count {total_leaves} exceeds maximum ({MAX_MERKLE_PATH_TOTAL_LEAVES})"
+                )));
+            }
+            level_vec.reserve(n_leaves.min(1024));
             for _ in 0..n_leaves {
                 let offset = read_varint(reader)
                     .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
@@ -1167,6 +1189,20 @@ mod tests {
         let err = MerklePath::new(1, levels).expect_err("missing sibling at height 1 must error");
         assert!(
             err.to_string().contains("Missing hash"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_from_binary_rejects_excessive_leaf_count() {
+        let mut bytes = Vec::new();
+        write_varint(&mut bytes, 1).unwrap(); // block_height = 1
+        bytes.push(1); // tree_height = 1
+        write_varint(&mut bytes, (MAX_MERKLE_PATH_TOTAL_LEAVES + 1) as u64).unwrap();
+        let err = MerklePath::from_binary(&mut Cursor::new(&bytes))
+            .expect_err("n_leaves exceeding MAX_MERKLE_PATH_TOTAL_LEAVES must error");
+        assert!(
+            err.to_string().contains("exceeds maximum"),
             "unexpected error: {err}"
         );
     }

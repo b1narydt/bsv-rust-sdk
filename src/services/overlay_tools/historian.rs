@@ -83,12 +83,18 @@ impl<T: Clone, C> Historian<T, C> {
 
     /// Create a new Historian with bounded result caching enabled
     /// (default capacity [`DEFAULT_HISTORIAN_CACHE_CAPACITY`]).
+    ///
+    /// Note: The cache is keyed by root transaction ID and is only consulted
+    /// when `context` is `None` (since `C` is not required to implement `Hash`/`Eq`).
     pub fn with_cache(interpreter: InterpreterFn<T, C>) -> Self {
         Self::with_cache_capacity(interpreter, DEFAULT_HISTORIAN_CACHE_CAPACITY)
     }
 
     /// Create a new Historian with bounded result caching capped at `max_entries`
     /// (minimum 1).
+    ///
+    /// Note: The cache is keyed by root transaction ID and is only consulted
+    /// when `context` is `None`.
     pub fn with_cache_capacity(interpreter: InterpreterFn<T, C>, max_entries: usize) -> Self {
         Historian {
             interpreter,
@@ -108,30 +114,44 @@ impl<T: Clone, C> Historian<T, C> {
     ///
     /// Each transaction's outputs are passed to the interpreter. Non-None
     /// results are collected. The traversal follows input.source_transaction
-    /// recursively (depth-first), visiting each transaction at most once.
+    /// iteratively (depth-first), visiting each transaction at most once so
+    /// arbitrarily deep ancestry chains cannot overflow the call stack.
     pub fn build_history(&mut self, start_tx: &Transaction, context: Option<&C>) -> Vec<T> {
-        let cache_key = start_tx.id().unwrap_or_default();
-
-        // Check cache.
-        if let Some(ref cache) = self.cache {
-            if let Some(cached) = cache.get(&cache_key) {
-                return cached.clone();
+        let use_cache = self.cache.is_some() && context.is_none();
+        let cache_key = if use_cache {
+            let key = start_tx.id().unwrap_or_default();
+            if let Some(ref cache) = self.cache {
+                if let Some(cached) = cache.get(&key) {
+                    return cached.clone();
+                }
             }
-        }
+            Some(key)
+        } else {
+            None
+        };
 
         let mut history = Vec::new();
         let mut visited = HashSet::new();
-        let txid_index = start_tx.source_transaction_index().unwrap_or_default();
+        let (txid_index, mut ptr_to_txid) = start_tx
+            .source_transaction_index_with_ids()
+            .unwrap_or_default();
 
-        self.traverse(start_tx, context, &mut history, &mut visited, &txid_index);
+        self.traverse(
+            start_tx,
+            context,
+            &mut history,
+            &mut visited,
+            &txid_index,
+            &mut ptr_to_txid,
+        );
 
         // History is collected in traversal order (depth-first from tip),
         // reverse to get chronological order (oldest first).
         history.reverse();
 
-        // Cache the result.
-        if let Some(ref mut cache) = self.cache {
-            cache.insert(cache_key, history.clone());
+        // Cache the result when context is None.
+        if let (Some(ref mut cache), Some(key)) = (&mut self.cache, cache_key) {
+            cache.insert(key, history.clone());
         }
 
         history
@@ -139,45 +159,56 @@ impl<T: Clone, C> Historian<T, C> {
 
     fn traverse(
         &self,
-        tx: &Transaction,
+        start_tx: &Transaction,
         context: Option<&C>,
         history: &mut Vec<T>,
         visited: &mut HashSet<String>,
         txid_index: &HashMap<String, &Transaction>,
+        ptr_to_txid: &mut HashMap<usize, String>,
     ) {
-        let txid = tx.id().unwrap_or_default();
-        if visited.contains(&txid) {
-            return;
-        }
-        visited.insert(txid);
-        let tx = txid_index
-            .get(&tx.id().unwrap_or_default())
-            .copied()
-            .unwrap_or(tx);
-
-        // Interpret outputs of this transaction.
-        for output_index in 0..tx.outputs.len() {
-            if let Some(value) = (self.interpreter)(tx, output_index, context) {
-                history.push(value);
+        let mut stack: Vec<&Transaction> = vec![start_tx];
+        while let Some(raw_tx) = stack.pop() {
+            let ptr = raw_tx as *const Transaction as usize;
+            let txid = match ptr_to_txid.get(&ptr) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let computed = raw_tx.id().unwrap_or_default();
+                    ptr_to_txid.insert(ptr, computed.clone());
+                    computed
+                }
+            };
+            if !visited.insert(txid.clone()) {
+                continue;
             }
-        }
+            let tx = txid_index.get(&txid).copied().unwrap_or(raw_tx);
 
-        // Recursively traverse input source transactions.
-        for input in &tx.inputs {
-            let source_tx = if let Some(source) = input.source_transaction.as_deref() {
-                txid_index
-                    .get(&source.id().unwrap_or_default())
-                    .copied()
-                    .unwrap_or(source)
-            } else if let Some(source_txid) = input.source_txid.as_deref() {
-                let Some(source) = txid_index.get(source_txid).copied() else {
+            // Interpret outputs of this transaction.
+            for output_index in 0..tx.outputs.len() {
+                if let Some(value) = (self.interpreter)(tx, output_index, context) {
+                    history.push(value);
+                }
+            }
+
+            // Push input source transactions in reverse order so the stack pops
+            // them in left-to-right depth-first order.
+            for input in tx.inputs.iter().rev() {
+                let source_tx = if let Some(source) = input.source_transaction.as_deref() {
+                    source
+                } else if let Some(source_txid) = input.source_txid.as_deref() {
+                    let found = if source_txid.bytes().any(|b| b.is_ascii_uppercase()) {
+                        txid_index.get(&source_txid.to_ascii_lowercase())
+                    } else {
+                        txid_index.get(source_txid)
+                    };
+                    let Some(source) = found.copied() else {
+                        continue;
+                    };
+                    source
+                } else {
                     continue;
                 };
-                source
-            } else {
-                continue;
-            };
-            self.traverse(source_tx, context, history, visited, txid_index);
+                stack.push(source_tx);
+            }
         }
     }
 }
@@ -286,5 +317,72 @@ mod tests {
         assert!(historian.cache.as_ref().unwrap().entries.is_empty());
         assert_eq!(historian.build_history(&tx1, None), vec![101]);
         assert_eq!(calls.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn test_deep_chain_traverses_iteratively_without_stack_overflow() {
+        use crate::transaction::{TransactionInput, TransactionOutput};
+
+        // P1-7 regression: a 5,000-tx linear ancestry chain would overflow a
+        // standard thread stack under recursive traversal; iterative traversal
+        // must complete cleanly and return all entries oldest-first.
+        const DEPTH: usize = 5_000;
+        let mut current = Transaction::new();
+        current.outputs.push(TransactionOutput {
+            satoshis: Some(0),
+            ..Default::default()
+        });
+        let mut prev_txid = current.id().unwrap();
+        for i in 1..DEPTH {
+            let mut next = Transaction::new();
+            next.inputs.push(TransactionInput {
+                source_transaction: Some(Box::new(current)),
+                source_txid: Some(prev_txid),
+                source_output_index: 0,
+                unlocking_script: None,
+                sequence: 0xffff_ffff,
+            });
+            next.outputs.push(TransactionOutput {
+                satoshis: Some(i as u64),
+                ..Default::default()
+            });
+            prev_txid = next.id().unwrap();
+            current = next;
+        }
+
+        let mut historian: Historian<u64, ()> =
+            Historian::new(Box::new(|tx, idx, _ctx| tx.outputs[idx].satoshis));
+        let history = historian.build_history(&current, None);
+        assert_eq!(history.len(), DEPTH);
+        assert_eq!(history[0], 0);
+        assert_eq!(history[DEPTH - 1], (DEPTH - 1) as u64);
+
+        // Iteratively unwind `current` so recursive Drop of Box<Transaction>
+        // doesn't overflow the stack on test teardown.
+        let mut node = Some(current);
+        while let Some(mut tx) = node.take() {
+            if let Some(inp) = tx.inputs.pop() {
+                node = inp.source_transaction.map(|b| *b);
+            }
+        }
+    }
+
+    #[test]
+    fn test_with_cache_respects_distinct_contexts() {
+        use crate::transaction::TransactionOutput;
+
+        let mut tx = Transaction::new();
+        tx.outputs.push(TransactionOutput {
+            satoshis: Some(10),
+            ..Default::default()
+        });
+        let mut historian: Historian<u64, u64> = Historian::with_cache(Box::new(|tx, idx, ctx| {
+            let mult = ctx.copied().unwrap_or(1);
+            tx.outputs[idx].satoshis.map(|s| s * mult)
+        }));
+
+        assert_eq!(historian.build_history(&tx, None), vec![10]);
+        assert_eq!(historian.build_history(&tx, Some(&3)), vec![30]);
+        assert_eq!(historian.build_history(&tx, Some(&7)), vec![70]);
     }
 }

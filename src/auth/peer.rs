@@ -310,8 +310,8 @@ struct CertificateDeliveryState {
     queue: VecDeque<CertificateDelivery>,
 }
 
-struct CertificateDeliveryWorkerGuard<'a> {
-    deliveries: &'a StdMutex<CertificateDeliveryState>,
+struct CertificateDeliveryWorkerGuard<W: WalletInterface> {
+    peer: Weak<PeerInner<W>>,
     armed: bool,
 }
 
@@ -355,13 +355,16 @@ impl Drop for CertificateAuthorizationRegistration<'_> {
     }
 }
 
-impl Drop for CertificateDeliveryWorkerGuard<'_> {
+impl<W: WalletInterface> Drop for CertificateDeliveryWorkerGuard<W> {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        let mut deliveries = self
-            .deliveries
+        let Some(inner) = self.peer.upgrade() else {
+            return;
+        };
+        let mut deliveries = inner
+            .certificate_deliveries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         deliveries.running = false;
@@ -790,10 +793,9 @@ pub struct PeerInner<W: WalletInterface> {
     /// removed with their session; a stale future must still own the same `Arc`
     /// before it can commit acceptance or refusal.
     certificate_authorizations: StdMutex<HashMap<String, Arc<CertificateAuthorizationAttempt>>>,
-    /// Ordered, unbounded-by-channel certificate callback queue. The transport
-    /// itself and session limits bound authenticated peers; this queue avoids
-    /// the former 32-entry observer channel dropping valid deliveries while a
-    /// listener is applying backpressure.
+    /// Ordered, bounded certificate callback queue (capacity
+    /// [`MAX_PENDING_CERT_DELIVERIES`]) drained by a single peer-scoped worker
+    /// task decoupled from individual caller cancellations.
     certificate_deliveries: StdMutex<CertificateDeliveryState>,
     /// Per-session retained validation signals. `watch` avoids missed wakeups:
     /// a waiter subscribing concurrently with validation still observes `true`.
@@ -922,13 +924,18 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 IDLE_SESSION_REAP_INTERVAL,
             );
             reap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_reap = tokio::time::Instant::now();
 
             loop {
                 let event = tokio::select! {
                     biased;
                     _ = shutdown.changed() => ReceiveEvent::Shutdown,
-                    message = transport_rx.recv() => ReceiveEvent::Message(message.map(Box::new)),
-                    _ = reap_interval.tick() => ReceiveEvent::ReapTick,
+                    ev = async {
+                        tokio::select! {
+                            message = transport_rx.recv() => ReceiveEvent::Message(message.map(Box::new)),
+                            _ = reap_interval.tick() => ReceiveEvent::ReapTick,
+                        }
+                    } => ev,
                 };
                 let message = match event {
                     ReceiveEvent::Shutdown => break,
@@ -940,12 +947,28 @@ impl<W: WalletInterface + 'static> Peer<W> {
                             }
                             .reap_idle_sessions()
                             .await;
+                            last_reap = tokio::time::Instant::now();
                         } else {
                             break;
                         }
                         continue;
                     }
-                    ReceiveEvent::Message(message) => message,
+                    ReceiveEvent::Message(message) => {
+                        if last_reap.elapsed() >= IDLE_SESSION_REAP_INTERVAL {
+                            if let Some(inner) = peer.upgrade() {
+                                Peer {
+                                    inner,
+                                    _receive_task_lifetime: None,
+                                }
+                                .reap_idle_sessions()
+                                .await;
+                                last_reap = tokio::time::Instant::now();
+                            } else {
+                                break;
+                            }
+                        }
+                        message
+                    }
                 };
                 let Some(message) = message else {
                     if let Some(inner) = peer.upgrade() {
@@ -1125,32 +1148,38 @@ impl<W: WalletInterface + 'static> Peer<W> {
                             Ok(Some(msg)) => msg,
                             Ok(None) => break,
                             Err(_) => {
-                                // Idle timeout: close receiver and deregister under
-                                // `general_dispatch_workers` lock so a concurrent
-                                // `enqueue_general_message` either pushes before
-                                // `close()` (which we drain) or sees `Closed` and
-                                // spawns a fresh worker (F-08).
+                                // Idle timeout: inspect `receiver.try_recv()` INSIDE
+                                // the `general_dispatch_workers` lock BEFORE closing or
+                                // deregistering so a concurrently enqueued frame stays
+                                // on this single sequential worker instead of allowing a
+                                // second concurrent worker to spawn for the same session.
                                 let Some(inner) = peer.upgrade() else {
                                     break;
                                 };
-                                {
+                                let late_msg = {
                                     let mut workers = inner
                                         .general_dispatch_workers
                                         .lock()
                                         .expect("general dispatch workers lock poisoned");
-                                    receiver.close();
-                                    if workers
-                                        .get(&session_key)
-                                        .is_some_and(|worker| worker.id == worker_id)
-                                    {
-                                        workers.remove(&session_key);
-                                        shrink_hash_map(&mut workers);
+                                    match receiver.try_recv() {
+                                        Ok(msg) => Some(msg),
+                                        Err(mpsc::error::TryRecvError::Empty)
+                                        | Err(mpsc::error::TryRecvError::Disconnected) => {
+                                            receiver.close();
+                                            if workers
+                                                .get(&session_key)
+                                                .is_some_and(|worker| worker.id == worker_id)
+                                            {
+                                                workers.remove(&session_key);
+                                                shrink_hash_map(&mut workers);
+                                            }
+                                            None
+                                        }
                                     }
-                                }
-                                if let Ok(late_msg) = receiver.try_recv() {
-                                    late_msg
-                                } else {
-                                    break;
+                                };
+                                match late_msg {
+                                    Some(msg) => msg,
+                                    None => break,
                                 }
                             }
                         }
@@ -1584,7 +1613,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         certificates: &[VerifiableCertificate],
     ) -> Result<(), AuthError> {
         let (completion_tx, completion_rx) = oneshot::channel();
-        let is_worker = {
+        let should_spawn_worker = {
             let mut deliveries = self
                 .certificate_deliveries
                 .lock()
@@ -1607,63 +1636,98 @@ impl<W: WalletInterface + 'static> Peer<W> {
             }
         };
 
-        if is_worker {
-            let mut worker_guard = CertificateDeliveryWorkerGuard {
-                deliveries: &self.certificate_deliveries,
-                armed: true,
-            };
-            loop {
-                let delivery = {
-                    let mut deliveries = self
-                        .certificate_deliveries
-                        .lock()
-                        .expect("certificate deliveries lock poisoned");
-                    match deliveries.queue.pop_front() {
-                        Some(delivery) => delivery,
-                        None => {
-                            if deliveries.queue.capacity() > 64 {
-                                deliveries.queue.shrink_to(16);
-                            }
-                            deliveries.running = false;
-                            worker_guard.armed = false;
-                            break;
-                        }
-                    }
+        if should_spawn_worker {
+            let peer = Arc::downgrade(&self.inner);
+            let mut shutdown = self.general_worker_shutdown.clone();
+            tokio::spawn(async move {
+                let mut worker_guard = CertificateDeliveryWorkerGuard {
+                    peer: peer.clone(),
+                    armed: true,
                 };
-                let callbacks: Vec<Arc<OnCertificatesReceived>> = self
-                    .on_certificates_received_callbacks
-                    .lock()
-                    .expect("certificates-received callbacks lock poisoned")
-                    .values()
-                    .cloned()
-                    .collect();
-                let mut result = Ok(());
-                for callback in callbacks {
-                    match tokio::time::timeout(
-                        // Registered Layer-1 divergence: TS has no listener
-                        // deadline; Rust bounds application backpressure.
-                        CERTIFICATE_LISTENER_TIMEOUT,
-                        callback(delivery.identity_key.clone(), delivery.certificates.clone()),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => {
-                            result = Err(error);
-                            break;
+                loop {
+                    let Some(inner) = peer.upgrade() else {
+                        worker_guard.armed = false;
+                        break;
+                    };
+                    let delivery = {
+                        let mut deliveries = inner
+                            .certificate_deliveries
+                            .lock()
+                            .expect("certificate deliveries lock poisoned");
+                        match deliveries.queue.pop_front() {
+                            Some(delivery) => delivery,
+                            None => {
+                                if deliveries.queue.capacity() > 64 {
+                                    deliveries.queue.shrink_to(16);
+                                }
+                                deliveries.running = false;
+                                worker_guard.armed = false;
+                                break;
+                            }
                         }
-                        Err(_) => {
-                            result = Err(AuthError::Timeout(format!(
-                                "certificate listener timed out after {}ms for peer {}",
-                                CERTIFICATE_LISTENER_TIMEOUT.as_millis(),
-                                delivery.identity_key
-                            )));
-                            break;
+                    };
+                    let callbacks: Vec<Arc<OnCertificatesReceived>> = inner
+                        .on_certificates_received_callbacks
+                        .lock()
+                        .expect("certificates-received callbacks lock poisoned")
+                        .values()
+                        .cloned()
+                        .collect();
+                    let callbacks_len = callbacks.len();
+                    let identity_key = delivery.identity_key;
+                    let mut delivery_certs = Some(delivery.certificates);
+                    let mut result = Ok(());
+                    let mut peer_shutting_down = false;
+                    for (idx, callback) in callbacks.into_iter().enumerate() {
+                        let is_last = idx + 1 == callbacks_len;
+                        let certs_arg = if is_last {
+                            delivery_certs.take().expect("certificates available")
+                        } else {
+                            delivery_certs
+                                .as_ref()
+                                .expect("certificates available")
+                                .clone()
+                        };
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = shutdown.changed() => {
+                                peer_shutting_down = true;
+                                break;
+                            }
+                            outcome = tokio::time::timeout(
+                                // Registered Layer-1 divergence: TS has no listener
+                                // deadline; Rust bounds application backpressure.
+                                CERTIFICATE_LISTENER_TIMEOUT,
+                                callback(identity_key.clone(), certs_arg),
+                            ) => outcome,
+                        };
+                        match outcome {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                result = Err(error);
+                                break;
+                            }
+                            Err(_) => {
+                                result = Err(AuthError::Timeout(format!(
+                                    "certificate listener timed out after {}ms for peer {}",
+                                    CERTIFICATE_LISTENER_TIMEOUT.as_millis(),
+                                    identity_key
+                                )));
+                                break;
+                            }
                         }
                     }
+                    if peer_shutting_down {
+                        let _ = delivery
+                            .completion
+                            .send(Err(AuthError::TransportNotConnected(
+                                "certificate delivery worker was cancelled".to_string(),
+                            )));
+                        break;
+                    }
+                    let _ = delivery.completion.send(result);
                 }
-                let _ = delivery.completion.send(result);
-            }
+            });
         }
 
         completion_rx.await.map_err(|_| {
@@ -1839,39 +1903,6 @@ impl<W: WalletInterface + 'static> Peer<W> {
         self.cleanup_reaped_sessions_sync(&[session_nonce.to_string()]);
     }
 
-    fn compact_internal_maps(&self) {
-        shrink_hash_map(
-            &mut self
-                .handshake_waiters
-                .lock()
-                .expect("handshake waiters lock poisoned"),
-        );
-        shrink_hash_map(
-            &mut self
-                .handshake_completion_waiters
-                .lock()
-                .expect("handshake completion waiters lock poisoned"),
-        );
-        shrink_hash_map(
-            &mut self
-                .general_dispatch_workers
-                .lock()
-                .expect("general dispatch workers lock poisoned"),
-        );
-        shrink_hash_map(
-            &mut self
-                .certificate_authorizations
-                .lock()
-                .expect("certificate authorizations lock poisoned"),
-        );
-        shrink_hash_map(
-            &mut self
-                .certificate_validation_waiters
-                .lock()
-                .expect("certificate-validation waiters lock poisoned"),
-        );
-    }
-
     fn cleanup_reaped_sessions_sync(&self, session_nonces: &[String]) {
         if session_nonces.is_empty() {
             return;
@@ -1885,6 +1916,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
             for session_nonce in session_nonces {
                 waiters.remove(session_nonce);
             }
+            shrink_hash_map(&mut waiters);
         }
         {
             let mut completion_waiters = self
@@ -1896,6 +1928,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
                     tx.send_replace(true);
                 }
             }
+            shrink_hash_map(&mut completion_waiters);
         }
         {
             let mut workers = self
@@ -1905,15 +1938,30 @@ impl<W: WalletInterface + 'static> Peer<W> {
             for session_nonce in session_nonces {
                 workers.remove(session_nonce);
             }
+            shrink_hash_map(&mut workers);
         }
-        for session_nonce in session_nonces {
-            self.certificate_authorizations
+        {
+            let mut authorizations = self
+                .certificate_authorizations
                 .lock()
-                .expect("certificate authorizations lock poisoned")
-                .remove(session_nonce);
-            self.resolve_certificate_validation(session_nonce);
+                .expect("certificate authorizations lock poisoned");
+            for session_nonce in session_nonces {
+                authorizations.remove(session_nonce);
+            }
+            shrink_hash_map(&mut authorizations);
         }
-        self.compact_internal_maps();
+        {
+            let mut validation_waiters = self
+                .certificate_validation_waiters
+                .lock()
+                .expect("certificate-validation waiters lock poisoned");
+            for session_nonce in session_nonces {
+                if let Some(sender) = validation_waiters.remove(session_nonce) {
+                    let _ = sender.sender.send(true);
+                }
+            }
+            shrink_hash_map(&mut validation_waiters);
+        }
     }
 
     async fn cleanup_reaped_sessions(&self, session_nonces: &[String]) {
@@ -2996,12 +3044,11 @@ impl<W: WalletInterface + 'static> Peer<W> {
 
         // 2. Look up session (brief read lock; clone out before crypto await).
         //    TTL-honoring so a stale/captured `yourNonce` stops resolving.
-        let now = now_ms();
         let mut session = self
             .session_manager
             .read()
             .await
-            .get_active_session(your_nonce, now)
+            .get_active_session(your_nonce, now_ms())
             .cloned()
             .ok_or_else(|| {
                 AuthError::SessionNotFound(format!("Session not found for nonce: {}", your_nonce))
@@ -3091,6 +3138,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let mut cap_exceeded = false;
         {
             let mut mgr = self.session_manager.write().await;
+            let now = now_ms();
             match mgr.mark_message_seen(&session.session_nonce, msg_nonce, now) {
                 MarkSeen::Fresh => {
                     if let Some(s) = mgr.get_session_mut(&session.session_nonce) {
@@ -3187,12 +3235,11 @@ impl<W: WalletInterface + 'static> Peer<W> {
         //    If an initiator handshake is actively completing on `your_nonce`,
         //    await its completion barrier before checking authentication state
         //    (`rust-authsocket#6`).
-        let now = now_ms();
         let mut session = self
             .session_manager
             .read()
             .await
-            .get_active_session(your_nonce, now)
+            .get_active_session(your_nonce, now_ms())
             .cloned()
             .ok_or_else(|| {
                 AuthError::SessionNotFound(format!("Session not found for nonce: {}", your_nonce))
@@ -3281,6 +3328,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let mut cap_exceeded = false;
         {
             let mut mgr = self.session_manager.write().await;
+            let now = now_ms();
             match mgr.mark_message_seen(&session.session_nonce, msg_nonce, now) {
                 MarkSeen::Fresh => {
                     if let Some(s) = mgr.get_session_mut(&session.session_nonce) {
@@ -3374,33 +3422,38 @@ impl<W: WalletInterface + 'static> Peer<W> {
     /// response, sends `initialResponse` FIRST, and then notifies any registered
     /// certificate-request listeners (`rust-authsocket#6`).
     async fn handle_initial_request(&self, msg: AuthMessage) -> Result<(), AuthError> {
-        const MAX_INITIAL_NONCE_LEN: usize = 256;
-
         let peer_initial_nonce = msg.initial_nonce.as_deref().ok_or_else(|| {
             AuthError::InvalidMessage("missing initialNonce in initialRequest".to_string())
         })?;
 
-        if peer_initial_nonce.is_empty() || peer_initial_nonce.len() > MAX_INITIAL_NONCE_LEN {
+        if peer_initial_nonce.is_empty() || peer_initial_nonce.len() > MAX_AUTH_NONCE_BYTES {
             return Err(AuthError::InvalidMessage(
                 "invalid initialNonce length in initialRequest".to_string(),
             ));
         }
-        // Validate strict canonical RFC 4648 base64 BEFORE claiming replay nonce
-        // or inserting a responder session so non-canonical padding variants
-        // cannot bypass replay deduplication or allocate session state.
+        // Validate strict canonical RFC 4648 base64 BEFORE checking replay state
+        // or allocating session state so non-canonical padding variants cannot
+        // bypass replay deduplication.
         let peer_nonce_bytes = base64_decode(peer_initial_nonce)?;
         let peer_pubkey = parse_public_key(&msg.identity_key)?;
         let canonical_peer_identity = peer_pubkey.to_der_hex();
 
-        // P1-3 / BRC-31 conformance vector .14: reject replayed initialRequest nonces.
+        // Fast-path read-only replay check before calling wallet `create_nonce`
+        // so obvious replays do not waste wallet work while transient wallet or
+        // capacity failures never burn a legitimate peer's nonce.
+        if self
+            .session_manager
+            .read()
+            .await
+            .is_initial_request_nonce_claimed(
+                &canonical_peer_identity,
+                peer_initial_nonce,
+                now_ms(),
+            )
         {
-            let mut mgr = self.session_manager.write().await;
-            let now = now_ms();
-            if !mgr.claim_initial_request_nonce(&canonical_peer_identity, peer_initial_nonce, now) {
-                return Err(AuthError::ReplayDetected(format!(
-                    "replayed initialRequest nonce from {canonical_peer_identity}"
-                )));
-            }
+            return Err(AuthError::ReplayDetected(format!(
+                "replayed initialRequest nonce from {canonical_peer_identity}"
+            )));
         }
 
         // Create our session nonce
@@ -3413,16 +3466,25 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let requested_certificates_on_wire =
             Some(requested_certificates.clone().unwrap_or_default());
 
-        // P0-2 / P0-3: The initialRequest has no requester signature. Store the
-        // responder session with `is_authenticated: false` until the requester
-        // proves control of `canonical_peer_identity` on a signed follow-up frame,
-        // and NEVER evict an authenticated session to admit an unauthenticated one.
+        // P0-2 / P0-3 / BRC-31 .14: Atomically verify replay state, admit the
+        // unauthenticated responder session (never evicting an authenticated
+        // session), and claim `(canonical_peer_identity, peer_initial_nonce)`
+        // under a single write lock so capacity rejections never burn nonces.
         let reaped = {
             let certificates_required = requested_certificates
                 .as_ref()
                 .is_some_and(|requested| !requested.certifiers.is_empty());
             let mut mgr = self.session_manager.write().await;
             let now = now_ms();
+            if mgr.is_initial_request_nonce_claimed(
+                &canonical_peer_identity,
+                peer_initial_nonce,
+                now,
+            ) {
+                return Err(AuthError::ReplayDetected(format!(
+                    "replayed initialRequest nonce from {canonical_peer_identity}"
+                )));
+            }
             let mut reaped = mgr.reap_idle(now);
             let evicted = mgr
                 .try_add_session_capped(
@@ -3443,6 +3505,9 @@ impl<W: WalletInterface + 'static> Peer<W> {
                         "session capacity reached with authenticated sessions".to_string(),
                     )
                 })?;
+            let claimed =
+                mgr.claim_initial_request_nonce(&canonical_peer_identity, peer_initial_nonce, now);
+            debug_assert!(claimed, "nonce verified unclaimed under write lock");
             reaped.extend(evicted);
             reaped
         };
@@ -3914,12 +3979,15 @@ impl<W: WalletInterface + 'static> Peer<W> {
         // no error — an unsignalled hang. The frame is still gone (the replay
         // nonce is committed, so it cannot be resent), but the receiver learns
         // that it happened.
-        if let Err(mpsc::error::TrySendError::Full((identity_key, _))) =
+        if let Err(mpsc::error::TrySendError::Full((identity_key, dropped_payload))) =
             self.general_message_tx.try_send((identity_key, payload))
         {
+            let request_id: Option<[u8; 32]> = dropped_payload
+                .get(..32)
+                .and_then(|slice| slice.try_into().ok());
             self.report_background_error_with_context(
                 Some(MessageType::General),
-                None,
+                request_id,
                 AuthError::TransportError(format!(
                     "general message observer at capacity; dropped delivered payload from \
                      {identity_key}"
@@ -10682,6 +10750,182 @@ mod tests {
             freed,
             "PeerInner must be freed promptly after Peer is dropped (strong_count={})",
             weak.strong_count()
+        );
+    }
+
+    /// P0-1 regression: when a frame arrives in a general worker's channel right
+    /// as `GENERAL_WORKER_IDLE_TIMEOUT` expires, the worker must check
+    /// `receiver.try_recv()` INSIDE `general_dispatch_workers` mutex so it stays
+    /// registered and drains the message instead of closing/deregistering and
+    /// letting a second concurrent worker spawn for the same session.
+    #[tokio::test(start_paused = true)]
+    async fn test_general_worker_idle_exit_race_never_spawns_dual_workers() {
+        let (peer_a, peer_b, identity_b) = authenticated_pair().await;
+        let identity_a = wallet_identity(&peer_a.wallet).await;
+        let session_nonce_b = peer_b
+            .session_by_identifier(&identity_a)
+            .await
+            .expect("responder session")
+            .session_nonce;
+        let mut general_rx = peer_b.on_general_message().unwrap();
+
+        // 1. Enqueue msg1 so Worker 1 spawns and becomes idle after delivering it.
+        let msg1 = signed_general_message(
+            &peer_a.wallet,
+            identity_a.clone(),
+            &identity_b,
+            session_nonce_b.clone(),
+            b"msg1".to_vec(),
+        )
+        .await;
+        peer_b.enqueue_general_message(session_nonce_b.clone(), msg1);
+        let (_, payload1) = general_rx.recv().await.expect("msg1 delivered");
+        assert_eq!(payload1, b"msg1");
+
+        let worker1_id = peer_b
+            .inner
+            .general_dispatch_workers
+            .lock()
+            .unwrap()
+            .get(&session_nonce_b)
+            .expect("worker 1 registered")
+            .id;
+        assert_eq!(peer_b.active_general_workers.load(Ordering::SeqCst), 1);
+
+        // 2. Prepare msg2 and msg3 before triggering the idle-timeout race.
+        let msg2 = signed_general_message(
+            &peer_a.wallet,
+            identity_a.clone(),
+            &identity_b,
+            session_nonce_b.clone(),
+            b"msg2".to_vec(),
+        )
+        .await;
+        let msg3 = signed_general_message(
+            &peer_a.wallet,
+            identity_a,
+            &identity_b,
+            session_nonce_b.clone(),
+            b"msg3".to_vec(),
+        )
+        .await;
+
+        // 3. Push msg2 directly into Worker 1's channel and advance time past
+        //    GENERAL_WORKER_IDLE_TIMEOUT in one step so the timeout branch and
+        //    buffered msg2 race directly, then enqueue msg3 via the public path.
+        {
+            let workers = peer_b.inner.general_dispatch_workers.lock().unwrap();
+            let worker = workers
+                .get(&session_nonce_b)
+                .expect("worker 1 still registered");
+            worker
+                .sender
+                .try_send(Box::new(msg2))
+                .expect("enqueue msg2 into worker 1");
+        }
+        tokio::time::advance(GENERAL_WORKER_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+        peer_b.enqueue_general_message(session_nonce_b.clone(), msg3);
+
+        // Worker 1 must still be the sole registered worker for this session.
+        assert_eq!(
+            peer_b.active_general_workers.load(Ordering::SeqCst),
+            1,
+            "must never spawn a second concurrent worker for the same session"
+        );
+        let current_worker_id = peer_b
+            .inner
+            .general_dispatch_workers
+            .lock()
+            .unwrap()
+            .get(&session_nonce_b)
+            .expect("worker 1 must remain registered")
+            .id;
+        assert_eq!(current_worker_id, worker1_id);
+
+        // Both msg2 and msg3 must be delivered in strict sequential order.
+        let (_, payload2) = general_rx.recv().await.expect("msg2 delivered");
+        let (_, payload3) = general_rx.recv().await.expect("msg3 delivered");
+        assert_eq!(payload2, b"msg2");
+        assert_eq!(payload3, b"msg3");
+    }
+
+    /// P1-2 regression: cancelling the first caller's `fire_certificates_received_listeners`
+    /// future must not cancel or poison queued deliveries belonging to unrelated peers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_cancelling_one_cert_delivery_caller_does_not_fail_other_peers() {
+        let wallet = TestWallet::new(PrivateKey::from_random().unwrap());
+        let (transport, _other) = create_mock_transport_pair();
+        let peer = Arc::new(Peer::new(wallet, transport));
+
+        let peer1_started = Arc::new(Notify::new());
+        let release_peer1 = Arc::new(Notify::new());
+        let delivered = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        let started_cb = peer1_started.clone();
+        let release_cb = release_peer1.clone();
+        let delivered_cb = delivered.clone();
+        peer.listen_for_certificates_received(Arc::new(move |identity, _| {
+            let started_cb = started_cb.clone();
+            let release_cb = release_cb.clone();
+            let delivered_cb = delivered_cb.clone();
+            Box::pin(async move {
+                if identity == "peer_1" {
+                    started_cb.notify_one();
+                    release_cb.notified().await;
+                }
+                delivered_cb.lock().unwrap().push(identity);
+                Ok(())
+            })
+        }));
+
+        // Start caller 1 (triggers the peer-scoped worker) and wait until listener starts.
+        let caller1_handle = {
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                peer.fire_certificates_received_listeners("peer_1", &[])
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), peer1_started.notified())
+            .await
+            .expect("peer_1 listener did not start");
+
+        // Enqueue caller 2 behind caller 1.
+        let caller2_handle = {
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                peer.fire_certificates_received_listeners("peer_2", &[])
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if peer.certificate_deliveries.lock().unwrap().queue.len() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer_2 was not queued");
+
+        // Cancel caller 1 mid-flight!
+        caller1_handle.abort();
+        let _ = caller1_handle.await;
+
+        // Release the listener and verify caller 2 completes cleanly with Ok(()).
+        release_peer1.notify_one();
+        let caller2_res = tokio::time::timeout(Duration::from_secs(1), caller2_handle)
+            .await
+            .expect("caller 2 timed out")
+            .expect("caller 2 join failed");
+        assert!(
+            caller2_res.is_ok(),
+            "cancelling caller 1 must not poison caller 2: {caller2_res:?}"
+        );
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec!["peer_1".to_string(), "peer_2".to_string()]
         );
     }
 }

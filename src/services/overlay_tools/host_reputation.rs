@@ -29,10 +29,9 @@ const MAX_TRACKED_HOSTS: usize = 2048;
 const MAX_LAST_ERROR_CHARS: usize = 512;
 
 fn truncate_last_error(reason: &str) -> String {
-    if reason.chars().count() <= MAX_LAST_ERROR_CHARS {
-        reason.to_string()
-    } else {
-        reason.chars().take(MAX_LAST_ERROR_CHARS).collect()
+    match reason.char_indices().nth(MAX_LAST_ERROR_CHARS) {
+        Some((byte_idx, _)) => reason[..byte_idx].to_string(),
+        None => reason.to_string(),
     }
 }
 

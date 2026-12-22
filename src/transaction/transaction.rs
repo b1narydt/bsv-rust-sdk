@@ -1064,8 +1064,12 @@ impl Transaction {
                 let raw_source = if let Some(src) = input.source_transaction.as_deref() {
                     src
                 } else if let Some(ref stxid) = input.source_txid {
-                    txid_index
-                        .get(stxid)
+                    let found = if stxid.bytes().any(|b| b.is_ascii_uppercase()) {
+                        txid_index.get(&stxid.to_ascii_lowercase())
+                    } else {
+                        txid_index.get(stxid)
+                    };
+                    found
                         .copied()
                         .ok_or(TransactionError::MissingSourceTransaction)?
                 } else {
@@ -1097,17 +1101,22 @@ impl Transaction {
                     computed_source_txid.clone()
                 };
 
-                if is_coinbase_input(&effective_source_txid, input.source_output_index) {
+                if is_coinbase_input(&effective_source_txid, input.source_output_index)
+                    || is_coinbase_input(&computed_source_txid, input.source_output_index)
+                {
                     return Err(TransactionError::InvalidFormat(format!(
                         "verification failed: unmined transaction {txid} contains a coinbase input"
                     )));
                 }
 
+                // Always deduplicate spent outpoints by the resolved source
+                // transaction's canonical computed txid so spoofed `input.source_txid`
+                // strings cannot bypass double-spend checks in scripts-only mode.
                 if !spent_outpoints
-                    .insert((effective_source_txid.clone(), input.source_output_index))
+                    .insert((computed_source_txid.clone(), input.source_output_index))
                 {
                     return Err(TransactionError::InvalidFormat(format!(
-                        "verification failed: transaction {txid} spends outpoint {effective_source_txid}:{} more than once",
+                        "verification failed: transaction {txid} spends outpoint {computed_source_txid}:{} more than once",
                         input.source_output_index
                     )));
                 }
@@ -2204,5 +2213,78 @@ mod tests {
             err,
             TransactionError::MerklePathVerificationFailed(_)
         ));
+    }
+
+    /// P1-6 regression: in `verify_scripts_only()` (`chain_tracker: None`), two
+    /// inputs spending the exact same `source_transaction` outpoint with
+    /// distinct spoofed `input.source_txid` values must still be rejected as a
+    /// duplicate outpoint spend.
+    #[tokio::test]
+    async fn test_verify_scripts_only_rejects_duplicate_outpoint_with_spoofed_source_txid() {
+        use crate::script::op::Op;
+        use crate::script::script::Script;
+        use crate::script::UnlockingScript;
+        use crate::transaction::MerklePathLeaf;
+
+        let mut lock = Script::new();
+        lock.write_op_code(Op::Op1);
+        let lock_script = LockingScript::from_script(lock);
+
+        let mut source = Transaction::new();
+        source
+            .add_output(TransactionOutput {
+                satoshis: Some(10_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        // Give the source tx a dummy merkle path so verify_scripts_only stops at it.
+        let source_txid = source.id().unwrap();
+        source.merkle_path = Some(MerklePath {
+            block_height: 850_000,
+            path: vec![vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(source_txid.clone()),
+                txid: true,
+                duplicate: false,
+            }]],
+        });
+
+        let mut unlock = Script::new();
+        unlock.write_op_code(Op::Op1);
+        let unlock_script = UnlockingScript::from_script(unlock);
+
+        let mut tx = Transaction::new();
+        tx.add_input(TransactionInput {
+            source_transaction: Some(Box::new(source.clone())),
+            source_txid: Some("aa".repeat(32)),
+            source_output_index: 0,
+            unlocking_script: Some(unlock_script.clone()),
+            sequence: 0xffff_ffff,
+        })
+        .unwrap();
+        tx.add_input(TransactionInput {
+            source_transaction: Some(Box::new(source)),
+            source_txid: Some("bb".repeat(32)),
+            source_output_index: 0,
+            unlocking_script: Some(unlock_script),
+            sequence: 0xffff_ffff,
+        })
+        .unwrap();
+        tx.add_output(TransactionOutput {
+            satoshis: Some(15_000),
+            locking_script: lock_script,
+            change: false,
+        })
+        .unwrap();
+
+        let err = tx
+            .verify_scripts_only()
+            .await
+            .expect_err("duplicate outpoint with spoofed source_txid must fail");
+        assert!(
+            err.to_string().contains("more than once"),
+            "expected duplicate-outpoint error, got: {err}"
+        );
     }
 }

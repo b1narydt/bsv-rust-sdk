@@ -62,6 +62,14 @@ pub(crate) fn is_non_public_ipv6(v6: Ipv6Addr) -> bool {
         let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
         return is_non_public_ipv4(v4);
     }
+    // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return true;
+    }
+    // Discard-only prefix (100::/64, RFC 6666)
+    if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
+        return true;
+    }
     // 6to4 (2002::/16) — check embedded IPv4
     if segs[0] == 0x2002 {
         let v4 = Ipv4Addr::from(((segs[1] as u32) << 16) | (segs[2] as u32));
@@ -69,6 +77,14 @@ pub(crate) fn is_non_public_ipv6(v6: Ipv6Addr) -> bool {
     }
     // Teredo tunneling (2001:0000::/32)
     if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
+    // Benchmarking (2001:2::/48, RFC 5180)
+    if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+        return true;
+    }
+    // ORCHIDv2 (2001:20::/28, RFC 7343)
+    if segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020 {
         return true;
     }
     // Unique local (fc00::/7)
@@ -183,7 +199,7 @@ pub(crate) fn build_http_client(timeout: Duration) -> reqwest::Client {
         .pool_max_idle_per_host(DEFAULT_POOL_MAX_IDLE_PER_HOST)
         .pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("failed to build hardened reqwest HTTP client")
 }
 
 /// Build a hardened `reqwest::Client` for untrusted remote endpoints (overlay
@@ -200,7 +216,7 @@ pub(crate) fn build_public_http_client(timeout: Duration) -> reqwest::Client {
         .pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT)
         .dns_resolver(Arc::new(PublicIpOnlyResolver))
         .build()
-        .unwrap_or_else(|_| build_http_client(timeout))
+        .expect("failed to build public-IP-only reqwest HTTP client")
 }
 
 /// Stream an HTTP response body into memory while enforcing a hard `max_bytes`
@@ -297,9 +313,42 @@ mod tests {
         assert!(is_disallowed_public_host("[fc00::1]"));
         assert!(is_disallowed_public_host("[fe80::1]"));
         assert!(is_disallowed_public_host("[2001:db8::1]"));
+        assert!(is_disallowed_public_host("[64:ff9b:1::1]"));
+        assert!(is_disallowed_public_host("[100::1]"));
+        assert!(is_disallowed_public_host("[2001:2::1]"));
+        assert!(is_disallowed_public_host("[2001:20::1]"));
 
         assert!(!is_disallowed_public_host("overlay.example.com"));
         assert!(!is_disallowed_public_host("1.1.1.1"));
         assert!(!is_disallowed_public_host("[2606:4700:4700::1111]"));
+        assert!(!is_disallowed_public_host("[2001:30::1]"));
+    }
+
+    #[test]
+    fn test_is_non_public_ipv6_special_purpose_ranges() {
+        for addr in [
+            "64:ff9b:1::1",
+            "64:ff9b:1:ffff::1",
+            "100::1",
+            "100::ffff:ffff:ffff:ffff",
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+            "2001:20::1",
+            "2001:2f:ffff::1",
+        ] {
+            let v6: Ipv6Addr = addr.parse().unwrap();
+            assert!(
+                is_non_public_ipv6(v6),
+                "expected {addr} to be classified as non-public IPv6"
+            );
+        }
+        // Adjacent public ranges must remain permitted.
+        for addr in ["2001:2:1::1", "2001:30::1", "100:0:0:1::1"] {
+            let v6: Ipv6Addr = addr.parse().unwrap();
+            assert!(
+                !is_non_public_ipv6(v6),
+                "expected {addr} to remain public IPv6"
+            );
+        }
     }
 }

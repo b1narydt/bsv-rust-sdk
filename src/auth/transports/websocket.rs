@@ -9,11 +9,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, watch};
 
 use super::Transport;
 use crate::auth::error::AuthError;
 use crate::auth::types::AuthMessage;
+
+/// RAII guard that restores `outgoing_rx` to its shared slot if `connect()` is
+/// cancelled, errors, or panics before handing ownership to the driver task.
+struct OutgoingRxGuard {
+    slot: Arc<StdMutex<Option<mpsc::Receiver<AuthMessage>>>>,
+    rx: Option<mpsc::Receiver<AuthMessage>>,
+}
+
+impl OutgoingRxGuard {
+    fn take(mut self) -> mpsc::Receiver<AuthMessage> {
+        self.rx
+            .take()
+            .expect("OutgoingRxGuard receiver already taken")
+    }
+}
+
+impl Drop for OutgoingRxGuard {
+    fn drop(&mut self) {
+        if let Some(rx) = self.rx.take() {
+            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // WsOptions
@@ -58,7 +81,9 @@ pub struct WebSocketTransport {
     /// Sender for outgoing messages (driver task reads from this).
     outgoing_tx: mpsc::Sender<AuthMessage>,
     /// Receiver for outgoing messages (owned by the active driver task).
-    outgoing_rx: Arc<Mutex<Option<mpsc::Receiver<AuthMessage>>>>,
+    /// Uses `std::sync::Mutex` so cancellation guards can restore it
+    /// synchronously in `Drop` without spawning async cleanup tasks.
+    outgoing_rx: Arc<StdMutex<Option<mpsc::Receiver<AuthMessage>>>>,
     /// Sender for incoming messages.
     incoming_tx: mpsc::Sender<AuthMessage>,
     /// Receiver for incoming messages (take-once via subscribe).
@@ -87,7 +112,7 @@ impl WebSocketTransport {
             url: url.to_string(),
             options: opts,
             outgoing_tx,
-            outgoing_rx: Arc::new(Mutex::new(Some(outgoing_rx))),
+            outgoing_rx: Arc::new(StdMutex::new(Some(outgoing_rx))),
             incoming_tx,
             incoming_rx: StdMutex::new(Some(incoming_rx)),
             connected: Arc::new(AtomicBool::new(false)),
@@ -123,12 +148,17 @@ impl WebSocketTransport {
         };
 
         // Take the outgoing receiver before dialing so concurrent `connect()` calls
-        // cannot spawn competing drivers.
-        let mut outgoing_rx = {
-            let mut guard = self.outgoing_rx.lock().await;
-            guard.take().ok_or_else(|| {
+        // cannot spawn competing drivers. Guard it with `OutgoingRxGuard` so
+        // cancelling/dropping the `connect()` future mid-dial restores it cleanly.
+        let outgoing_rx_guard = {
+            let mut guard = self.outgoing_rx.lock().unwrap_or_else(|e| e.into_inner());
+            let rx = guard.take().ok_or_else(|| {
                 AuthError::TransportError("WebSocket transport is already connected".to_string())
-            })?
+            })?;
+            OutgoingRxGuard {
+                slot: self.outgoing_rx.clone(),
+                rx: Some(rx),
+            }
         };
 
         let ws_stream = match tokio::time::timeout(
@@ -139,15 +169,14 @@ impl WebSocketTransport {
         {
             Ok(Ok((ws_stream, _response))) => ws_stream,
             Ok(Err(e)) => {
-                // Restore outgoing_rx so the caller can retry connect().
-                *self.outgoing_rx.lock().await = Some(outgoing_rx);
+                // `outgoing_rx_guard` restores `outgoing_rx` on drop.
                 return Err(AuthError::TransportError(format!(
                     "WebSocket connect to {} failed: {}",
                     self.url, e
                 )));
             }
             Err(_) => {
-                *self.outgoing_rx.lock().await = Some(outgoing_rx);
+                // `outgoing_rx_guard` restores `outgoing_rx` on drop.
                 return Err(AuthError::TransportError(format!(
                     "WebSocket connect to {} timed out after {}s",
                     self.url,
@@ -156,6 +185,7 @@ impl WebSocketTransport {
             }
         };
 
+        let mut outgoing_rx = outgoing_rx_guard.take();
         let _ = self.shutdown_tx.send(false);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         self.connected.store(true, Ordering::SeqCst);
@@ -168,11 +198,25 @@ impl WebSocketTransport {
         let options = self.options.clone();
 
         tokio::spawn(async move {
+            let mut pending_text: Option<String> = None;
             loop {
                 let mut should_reconnect = false;
                 let mut restore_outgoing_rx = false;
 
-                loop {
+                // Retry any message whose write triggered a disconnect before
+                // pulling new frames from `outgoing_rx`.
+                if let Some(text) = pending_text.take() {
+                    if write_half
+                        .send(WsMessage::Text(text.clone()))
+                        .await
+                        .is_err()
+                    {
+                        pending_text = Some(text);
+                        should_reconnect = true;
+                    }
+                }
+
+                while !should_reconnect {
                     tokio::select! {
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
@@ -189,7 +233,8 @@ impl WebSocketTransport {
                             match outgoing {
                                 Some(msg) => {
                                     if let Ok(json) = serde_json::to_string(&msg) {
-                                        if write_half.send(WsMessage::Text(json)).await.is_err() {
+                                        if write_half.send(WsMessage::Text(json.clone())).await.is_err() {
+                                            pending_text = Some(json);
                                             should_reconnect = true;
                                             break;
                                         }
@@ -267,7 +312,8 @@ impl WebSocketTransport {
 
                 if !should_reconnect || !options.reconnect || *shutdown_rx.borrow() {
                     if restore_outgoing_rx {
-                        *outgoing_rx_slot.lock().await = Some(outgoing_rx);
+                        *outgoing_rx_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(outgoing_rx);
                     }
                     return;
                 }
@@ -283,7 +329,7 @@ impl WebSocketTransport {
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
                                 if changed.is_ok() {
-                                    *outgoing_rx_slot.lock().await = Some(outgoing_rx);
+                                    *outgoing_rx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outgoing_rx);
                                 }
                                 return;
                             }
@@ -296,7 +342,7 @@ impl WebSocketTransport {
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
                                 if changed.is_ok() {
-                                    *outgoing_rx_slot.lock().await = Some(outgoing_rx);
+                                    *outgoing_rx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outgoing_rx);
                                 }
                                 return;
                             }
@@ -324,7 +370,7 @@ impl WebSocketTransport {
                 }
 
                 if !reconnected {
-                    *outgoing_rx_slot.lock().await = Some(outgoing_rx);
+                    *outgoing_rx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outgoing_rx);
                     return;
                 }
             }

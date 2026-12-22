@@ -351,10 +351,13 @@ impl TopicBroadcaster {
             let tx_opt = guard.in_flight.take().map(|(_, tx)| tx);
             match &result {
                 Ok((hosts, _decode_failures)) => {
-                    guard.cached = Some(InterestedHostsCacheEntry {
-                        hosts: hosts.clone(),
-                        expires_at: Instant::now() + self.interested_hosts_ttl,
-                    });
+                    if let Some(expires_at) = Instant::now().checked_add(self.interested_hosts_ttl)
+                    {
+                        guard.cached = Some(InterestedHostsCacheEntry {
+                            hosts: hosts.clone(),
+                            expires_at,
+                        });
+                    }
                     if let Some(tx) = &tx_opt {
                         let _ = tx.send(Ok(hosts.clone()));
                     }
@@ -437,14 +440,36 @@ impl TopicBroadcaster {
     /// `x-includes-off-chain-values: true` header is added (matches TS
     /// `HTTPSOverlayBroadcastFacilitator` at `SHIPBroadcaster.ts:445-451`).
     /// Otherwise the body is the raw BEEF and no extra header is set.
+    #[cfg(test)]
     async fn send_to_host(
         &self,
         host: &str,
         tagged_beef: &TaggedBEEF,
     ) -> Result<STEAK, ServicesError> {
+        self.send_to_host_parts(
+            host,
+            &tagged_beef.beef,
+            &tagged_beef.topics,
+            tagged_beef.off_chain_values.as_deref(),
+        )
+        .await
+    }
+
+    async fn send_to_host_parts(
+        &self,
+        host: &str,
+        beef: &[u8],
+        topics: &[String],
+        off_chain_values: Option<&[u8]>,
+    ) -> Result<STEAK, ServicesError> {
         if let Some(ref facilitator) = self.facilitator {
-            let steak = facilitator.send(host, tagged_beef).await?;
-            validate_steak(&steak, &tagged_beef.topics)?;
+            let tagged_beef = TaggedBEEF {
+                beef: beef.to_vec(),
+                topics: topics.to_vec(),
+                off_chain_values: off_chain_values.map(|v| v.to_vec()),
+            };
+            let steak = facilitator.send(host, &tagged_beef).await?;
+            validate_steak(&steak, topics)?;
             return Ok(steak);
         }
 
@@ -452,7 +477,7 @@ impl TopicBroadcaster {
         let url = format!("{normalized_host}/submit");
 
         // OpenAPI "simple" array encoding: comma-separated topic names (TS SHIPBroadcaster.ts:442).
-        let x_topics = tagged_beef.topics.join(",");
+        let x_topics = topics.join(",");
 
         let mut request = self
             .client
@@ -460,22 +485,22 @@ impl TopicBroadcaster {
             .header("Content-Type", "application/octet-stream")
             .header("X-Topics", x_topics);
 
-        let body = if let Some(off_chain) = tagged_beef.off_chain_values.as_deref() {
+        let body = if let Some(off_chain) = off_chain_values {
             // varint(beef.len()) || beef || off_chain. The off-chain blob
             // has no internal length prefix; the receiver consumes BEEF up
             // to the varint-declared length and treats the remainder of
             // the body as the off-chain payload.
             request = request.header("x-includes-off-chain-values", "true");
-            let mut framed = Vec::with_capacity(9 + tagged_beef.beef.len() + off_chain.len());
-            write_varint_to_vec(&mut framed, tagged_beef.beef.len() as u64);
-            framed.extend_from_slice(&tagged_beef.beef);
+            let mut framed = Vec::with_capacity(9 + beef.len() + off_chain.len());
+            write_varint_to_vec(&mut framed, beef.len() as u64);
+            framed.extend_from_slice(beef);
             framed.extend_from_slice(off_chain);
             framed
         } else {
-            tagged_beef.beef.clone()
+            beef.to_vec()
         };
 
-        let mut response = request.body(body).send().await.map_err(|e| {
+        let response = request.body(body).send().await.map_err(|e| {
             // Classified network code embedded in the message string so
             // host-reputation and retry layers grepping these errors can
             // distinguish timeout / connect-refused / request-build.
@@ -484,29 +509,20 @@ impl TopicBroadcaster {
         })?;
 
         if response.status().is_success() {
-            if let Some(cl) = response.content_length() {
-                if cl as usize > MAX_SHIP_RESPONSE_BYTES {
-                    return Err(ServicesError::Http(
-                        "SHIP response exceeds maximum permitted size".to_string(),
-                    ));
-                }
-            }
-            let mut raw = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
+            let raw = crate::http_client::read_bounded_bytes(response, MAX_SHIP_RESPONSE_BYTES)
                 .await
-                .map_err(|e| ServicesError::Http(e.to_string()))?
-            {
-                if raw.len().saturating_add(chunk.len()) > MAX_SHIP_RESPONSE_BYTES {
-                    return Err(ServicesError::Http(
-                        "SHIP response exceeds maximum permitted size".to_string(),
-                    ));
-                }
-                raw.extend_from_slice(&chunk);
-            }
+                .map_err(|e| {
+                    if e.contains("exceeds maximum allowed") {
+                        ServicesError::Http(
+                            "SHIP response exceeds maximum permitted size".to_string(),
+                        )
+                    } else {
+                        ServicesError::Http(e)
+                    }
+                })?;
             let steak: STEAK = serde_json::from_slice(&raw)
                 .map_err(|e| ServicesError::Serialization(e.to_string()))?;
-            validate_steak(&steak, &tagged_beef.topics)?;
+            validate_steak(&steak, topics)?;
             Ok(steak)
         } else {
             // F32-14 (Quaakee): read non-2xx body for diagnostic. Overlay
@@ -708,15 +724,15 @@ impl TopicBroadcaster {
         // Keep host submissions concurrent, but cap the remote-controlled
         // fan-out. Every result is awaited and collected; completion never
         // short-circuits the remaining hosts.
+        let beef_slice = beef.as_slice();
+        let off_chain_slice = off_chain_values.as_deref();
         let host_results =
             collect_bounded_host_fanout(interested_hosts.iter(), |(host, topics)| {
-                let tagged_beef = TaggedBEEF {
-                    beef: beef.clone(),
-                    topics: topics.iter().cloned().collect(),
-                    off_chain_values: off_chain_values.clone(),
-                };
+                let topics_vec: Vec<String> = topics.iter().cloned().collect();
                 async move {
-                    let result = self.send_to_host(host, &tagged_beef).await;
+                    let result = self
+                        .send_to_host_parts(host, beef_slice, &topics_vec, off_chain_slice)
+                        .await;
                     (host.clone(), result)
                 }
             })
