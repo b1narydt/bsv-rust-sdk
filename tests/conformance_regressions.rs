@@ -244,7 +244,9 @@ fn tx_of_exact_size(target_size: usize) -> Result<Transaction, String> {
     //   version(4) + vin_count(1) + vout_count(1) + satoshis(8) + script_varint(v) + script_len + locktime(4)
     //   = 18 + v + script_len
     if target_size < 19 {
-        return Err(format!("cannot construct 1-output tx of size {target_size}"));
+        return Err(format!(
+            "cannot construct 1-output tx of size {target_size}"
+        ));
     }
     let rem = target_size - 18;
     let script_len = if rem <= 0xfd {

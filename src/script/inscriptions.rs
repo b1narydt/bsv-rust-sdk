@@ -162,9 +162,7 @@ impl Inscription {
                         "ordinals inscription content type chunk has no data".to_string(),
                     )
                 })?;
-                if chunks[i + 5].op != Op::Op0
-                    && chunks[i + 5].data.as_deref() != Some(&[][..])
-                {
+                if chunks[i + 5].op != Op::Op0 && chunks[i + 5].data.as_deref() != Some(&[][..]) {
                     return Err(ScriptError::InvalidScript(
                         "ordinals inscription missing OP_0 data delimiter".to_string(),
                     ));
@@ -225,9 +223,8 @@ impl Inscription {
                         "truncated OP_PUSHDATA4 in OP_RETURN".to_string(),
                     ));
                 }
-                let l =
-                    u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]])
-                        as usize;
+                let l = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]])
+                    as usize;
                 pos += 4;
                 l
             } else {

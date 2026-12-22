@@ -19,7 +19,9 @@
     "for_network": "pre-existing; reviewed 2026-08-22",
     "from_address": "pre-existing; reviewed 2026-08-22",
     "from_array": "pre-existing; reviewed 2026-08-22",
+    "from_atomic_beef": "pre-existing; reviewed 2026-08-22",
     "from_backup_format": "pre-existing; reviewed 2026-08-22",
+    "from_beef_bytes": "pre-existing; reviewed 2026-08-22",
     "from_compact": "pre-existing; reviewed 2026-08-22",
     "from_hex_ef": "pre-existing; reviewed 2026-08-22",
     "from_k": "pre-existing; reviewed 2026-08-22",
@@ -28,7 +30,6 @@
     "from_seed": "pre-existing; reviewed 2026-08-22",
     "from_wif": "pre-existing; reviewed 2026-08-22",
     "get_session_mut": "pre-existing; reviewed 2026-08-22",
-    "has_forkid": "pre-existing; reviewed 2026-08-22",
     "has_session_by_identifier": "pre-existing; reviewed 2026-08-22",
     "is_connected": "pre-existing; reviewed 2026-08-22",
     "is_mainnet": "pre-existing; reviewed 2026-08-22",
@@ -45,7 +46,6 @@
     "set_certificate_authorizer": "public certificate-admission policy API for external Peer consumers; production consumer is bsv-auth-axum-middleware; reviewed 2026-09-22",
     "set_registry_operator": "pre-existing; reviewed 2026-08-22",
     "set_relaxed_override": "pre-existing; reviewed 2026-08-22",
-    "sighash_preimage_legacy": "pre-existing; reviewed 2026-08-22",
     "to_address": "pre-existing; reviewed 2026-08-22",
     "to_backup_format": "pre-existing; reviewed 2026-08-22",
     "to_compact": "pre-existing; reviewed 2026-08-22",
@@ -57,6 +57,7 @@
     "to_script": "pre-existing; reviewed 2026-08-22",
     "to_seed": "pre-existing; reviewed 2026-08-22",
     "to_wif": "pre-existing; reviewed 2026-08-22",
+    "with_api_key": "pre-existing; reviewed 2026-08-22",
     "with_cache": "pre-existing; reviewed 2026-08-22",
     "with_url": "pre-existing; reviewed 2026-08-22"
   }

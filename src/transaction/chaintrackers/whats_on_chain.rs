@@ -240,9 +240,12 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let tracker =
-            WhatsOnChainTracker::with_url("main", &mock_server.uri()).with_api_key("woc-secret-key");
-        assert!(tracker.is_valid_root_for_height(VALID_ROOT, 100000).await.unwrap());
+        let tracker = WhatsOnChainTracker::with_url("main", &mock_server.uri())
+            .with_api_key("woc-secret-key");
+        assert!(tracker
+            .is_valid_root_for_height(VALID_ROOT, 100000)
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

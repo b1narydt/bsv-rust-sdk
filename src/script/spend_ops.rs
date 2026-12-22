@@ -1147,12 +1147,8 @@ impl Spend {
                         if let Ok(pubkey) = Point::from_der(pk_bytes) {
                             let sighash =
                                 self.compute_sighash(&sub_script, transaction_signature.scope());
-                            ok = ecdsa_verify(
-                                &sighash,
-                                transaction_signature.signature(),
-                                &pubkey,
-                            )
-                            .unwrap_or(false);
+                            ok = ecdsa_verify(&sighash, transaction_signature.signature(), &pubkey)
+                                .unwrap_or(false);
                         }
                     }
                 }
@@ -1512,9 +1508,12 @@ pub(crate) fn original_script_code(script: &crate::script::script::Script) -> (V
             if source.len() - pos < 4 {
                 break;
             }
-            let len =
-                u32::from_le_bytes([source[pos], source[pos + 1], source[pos + 2], source[pos + 3]])
-                    as usize;
+            let len = u32::from_le_bytes([
+                source[pos],
+                source[pos + 1],
+                source[pos + 2],
+                source[pos + 3],
+            ]) as usize;
             (len, pos + 4)
         } else {
             (0usize, pos)

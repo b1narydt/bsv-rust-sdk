@@ -891,8 +891,7 @@ impl Transaction {
         chain_tracker: Option<&dyn ChainTracker>,
         fee_model: Option<&dyn FeeModel>,
     ) -> Result<bool, TransactionError> {
-        const ZERO_TXID: &str =
-            "0000000000000000000000000000000000000000000000000000000000000000";
+        const ZERO_TXID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
         const COINBASE_MATURITY: u32 = 100;
         const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 
@@ -950,24 +949,25 @@ impl Transaction {
             }
 
             // Locktime finality check for non-final sequences
-            if tx.lock_time > 0 && tx.inputs.iter().any(|i| i.sequence != 0xffff_ffff) {
-                if tx.lock_time < LOCKTIME_THRESHOLD {
-                    if let Some(ct) = chain_tracker {
-                        let tip = match cached_tip {
-                            Some(t) => t,
-                            None => {
-                                let fetched = ct.current_height().await.ok();
-                                cached_tip = Some(fetched);
-                                fetched
-                            }
-                        };
-                        if let Some(tip_height) = tip {
-                            if tx.lock_time > tip_height {
-                                return Err(TransactionError::InvalidFormat(format!(
-                                    "verification failed: transaction {txid} is not final (lock_time {} > tip {tip_height})",
-                                    tx.lock_time
-                                )));
-                            }
+            if tx.lock_time > 0
+                && tx.lock_time < LOCKTIME_THRESHOLD
+                && tx.inputs.iter().any(|i| i.sequence != 0xffff_ffff)
+            {
+                if let Some(ct) = chain_tracker {
+                    let tip = match cached_tip {
+                        Some(t) => t,
+                        None => {
+                            let fetched = ct.current_height().await.ok();
+                            cached_tip = Some(fetched);
+                            fetched
+                        }
+                    };
+                    if let Some(tip_height) = tip {
+                        if tx.lock_time > tip_height {
+                            return Err(TransactionError::InvalidFormat(format!(
+                                "verification failed: transaction {txid} is not final (lock_time {} > tip {tip_height})",
+                                tx.lock_time
+                            )));
                         }
                     }
                 }
@@ -976,7 +976,9 @@ impl Transaction {
             // Output satoshi validation
             let mut output_total: u64 = 0;
             for (out_idx, output) in tx.outputs.iter().enumerate() {
-                let sats = output.satoshis.ok_or(TransactionError::MissingOutputValue)?;
+                let sats = output
+                    .satoshis
+                    .ok_or(TransactionError::MissingOutputValue)?;
                 if sats > MAX_MONEY {
                     return Err(TransactionError::InvalidFormat(format!(
                         "verification failed: output {out_idx} of {txid} exceeds MAX_MONEY ({sats})"

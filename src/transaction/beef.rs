@@ -145,8 +145,9 @@ impl Beef {
         }
 
         // Read transactions
-        let tx_count = usize::try_from(read_varint(reader)?)
-            .map_err(|_| TransactionError::BeefError("transaction count exceeds usize".to_string()))?;
+        let tx_count = usize::try_from(read_varint(reader)?).map_err(|_| {
+            TransactionError::BeefError("transaction count exceeds usize".to_string())
+        })?;
         for _ in 0..tx_count {
             let beef_tx = if version == BEEF_V2 {
                 BeefTx::from_binary_v2(reader)?

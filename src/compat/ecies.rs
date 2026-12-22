@@ -28,10 +28,12 @@ pub struct ECIES;
 /// S = compressed encoding of P (33 bytes)
 /// hash = SHA-512(S)
 /// Returns (iv[16], kE[16], kM[32])
+type ElectrumKeys = ([u8; 16], [u8; 16], [u8; 32]);
+
 fn derive_electrum_keys(
     priv_key: &PrivateKey,
     pub_key: &PublicKey,
-) -> Result<([u8; 16], [u8; 16], [u8; 32]), CompatError> {
+) -> Result<ElectrumKeys, CompatError> {
     if pub_key.point().is_infinity() || !pub_key.point().validate() {
         return Err(CompatError::InvalidCiphertext(
             "invalid public key point for ECIES".to_string(),
@@ -158,8 +160,8 @@ impl ECIES {
         // when ciphertext[4] happens to be 0x02, 0x03, or 0x04.
         let embedded_key_len = if available >= 33 + 16 {
             match ciphertext[4] {
-                0x02 | 0x03 if (available - 33) % 16 == 0 => Some(33),
-                0x04 if available >= 65 + 16 && (available - 65) % 16 == 0 => Some(65),
+                0x02 | 0x03 if (available - 33).is_multiple_of(16) => Some(33),
+                0x04 if available >= 65 + 16 && (available - 65).is_multiple_of(16) => Some(65),
                 _ => None,
             }
         } else {
