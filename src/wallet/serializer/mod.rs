@@ -306,14 +306,15 @@ pub fn read_string(reader: &mut impl Read) -> Result<String, WalletError> {
     String::from_utf8(buf).map_err(|e| WalletError::Internal(e.to_string()))
 }
 
-/// Write an optional string. None writes the full varint NegativeOne sentinel.
+/// Write an optional string. `None` writes the full varint `NEGATIVE_ONE` sentinel;
+/// `Some("")` writes length `0` (`0x00`) to preserve presence distinction across the wire.
 pub fn write_optional_string(
     writer: &mut impl Write,
     s: &Option<String>,
 ) -> Result<(), WalletError> {
     match s {
-        Some(ref val) if !val.is_empty() => write_string(writer, val),
-        _ => write_varint(writer, NEGATIVE_ONE),
+        Some(ref val) => write_string(writer, val),
+        None => write_varint(writer, NEGATIVE_ONE),
     }
 }
 

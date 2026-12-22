@@ -171,7 +171,7 @@ pub fn serialize_list_outputs_result_with_encoding(
             if spendable {
                 write_byte(w, if output.spendable { 1 } else { 0 })?;
             }
-            write_string_optional(w, &output.custom_instructions.clone().unwrap_or_default())?;
+            write_optional_string(w, &output.custom_instructions)?;
             write_string_slice(w, &output.tags)?;
             write_string_slice(w, &output.labels)?;
         }
@@ -228,12 +228,7 @@ pub fn deserialize_list_outputs_result_with_encoding(
         } else {
             true
         };
-        let custom_str = read_string(&mut r)?;
-        let custom_instructions = if custom_str.is_empty() {
-            None
-        } else {
-            Some(custom_str)
-        };
+        let custom_instructions = read_optional_string(&mut r)?;
         let tags = read_string_slice(&mut r)?;
         let labels = read_string_slice(&mut r)?;
         outputs.push(Output {

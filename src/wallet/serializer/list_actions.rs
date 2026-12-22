@@ -138,7 +138,7 @@ pub fn serialize_list_actions_result(result: &ListActionsResult) -> Result<Vec<u
                     }
                     write_optional_bool(w, Some(output.spendable))?;
                     write_string(w, &output.output_description)?;
-                    write_string(w, output.basket.as_deref().unwrap_or(""))?;
+                    write_optional_string(w, &output.basket)?;
                     write_string_slice(
                         w,
                         &if output.tags.is_empty() {
@@ -147,7 +147,7 @@ pub fn serialize_list_actions_result(result: &ListActionsResult) -> Result<Vec<u
                             Some(output.tags.clone())
                         },
                     )?;
-                    write_string_optional(w, output.custom_instructions.as_deref().unwrap_or(""))?;
+                    write_optional_string(w, &output.custom_instructions)?;
                 }
             } else {
                 write_varint(w, NEGATIVE_ONE)?;
@@ -222,19 +222,9 @@ pub fn deserialize_list_actions_result(data: &[u8]) -> Result<ListActionsResult,
                 let locking_script = read_optional_bytes_varint(&mut r)?;
                 let spendable = read_byte(&mut r)? == 1;
                 let output_description = read_string(&mut r)?;
-                let basket_str = read_string(&mut r)?;
-                let basket = if basket_str.is_empty() {
-                    None
-                } else {
-                    Some(basket_str)
-                };
+                let basket = read_optional_string(&mut r)?;
                 let tags = read_string_slice(&mut r)?.unwrap_or_default();
-                let custom_str = read_string(&mut r)?;
-                let custom_instructions = if custom_str.is_empty() {
-                    None
-                } else {
-                    Some(custom_str)
-                };
+                let custom_instructions = read_optional_string(&mut r)?;
                 outputs.push(ActionOutput {
                     satoshis,
                     locking_script,
