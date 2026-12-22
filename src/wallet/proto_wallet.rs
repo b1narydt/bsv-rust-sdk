@@ -232,14 +232,18 @@ impl ProtoWallet {
 
     /// Test-only deterministic encryption with a caller-supplied 32-byte IV.
     ///
-    /// **Production code MUST use [`encrypt_sync`] (or the async [`encrypt`]
-    /// trait method).** Reusing an IV with the same key breaks AES-GCM
-    /// authenticity. This entry point exists so cross-impl conformance vectors
-    /// can byte-lock the canonical wire format. See MPC-Spec §06.16 / ADR-0030.
+    /// # Security
     ///
-    /// Returns IV(32) || ciphertext || auth tag(16) — identical layout to
-    /// [`encrypt_sync`]. Key derivation path is identical; only the IV source
-    /// differs.
+    /// **Production code MUST use [`Self::encrypt_sync`] (or the async
+    /// [`WalletInterface::encrypt`] trait method).** Reusing an IV with the
+    /// same key breaks AES-GCM confidentiality and authenticity. This entry
+    /// point exists only so cross-impl conformance vectors can byte-lock the
+    /// canonical wire format. See MPC-Spec §06.16 / ADR-0030.
+    ///
+    /// Returns `IV(32) || ciphertext || auth tag(16)` — identical layout to
+    /// [`Self::encrypt_sync`]. Key derivation path is identical; only the IV
+    /// source differs.
+    #[doc(hidden)]
     pub fn encrypt_with_iv_sync(
         &self,
         plaintext: &[u8],
@@ -368,11 +372,15 @@ impl ProtoWallet {
             &counterparty_pub,
             &linkage_point,
         )?;
-        // Serialize proof as R(33) || S'(33) || z(variable) matching TS SDK format
+        // Serialize proof as R(33) || S'(33) || z(32) matching TS/Go SDK format
         let mut proof_bin = Vec::with_capacity(33 + 33 + 32);
         proof_bin.extend_from_slice(&schnorr_proof.r_point.to_der(true));
         proof_bin.extend_from_slice(&schnorr_proof.s_prime.to_der(true));
-        proof_bin.extend_from_slice(&schnorr_proof.z.to_bytes());
+        proof_bin.extend_from_slice(
+            &schnorr_proof
+                .z
+                .to_array(crate::primitives::big_number::Endian::Big, Some(32)),
+        );
         let encrypted_proof = self.encrypt_sync(
             &proof_bin,
             &linkage_protocol,
@@ -813,27 +821,39 @@ impl WalletInterface for ProtoWallet {
     }
 }
 
-/// Constant-time byte comparison to prevent timing attacks.
+/// Constant-time byte comparison delegating to [`crate::primitives::utils::constant_time_eq`].
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::primitives::utils::constant_time_eq(a, b)
 }
 
-/// Returns a UTC timestamp string suitable for use as a key ID.
+/// Returns an RFC-3339 / ISO-8601 UTC timestamp string (`YYYY-MM-DDTHH:MM:SS.sssZ`)
+/// matching TS `new Date().toISOString()` and Go `time.Now().UTC().Format(...)`.
 fn current_utc_timestamp() -> String {
-    // Use a simple epoch-based timestamp to avoid external dependencies.
-    // Format: seconds since epoch as a string.
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    format!("{}", now.as_secs())
+    let total_secs = now.as_secs();
+    let millis = now.subsec_millis();
+    let days_since_epoch = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (exact for all proleptic Gregorian dates).
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 #[cfg(test)]

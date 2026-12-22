@@ -7,14 +7,17 @@
 //! Translated from TS SDK AuthFetch.ts (924 lines) and Go SDK authhttp.go (782 lines).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{oneshot, OnceCell, RwLock};
+use tokio::sync::{oneshot, watch, OnceCell, RwLock, Semaphore};
+use tokio::task::JoinHandle;
 
 use crate::auth::certificates::certificate::locale_compare_field_name;
 use crate::auth::error::AuthError;
 use crate::auth::peer::{BackgroundError, Peer};
+use crate::auth::session_manager::DEFAULT_SESSION_IDLE_TTL_MS;
 use crate::auth::transports::Transport;
 use crate::auth::types::RequestedCertificateSet;
 use crate::auth::utils::certificates::get_verifiable_certificates;
@@ -25,15 +28,36 @@ use crate::wallet::interfaces::WalletInterface;
 /// `CERTIFICATE_WAIT_TIMEOUT_MS` in `AuthFetch.ts`.
 const CERTIFICATE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Poll interval while waiting for the pending-certificate-requests queue
-/// to drain. Matches TS SDK's `CHECK_INTERVAL_MS`.
-const CERTIFICATE_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Maximum number of distinct peer origins cached by one [`AuthFetch`]
+/// instance before least-recently-used entries are evicted and their
+/// background dispatcher tasks are aborted (H-3).
+const MAX_CACHED_PEERS: usize = 256;
+
+/// Idle TTL after which cached peer origins are pruned even if `peers.len()`
+/// is below [`MAX_CACHED_PEERS`] (F-09). Matches `SessionManager`'s 15-minute
+/// session idle TTL.
+const PEER_IDLE_TTL_MS: u64 = DEFAULT_SESSION_IDLE_TTL_MS;
+
+/// Minimum interval between opportunistic idle-peer pruning passes on fast-path
+/// cache hits so idle origins do not retain background tasks indefinitely until
+/// a cache miss occurs.
+const PEER_IDLE_PRUNE_INTERVAL_MS: u64 = 60_000;
+
+/// Maximum concurrent certificate-response tasks spawned per `AuthPeer` (F-03).
+const MAX_CONCURRENT_CERT_REQUESTS: usize = 16;
 
 /// Post-send grace window: after the client sends its CertificateResponse,
 /// wait this long before releasing the queue entry so the server has time
 /// to ingest the certificates before the next general message arrives.
 /// Matches the 500ms `setTimeout` inside the TS listener's `finally` block.
 const CERTIFICATE_POST_SEND_GRACE: Duration = Duration::from_millis(500);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 // ---------------------------------------------------------------------------
 // Payment constants and public types (TS SDK AuthFetch.ts parity)
@@ -44,7 +68,7 @@ const CERTIFICATE_POST_SEND_GRACE: Duration = Duration::from_millis(500);
 pub const PAYMENT_VERSION: &str = "1.0";
 
 /// Default maximum 402-retry attempts when none is specified in `FetchOptions`.
-const DEFAULT_PAYMENT_RETRY_ATTEMPTS: u32 = 3;
+pub const DEFAULT_PAYMENT_RETRY_ATTEMPTS: u32 = 3;
 
 /// Stale-session retry budget, granted when the first stale-session error is
 /// seen. Mirrors TS SDK `config.retryCounter ??= 3` in AuthFetch.ts:278.
@@ -71,18 +95,12 @@ pub struct PaymentErrorLogEntry {
     pub message: String,
 }
 
-/// Per-attempt payment state carried through the 402 retry loop.
+/// Payment state carried through the 402 retry loop.
 ///
-/// ## Intentional divergence from TS SDK
-///
-/// The TS SDK can reuse an existing `PaymentRetryContext` across retries via
-/// `isPaymentContextCompatible` (AuthFetch.ts:625-636), which means the **same
-/// transaction** is re-broadcast on a second 402 — a latent double-spend risk.
-///
-/// Rust implementation: we **never** reuse a `PaymentRetryContext` across
-/// retries.  `create_payment_context` is called fresh on every loop iteration,
-/// producing a distinct transaction each time.  This struct records the most
-/// recently created context for logging / error surfacing only.
+/// Created once per 402 flow using two-phase `no_send: true` preparation and
+/// reused across compatible retries (including stale-session recovery) so a
+/// single request never mints and broadcasts multiple payment transactions
+/// (P0-6, matching TS SDK PR #1540).
 #[derive(Clone, Debug)]
 pub struct PaymentRetryContext {
     /// Satoshis required by the server on the last 402 response.
@@ -151,22 +169,82 @@ struct VerifiedResponse {
 type ResponseRouter =
     Arc<StdMutex<HashMap<String, oneshot::Sender<Result<VerifiedResponse, AuthError>>>>>;
 
+fn shrink_router_if_oversized(
+    routes: &mut HashMap<String, oneshot::Sender<Result<VerifiedResponse, AuthError>>>,
+) {
+    if routes.capacity() > 64 && routes.len() * 4 < routes.capacity() {
+        routes.shrink_to(routes.len().max(16));
+    }
+}
+
+/// RAII guard that removes a request's router entry on drop (cancellation,
+/// error, or timeout) unless explicitly disarmed after response receipt (F-03).
+struct RouterEntryGuard<'a> {
+    router: &'a ResponseRouter,
+    key: String,
+    armed: bool,
+}
+
+impl<'a> RouterEntryGuard<'a> {
+    fn new(router: &'a ResponseRouter, key: String) -> Self {
+        Self {
+            router,
+            key,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RouterEntryGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut routes = self
+                .router
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            routes.remove(&self.key);
+            shrink_router_if_oversized(&mut routes);
+        }
+    }
+}
+
+/// RAII guard ensuring `pending_certificate_tx` is always decremented even if
+/// a certificate-response task panics or is cancelled (F-03).
+struct PendingCertificateGuard {
+    pending: Arc<watch::Sender<usize>>,
+}
+
+impl Drop for PendingCertificateGuard {
+    fn drop(&mut self) {
+        self.pending
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 fn spawn_response_dispatchers(
     mut general_rx: tokio::sync::mpsc::Receiver<(String, Vec<u8>)>,
     mut error_rx: tokio::sync::mpsc::Receiver<BackgroundError>,
     router: ResponseRouter,
-) {
+) -> [JoinHandle<()>; 2] {
     let successful_router = router.clone();
-    tokio::spawn(async move {
+    let general_task = tokio::spawn(async move {
         while let Some((sender_key, payload)) = general_rx.recv().await {
             if payload.len() < 32 {
                 continue;
             }
             let key = b64_encode(&payload[..32]);
-            let waiter = successful_router
-                .lock()
-                .expect("router mutex poisoned")
-                .remove(&key);
+            let waiter = {
+                let mut routes = successful_router
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let waiter = routes.remove(&key);
+                shrink_router_if_oversized(&mut routes);
+                waiter
+            };
             if let Some(tx) = waiter {
                 let _ = tx.send(Ok(VerifiedResponse {
                     sender_identity_key: sender_key,
@@ -176,27 +254,32 @@ fn spawn_response_dispatchers(
         }
     });
 
-    tokio::spawn(async move {
+    let error_task = tokio::spawn(async move {
         while let Some(failure) = error_rx.recv().await {
             if failure.message_type != Some(crate::auth::types::MessageType::General) {
                 continue;
             }
+            // Only fail an in-flight request when the error carries an explicit
+            // 32-byte request ID matching that waiter. Falling back to a sole
+            // waiter on `request_id == None` can poison an unrelated request.
+            let Some(request_id) = failure.request_id else {
+                continue;
+            };
             let waiter = {
-                let mut routes = router.lock().expect("router mutex poisoned");
-                match failure.request_id {
-                    Some(request_id) => routes.remove(&b64_encode(&request_id)),
-                    None if routes.len() == 1 => {
-                        let sole_key = routes.keys().next().cloned().unwrap();
-                        routes.remove(&sole_key)
-                    }
-                    None => None,
-                }
+                let mut routes = router
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let waiter = routes.remove(&b64_encode(&request_id));
+                shrink_router_if_oversized(&mut routes);
+                waiter
             };
             if let Some(tx) = waiter {
                 let _ = tx.send(Err(failure.error));
             }
         }
     });
+
+    [general_task, error_task]
 }
 
 /// Internal tracking struct for a peer associated with a base URL.
@@ -225,12 +308,26 @@ struct AuthPeer<W: WalletInterface> {
     /// through this directly — `Transport::send` is `&self`, so network I/O
     /// happens OUTSIDE the per-peer mutex.
     transport: Arc<dyn Transport>,
-    /// Tracks in-flight certificate exchanges for this peer. Each inbound
-    /// `certificateRequest` (or handshake-embedded cert request) pushes an
-    /// entry; the listener task shifts it 500ms after sending the response.
-    /// `fetch` blocks before sending its general message until this is empty,
-    /// mirroring TS `pendingCertificateRequests` semantics in `AuthFetch.ts`.
-    pending_certificate_requests: Arc<StdMutex<Vec<bool>>>,
+    /// Event-driven count of in-flight certificate exchanges for this peer.
+    /// `fetch` awaits `count == 0` via `watch::Receiver::wait_for` without
+    /// polling sleep loops (M-4).
+    pending_certificate_tx: Arc<watch::Sender<usize>>,
+    /// Monotonic access sequence used for LRU eviction when `peers` exceeds
+    /// [`MAX_CACHED_PEERS`] (H-3).
+    last_used: AtomicU64,
+    /// Epoch-millisecond timestamp of last use, used for idle-TTL pruning (F-09).
+    last_used_ms: AtomicU64,
+    /// Background response/error dispatcher tasks aborted when the last
+    /// `Arc<AuthPeer<W>>` is dropped (H-3).
+    dispatcher_tasks: [JoinHandle<()>; 2],
+}
+
+impl<W: WalletInterface> Drop for AuthPeer<W> {
+    fn drop(&mut self) {
+        for task in &self.dispatcher_tasks {
+            task.abort();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,10 +351,19 @@ struct AuthPeer<W: WalletInterface> {
 pub struct AuthFetch<W: WalletInterface + Clone + 'static> {
     wallet: W,
     certificates_to_request: Option<RequestedCertificateSet>,
+    /// Optional per-response body cap forwarded to newly constructed
+    /// `SimplifiedHTTPTransport` instances (P1-1).
+    max_response_bytes: Option<usize>,
+    /// Shared hardened `reqwest::Client` reused across all peer origins so
+    /// TCP/TLS connection pools are shared instead of duplicated per origin (M-4).
+    http_client: reqwest::Client,
+    /// Monotonic sequence counter for peer LRU tracking (H-3).
+    access_seq: AtomicU64,
+    /// Epoch-ms timestamp of the most recent idle-peer pruning sweep.
+    last_prune_ms: AtomicU64,
     /// Per-base-URL peers, each behind an `Arc` so the hot path can clone the
     /// handle out from under a brief read lock and operate lock-free
-    /// thereafter. The outer `RwLock` only guards the map structure (insert on
-    /// first request to a new URL), not per-request work.
+    /// thereafter. Bounded to [`MAX_CACHED_PEERS`] with LRU eviction (H-3).
     peers: RwLock<HashMap<String, Arc<AuthPeer<W>>>>,
 }
 
@@ -267,6 +373,10 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         AuthFetch {
             wallet,
             certificates_to_request: None,
+            max_response_bytes: None,
+            http_client: crate::auth::transports::http::default_http_client(),
+            access_seq: AtomicU64::new(0),
+            last_prune_ms: AtomicU64::new(now_epoch_ms()),
             peers: RwLock::new(HashMap::new()),
         }
     }
@@ -274,6 +384,18 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
     /// Set certificate types to request from servers during handshake.
     pub fn set_requested_certificates(&mut self, requested: RequestedCertificateSet) {
         self.certificates_to_request = Some(requested);
+    }
+
+    /// Set the maximum response body size (in bytes) enforced by newly created
+    /// HTTP transports.
+    pub fn set_max_response_bytes(&mut self, max_bytes: usize) {
+        self.max_response_bytes = Some(max_bytes);
+    }
+
+    /// Builder variant of [`Self::set_max_response_bytes`].
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = Some(max_bytes);
+        self
     }
 
     /// Send an authenticated HTTP request to the given URL.
@@ -306,29 +428,43 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         headers: Option<HashMap<String, String>>,
         options: FetchOptions,
     ) -> Result<AuthFetchResponse, AuthError> {
+        let response = self
+            .fetch_with_stale_session_recovery(url, method, body.as_deref(), headers.as_ref())
+            .await?;
+
+        if response.status == 402 {
+            return self
+                .handle_402_and_retry(url, method, body, headers, response, options)
+                .await;
+        }
+
+        Ok(response)
+    }
+
+    /// Execute a single logical request with bounded stale-session recovery.
+    ///
+    /// Shared by both the initial request and paid 402 retries so a server
+    /// restart between 402 and retry re-handshakes while preserving the exact
+    /// same `x-bsv-payment` transaction (P0-6).
+    async fn fetch_with_stale_session_recovery(
+        &self,
+        url: &str,
+        method: &str,
+        body: Option<&[u8]>,
+        headers: Option<&HashMap<String, String>>,
+    ) -> Result<AuthFetchResponse, AuthError> {
         let base_url = extract_base_url(url)?;
 
         // Stale-session recovery, mirroring TS SDK AuthFetch.ts:268-283.
-        // A stale session (server restarted, or our own idle TTL reaped the
-        // session client-side) surfaces as a local `SessionNotFound` or an
-        // unsigned 401 from a previously-authenticated peer. Recover by
-        // evicting the cached peer — which discards its SessionManager and
-        // handshake gate — so the next attempt performs a fresh handshake.
-        // Bounded like TS `retryCounter ??= 3`.
         let mut retries_left: Option<u32> = None;
-        let response = loop {
-            match self
-                .do_fetch_once(url, method, body.clone(), headers.clone())
-                .await
-            {
-                Ok(response) => break response,
+        loop {
+            match self.do_fetch_once(url, method, body, headers).await {
+                Ok(response) => return Ok(response),
                 Err(e) => {
-                    let identity_known = {
-                        let peers = self.peers.read().await;
-                        match peers.get(&base_url) {
-                            Some(p) => p.identity_key.read().await.is_some(),
-                            None => false,
-                        }
+                    let peer_opt = self.peers.read().await.get(&base_url).cloned();
+                    let identity_known = match peer_opt {
+                        Some(p) => p.identity_key.read().await.is_some(),
+                        None => false,
                     };
                     if !is_stale_session_error(&e, identity_known) {
                         return Err(e);
@@ -340,21 +476,15 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                         ));
                     }
                     // TS parity: `delete this.peers[baseURL]` (AuthFetch.ts:277).
-                    // Dropping the AuthPeer drops its Peer + SessionManager, so
-                    // the stale session cannot be picked up again; the peer's
-                    // dispatcher task exits when its channel sender is dropped.
-                    self.peers.write().await.remove(&base_url);
+                    let mut peers = self.peers.write().await;
+                    peers.remove(&base_url);
+                    if peers.capacity() > 64 && peers.len() * 4 < peers.capacity() {
+                        let target = peers.len().max(16);
+                        peers.shrink_to(target);
+                    }
                 }
             }
-        };
-
-        if response.status == 402 {
-            return self
-                .handle_402_and_retry(url, method, body, headers, response, options)
-                .await;
         }
-
-        Ok(response)
     }
 
     // -----------------------------------------------------------------------
@@ -370,24 +500,17 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         &self,
         url: &str,
         method: &str,
-        body: Option<Vec<u8>>,
-        headers: Option<HashMap<String, String>>,
+        body: Option<&[u8]>,
+        headers: Option<&HashMap<String, String>>,
     ) -> Result<AuthFetchResponse, AuthError> {
         let base_url = extract_base_url(url)?;
         let path = extract_path(url);
         let query = extract_query(url);
-        let headers = headers.unwrap_or_default();
+        let empty_headers = HashMap::new();
+        let headers = headers.unwrap_or(&empty_headers);
 
         // Get or create peer for this base URL.
-        self.ensure_peer(&base_url).await?;
-
-        // (a) Read-lock the peers map, clone the Arc<AuthPeer>, release.
-        let auth_peer = {
-            let peers = self.peers.read().await;
-            peers.get(&base_url).cloned().ok_or_else(|| {
-                AuthError::TransportNotConnected(format!("no peer for base URL: {}", base_url))
-            })?
-        };
+        let auth_peer = self.ensure_peer(&base_url).await?;
 
         // (b) Run the BRC-103 handshake exactly once across concurrent first
         //     requests. `get_or_try_init` serializes contenders; only the
@@ -414,31 +537,33 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             })
             .await?;
 
-        // (c) Block until any in-flight certificate exchanges complete.
+        // (c) Block until any in-flight certificate exchanges complete via
+        //     event-driven watch channel (no polling sleep loop, M-4).
         {
-            let pending = auth_peer.pending_certificate_requests.clone();
-            let start = tokio::time::Instant::now();
-            loop {
-                let empty = pending
-                    .lock()
-                    .expect("pending queue mutex poisoned")
-                    .is_empty();
-                if empty {
-                    break;
+            let mut rx = auth_peer.pending_certificate_tx.subscribe();
+            match tokio::time::timeout(
+                CERTIFICATE_WAIT_TIMEOUT,
+                rx.wait_for(|&pending_count| pending_count == 0),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => {
+                    // Sender closed — peer dropped; treat as drained.
                 }
-                if tokio::time::Instant::now() - start > CERTIFICATE_WAIT_TIMEOUT {
+                Err(_) => {
                     return Err(AuthError::Timeout(
                         "timeout waiting for certificate request to complete".to_string(),
                     ));
                 }
-                tokio::time::sleep(CERTIFICATE_WAIT_POLL_INTERVAL).await;
-            }
+            };
         }
 
         // (d) Serialize the request and register a router entry BEFORE sending
         //     so the dispatcher cannot route a fast response before we wait.
         let request_nonce = crate::primitives::random::random_bytes(32);
-        let payload = serialize_request(&request_nonce, method, &path, &query, &headers, &body)?;
+        let payload =
+            serialize_request_slice(&request_nonce, method, &path, &query, headers, body)?;
         let request_nonce_b64 = b64_encode(&request_nonce);
 
         let identity_key = auth_peer
@@ -466,8 +591,11 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         auth_peer
             .router
             .lock()
-            .expect("router mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(request_nonce_b64.clone(), response_tx);
+        // RAII guard ensures the router entry is removed even if this future
+        // is dropped/cancelled mid-flight while awaiting signing, send, or reply (F-03).
+        let mut router_guard = RouterEntryGuard::new(&auth_peer.router, request_nonce_b64);
 
         // (e) SIGN via the lock-free `&self` hot path (create_general_message
         //     only reads the SessionManager), then send over the transport.
@@ -475,28 +603,9 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         let signed_msg = auth_peer
             .peer
             .create_general_message(&identity_key, payload)
-            .await;
-        let signed_msg = match signed_msg {
-            Ok(m) => m,
-            Err(e) => {
-                // Clean up the router entry we registered.
-                auth_peer
-                    .router
-                    .lock()
-                    .expect("router mutex poisoned")
-                    .remove(&request_nonce_b64);
-                return Err(e);
-            }
-        };
+            .await?;
 
-        if let Err(e) = auth_peer.transport.send(signed_msg).await {
-            auth_peer
-                .router
-                .lock()
-                .expect("router mutex poisoned")
-                .remove(&request_nonce_b64);
-            return Err(e);
-        }
+        auth_peer.transport.send(signed_msg).await?;
 
         // (f) The peer's background receive task dispatches the synchronous
         // HTTP response into `general_rx`; await our nonce-routed oneshot.
@@ -505,6 +614,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                 sender_identity_key,
                 payload: response_payload,
             }))) => {
+                router_guard.disarm();
                 if response_payload.len() < 32 {
                     return Err(AuthError::InvalidMessage(
                         "general message response shorter than 32-byte nonce prefix".to_string(),
@@ -518,30 +628,16 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                 response.server_identity_key = Some(sender_identity_key);
                 Ok(response)
             }
-            Ok(Ok(Err(error))) => Err(error),
-            Ok(Err(_)) => {
-                // Sender dropped without sending (dispatcher gone / channel
-                // closed). Ensure no stale router entry remains.
-                auth_peer
-                    .router
-                    .lock()
-                    .expect("router mutex poisoned")
-                    .remove(&request_nonce_b64);
-                Err(AuthError::TransportNotConnected(
-                    "peer general message dispatcher closed before responding".to_string(),
-                ))
+            Ok(Ok(Err(error))) => {
+                router_guard.disarm();
+                Err(error)
             }
-            Err(_) => {
-                // Timed out: remove our router entry so it doesn't leak.
-                auth_peer
-                    .router
-                    .lock()
-                    .expect("router mutex poisoned")
-                    .remove(&request_nonce_b64);
-                Err(AuthError::Timeout(
-                    "auth fetch response timeout".to_string(),
-                ))
-            }
+            Ok(Err(_)) => Err(AuthError::TransportNotConnected(
+                "peer general message dispatcher closed before responding".to_string(),
+            )),
+            Err(_) => Err(AuthError::Timeout(
+                "auth fetch response timeout".to_string(),
+            )),
         }
     }
 
@@ -549,17 +645,11 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
     // 402 Payment Required handling
     // -----------------------------------------------------------------------
 
-    /// Handle a 402 Payment Required response by building a BSV payment and
-    /// retrying the request.
-    ///
-    /// ## Intentional divergence from TS SDK
-    ///
-    /// The TS SDK `handlePaymentAndRetry` (AuthFetch.ts:514-623) contains a
-    /// latent bug: when `isPaymentContextCompatible` returns `true` (same
-    /// satoshis / server key / prefix on the second 402), it re-broadcasts the
-    /// **same transaction**, risking a double-spend.  This implementation
-    /// **always calls `create_payment_context` afresh on every loop iteration**,
-    /// ensuring a fresh transaction and derivation suffix each time.
+    /// Handle a 402 Payment Required response using two-phase payment safety
+    /// (`no_send: true` → pre-validate wire framing → `abort_action` on prep
+    /// error → `send_with` commit) and reusing the exact same
+    /// [`PaymentRetryContext`] across compatible retries and stale-session
+    /// recovery so a single request never double-spends user funds (P0-6).
     async fn handle_402_and_retry(
         &self,
         url: &str,
@@ -569,86 +659,212 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         first_402: AuthFetchResponse,
         options: FetchOptions,
     ) -> Result<AuthFetchResponse, AuthError> {
+        use crate::wallet::error::WalletError;
+        use crate::wallet::interfaces::{AbortActionArgs, CreateActionArgs, CreateActionOptions};
+
+        // Never automatically mint a replacement payment if the caller already
+        // attached an x-bsv-payment header (case-insensitive) and got 402.
+        if original_headers
+            .as_ref()
+            .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("x-bsv-payment")))
+        {
+            return Err(AuthError::Payment(
+                "server returned 402 for a request that already included an x-bsv-payment header"
+                    .to_string(),
+            ));
+        }
+
         let base_url = extract_base_url(url)?;
+        let path = extract_path(url);
+        let query = extract_query(url);
         let max_attempts = options
             .payment_retry_attempts
             .unwrap_or(DEFAULT_PAYMENT_RETRY_ATTEMPTS)
             .max(1);
 
-        // The server identity key is cached from the handshake.
-        let server_identity_key = {
-            let peers = self.peers.read().await;
-            match peers.get(&base_url) {
-                Some(p) => p.identity_key.read().await.clone(),
-                None => None,
+        // Prefer the verified sender key on the 402 response itself, falling
+        // back to the cached peer identity key. Release outer peers RwLock
+        // before awaiting inner identity_key RwLock (M-4).
+        let server_identity_key = match first_402.server_identity_key.clone() {
+            Some(key) if !key.is_empty() => key,
+            _ => {
+                let peer_opt = self.peers.read().await.get(&base_url).cloned();
+                match peer_opt {
+                    Some(p) => p.identity_key.read().await.clone(),
+                    None => None,
+                }
+                .ok_or_else(|| {
+                    AuthError::Payment("no server identity key cached for base URL".to_string())
+                })?
             }
-        }
-        .ok_or_else(|| {
-            AuthError::Payment("no server identity key cached for base URL".to_string())
-        })?;
+        };
+
+        // Validate initial 402 payment headers before calling the wallet.
+        validate_payment_version(&first_402)?;
+        let satoshis = parse_satoshis_required(&first_402)?;
+        let derivation_prefix = parse_derivation_prefix(&first_402)?;
 
         let mut errors: Vec<PaymentErrorLogEntry> = Vec::new();
-        // The 402 response we will parse payment headers from on each loop iteration.
-        let mut last_402 = first_402;
+        let mut prepared_payment: Option<(PaymentRetryContext, HashMap<String, String>)> = None;
 
         for attempt in 1..=max_attempts {
-            // Validate payment version header (must equal PAYMENT_VERSION).
-            validate_payment_version(&last_402)?;
-            let satoshis = parse_satoshis_required(&last_402)?;
-            let derivation_prefix = parse_derivation_prefix(&last_402)?;
-
-            // Always create a fresh context — never reuse a transaction.
-            let ctx_result = self
-                .create_payment_context(
-                    url,
-                    satoshis,
-                    &server_identity_key,
-                    &derivation_prefix,
-                    attempt,
-                    max_attempts,
-                )
-                .await;
-
-            let ctx = match ctx_result {
-                Ok(c) => c,
-                Err(e) => {
-                    let entry = make_error_entry(attempt, &e.to_string());
-                    errors.push(entry);
-                    if attempt == max_attempts {
-                        return Err(build_payment_failure(url, attempt, max_attempts, &errors));
+            // Prepare and commit the payment transaction AT MOST ONCE.
+            // Once created, the exact same context & header are reused across
+            // all retries (transport glitches, timeouts, stale sessions, or
+            // identical-terms 402 responses).
+            if prepared_payment.is_none() {
+                let created = match self
+                    .create_payment_context(
+                        url,
+                        satoshis,
+                        &server_identity_key,
+                        &derivation_prefix,
+                        attempt,
+                        max_attempts,
+                    )
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errors.push(make_error_entry(attempt, &e.to_string()));
+                        if attempt == max_attempts {
+                            return Err(build_payment_failure(url, attempt, max_attempts, &errors));
+                        }
+                        tokio::time::sleep(payment_retry_delay(attempt)).await;
+                        continue;
                     }
-                    tokio::time::sleep(payment_retry_delay(attempt)).await;
-                    continue;
+                };
+
+                // Assemble x-bsv-payment header (camelCase keys — must match TS wire format).
+                let pay_json = serde_json::json!({
+                    "derivationPrefix": created.ctx.derivation_prefix,
+                    "derivationSuffix": created.ctx.derivation_suffix,
+                    "transaction": created.ctx.transaction_base64,
+                })
+                .to_string();
+
+                // Strip any case-insensitive x-bsv-payment key defensively before inserting.
+                let mut retry_headers = original_headers.clone().unwrap_or_default();
+                retry_headers.retain(|k, _| !k.eq_ignore_ascii_case("x-bsv-payment"));
+                retry_headers.insert("x-bsv-payment".to_string(), pay_json.clone());
+
+                // Phase 1b: Pre-validate wire limits and request serialization BEFORE
+                // committing or transmitting the payment transaction.
+                let prevalidation = if pay_json.len() > MAX_AUTH_RESPONSE_PAYMENT_HEADER_VALUE_BYTES
+                {
+                    Err(AuthError::Payment(format!(
+                        "x-bsv-payment header size {} exceeds maximum allowed {} bytes",
+                        pay_json.len(),
+                        MAX_AUTH_RESPONSE_PAYMENT_HEADER_VALUE_BYTES
+                    )))
+                } else {
+                    serialize_request(&[0u8; 32], method, &path, &query, &retry_headers, &body)
+                        .map(|_| ())
+                };
+
+                if let Err(prep_err) = prevalidation {
+                    if let Some(reference) = created.abort_reference {
+                        let _ = self
+                            .wallet
+                            .abort_action(AbortActionArgs { reference }, None)
+                            .await;
+                    }
+                    return Err(AuthError::Payment(format!(
+                        "payment request pre-validation failed before broadcast: {}",
+                        prep_err
+                    )));
                 }
-            };
 
-            // Assemble x-bsv-payment header (camelCase keys — must match TS wire format).
-            let pay_json = serde_json::json!({
-                "derivationPrefix": ctx.derivation_prefix,
-                "derivationSuffix": ctx.derivation_suffix,
-                "transaction": ctx.transaction_base64,
-            })
-            .to_string();
+                // Phase 2: Commit/broadcast the `no_send: true` transaction via `send_with`
+                // when the wallet supplied a txid. If a minimal wallet returns
+                // `NotImplemented`, continue because the server internalizes the
+                // AtomicBEEF directly from `x-bsv-payment`.
+                if let Some(txid) = created.txid {
+                    let send_with_res = self
+                        .wallet
+                        .create_action(
+                            CreateActionArgs {
+                                description: format!(
+                                    "Broadcast payment for request to {}",
+                                    base_url
+                                ),
+                                input_beef: None,
+                                inputs: Some(Vec::new()),
+                                outputs: None,
+                                lock_time: None,
+                                version: None,
+                                labels: Some(Vec::new()),
+                                options: Some(CreateActionOptions {
+                                    send_with: Some(vec![txid]),
+                                    ..Default::default()
+                                }),
+                                reference: None,
+                            },
+                            None,
+                        )
+                        .await;
+                    match send_with_res {
+                        Ok(_) | Err(WalletError::NotImplemented(_)) => {}
+                        Err(err) => {
+                            if let Some(reference) = created.abort_reference {
+                                let _ = self
+                                    .wallet
+                                    .abort_action(AbortActionArgs { reference }, None)
+                                    .await;
+                            }
+                            return Err(AuthError::from(err));
+                        }
+                    }
+                }
 
-            let mut retry_headers = original_headers.clone().unwrap_or_default();
-            retry_headers.insert("x-bsv-payment".to_string(), pay_json);
+                prepared_payment = Some((created.ctx, retry_headers));
+            }
 
-            // Retry the request with the payment header attached.
+            let (ctx, retry_headers) = prepared_payment
+                .as_ref()
+                .expect("prepared_payment initialized above");
+
+            // Route paid retries through stale-session recovery so a server
+            // restart re-handshakes while reusing the exact same payment header.
             match self
-                .do_fetch_once(url, method, body.clone(), Some(retry_headers))
+                .fetch_with_stale_session_recovery(
+                    url,
+                    method,
+                    body.as_deref(),
+                    Some(retry_headers),
+                )
                 .await
             {
                 Ok(r) if r.status != 402 => {
-                    // Success (or a non-402 error code — pass through to caller).
                     return Ok(r);
                 }
                 Ok(r_402) => {
-                    // Server returned 402 again.
+                    // Verify payment requirements did not change mid-retry;
+                    // never silently mint a replacement transaction for new terms.
+                    validate_payment_version(&r_402)?;
+                    let next_satoshis = parse_satoshis_required(&r_402)?;
+                    let next_prefix = parse_derivation_prefix(&r_402)?;
+                    let next_server_key = r_402
+                        .server_identity_key
+                        .as_deref()
+                        .filter(|k| !k.is_empty())
+                        .unwrap_or(&server_identity_key);
+                    if !is_payment_context_compatible(
+                        ctx,
+                        next_satoshis,
+                        next_server_key,
+                        &next_prefix,
+                    ) {
+                        return Err(AuthError::Payment(
+                            "payment requirements changed during retry; refusing to mint a replacement transaction"
+                                .to_string(),
+                        ));
+                    }
+
                     errors.push(make_error_entry(
                         attempt,
                         "server returned 402 again after payment",
                     ));
-                    last_402 = r_402;
                     if attempt == max_attempts {
                         return Err(build_payment_failure(url, attempt, max_attempts, &errors));
                     }
@@ -675,9 +891,9 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         ))
     }
 
-    /// Build a `PaymentRetryContext` for a single payment attempt.
+    /// Build a prepared payment action (`no_send: true`) for a 402 retry sequence.
     ///
-    /// Mirrors `createPaymentContext` in TS SDK AuthFetch.ts:638-681.
+    /// Mirrors `createPaymentContext` in TS SDK AuthFetch.ts (PR #1540).
     async fn create_payment_context(
         &self,
         url: &str,
@@ -686,13 +902,15 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         derivation_prefix: &str,
         attempt: u32,
         max_attempts: u32,
-    ) -> Result<PaymentRetryContext, AuthError> {
+    ) -> Result<PreparedPaymentAction, AuthError> {
         use crate::auth::utils::nonce::create_nonce;
         use crate::script::templates::ScriptTemplateLock;
         use crate::wallet::interfaces::{
             CreateActionArgs, CreateActionOptions, CreateActionOutput, GetPublicKeyArgs,
         };
-        use crate::wallet::types::{BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol};
+        use crate::wallet::types::{
+            BooleanDefaultFalse, BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol,
+        };
 
         // 1. Create a fresh derivation suffix nonce.
         let derivation_suffix = create_nonce(&self.wallet).await?;
@@ -700,7 +918,6 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         // 2. Derive the payment public key.
         //    protocolID: [2, "3241645161d8"],  keyID: "{prefix} {suffix}",
         //    counterparty: serverIdentityKey
-        //    (mirrors TS getPublicKey call at AuthFetch.ts:647-651)
         let server_pubkey =
             crate::primitives::public_key::PublicKey::from_string(server_identity_key)
                 .map_err(AuthError::from)?;
@@ -732,8 +949,6 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         let derived_pubkey = derived_pubkey_result.public_key;
 
         // 3. Build P2PKH locking script bytes from the derived public key.
-        //    TS: new P2PKH().lock(PublicKey.fromString(derivedPublicKey).toAddress()).toHex()
-        //    Rust: build from pubkey hash → raw bytes (serde hex-encodes on the wire).
         let hash_vec = derived_pubkey.to_hash();
         let mut hash = [0u8; 20];
         hash.copy_from_slice(&hash_vec);
@@ -741,7 +956,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         let lock_script = p2pkh
             .lock()
             .map_err(|e| AuthError::Payment(format!("P2PKH lock failed: {}", e)))?;
-        let locking_script_bytes = lock_script.to_binary(); // Vec<u8>
+        let locking_script_bytes = lock_script.to_binary();
 
         // 4. Build customInstructions JSON (camelCase, must match TS wire shape).
         let custom_instructions = serde_json::json!({
@@ -751,8 +966,8 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         })
         .to_string();
 
-        // 5. Create the payment action via the wallet.
-        //    description mirrors TS `Payment for request to ${new URL(url).origin}`.
+        // 5. Phase 1: Create the payment action with `no_send: true` so it is not
+        //    broadcast before wire serialization and size limits are verified.
         let description = format!("Payment for request to {}", extract_base_url(url)?);
 
         let create_result = self
@@ -774,6 +989,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                     version: None,
                     labels: Some(Vec::new()),
                     options: Some(CreateActionOptions {
+                        no_send: BooleanDefaultFalse(Some(true)),
                         // randomizeOutputs: false — must match TS to get deterministic TXID
                         randomize_outputs: BooleanDefaultTrue(Some(false)),
                         ..Default::default()
@@ -784,6 +1000,12 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             )
             .await
             .map_err(AuthError::from)?;
+
+        let abort_reference = create_result
+            .signable_transaction
+            .as_ref()
+            .map(|st| st.reference.clone());
+        let txid = create_result.txid;
 
         let tx_bytes = create_result.tx.ok_or_else(|| {
             AuthError::Payment(
@@ -814,35 +1036,72 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             .map_err(AuthError::from)?;
         let client_identity_key = client_identity_key_result.public_key.to_der_hex();
 
-        Ok(PaymentRetryContext {
-            satoshis_required,
-            transaction_base64,
-            derivation_prefix: derivation_prefix.to_string(),
-            derivation_suffix,
-            server_identity_key: server_identity_key.to_string(),
-            client_identity_key,
-            attempts: attempt,
-            max_attempts,
-            errors: Vec::new(),
+        Ok(PreparedPaymentAction {
+            ctx: PaymentRetryContext {
+                satoshis_required,
+                transaction_base64,
+                derivation_prefix: derivation_prefix.to_string(),
+                derivation_suffix,
+                server_identity_key: server_identity_key.to_string(),
+                client_identity_key,
+                attempts: attempt,
+                max_attempts,
+                errors: Vec::new(),
+            },
+            txid,
+            abort_reference,
         })
     }
 
     /// Ensure a peer exists for the given base URL, creating one if needed.
     ///
     /// Registers a certificate-request listener on the new Peer that mirrors
-    /// TS SDK `AuthFetch` behaviour: pushes a marker onto the pending queue,
+    /// TS SDK `AuthFetch` behaviour: increments the pending certificate count,
     /// fetches verifiable certificates from the wallet, sends the response,
-    /// sleeps 500ms, then shifts the queue to release the gate on `fetch`.
-    async fn ensure_peer(&self, base_url: &str) -> Result<(), AuthError> {
-        // Fast path: already present (read lock only).
-        if self.peers.read().await.contains_key(base_url) {
-            return Ok(());
+    /// sleeps 500ms, then decrements the count to wake waiting `fetch` calls.
+    async fn ensure_peer(&self, base_url: &str) -> Result<Arc<AuthPeer<W>>, AuthError> {
+        let now_seq = self.access_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_ms = now_epoch_ms();
+
+        // Fast path: already present and not idle-expired (read lock only).
+        // Bind outside the `if let` so the read guard is dropped before any
+        // periodic write-lock pruning pass.
+        let existing_peer = self.peers.read().await.get(base_url).cloned();
+        if let Some(existing) = existing_peer {
+            let last_ms = existing.last_used_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) <= PEER_IDLE_TTL_MS {
+                existing.last_used.store(now_seq, Ordering::Relaxed);
+                existing.last_used_ms.store(now_ms, Ordering::Relaxed);
+
+                // Opportunistically prune idle-expired peers on a bounded
+                // cadence so stale origins do not retain background tasks until
+                // a new origin causes a cache miss.
+                let last_prune = self.last_prune_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_prune) >= PEER_IDLE_PRUNE_INTERVAL_MS
+                    && self
+                        .last_prune_ms
+                        .compare_exchange(last_prune, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let mut peers = self.peers.write().await;
+                    peers.retain(|_, peer| {
+                        now_ms.saturating_sub(peer.last_used_ms.load(Ordering::Relaxed))
+                            <= PEER_IDLE_TTL_MS
+                    });
+                    if peers.capacity() > 64 && peers.len() * 4 < peers.capacity() {
+                        let target = peers.len().max(16);
+                        peers.shrink_to(target);
+                    }
+                }
+                return Ok(existing);
+            }
         }
 
-        // Create a new SimplifiedHTTPTransport for this base URL. Keep a clone
-        // of the `Arc<dyn Transport>` so AuthPeer can send general messages
-        // directly (outside the peer mutex).
-        let transport = create_http_transport(base_url)?;
+        // Create a new SimplifiedHTTPTransport sharing AuthFetch's pooled
+        // reqwest::Client. Keep a clone of the `Arc<dyn Transport>` so
+        // AuthPeer can send general messages directly.
+        let transport =
+            create_http_transport(base_url, self.http_client.clone(), self.max_response_bytes)?;
         let transport_for_peer = transport.clone();
 
         // Create a new Peer
@@ -853,10 +1112,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             peer.set_certificates_to_request(requested.clone());
         }
 
-        // Take the general message receiver before wrapping in Arc<Mutex>.
-        // This receiver is moved into the single dispatcher task below — it is
-        // the ONLY consumer of general_rx (preserving mpsc single-consumer
-        // correctness).
+        // Take the general message receiver before wrapping in Arc.
         let general_rx = peer.on_general_message().ok_or_else(|| {
             AuthError::InvalidMessage("general message receiver already taken".to_string())
         })?;
@@ -865,48 +1121,43 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         })?;
 
         let peer_arc = Arc::new(peer);
-        let pending = Arc::new(StdMutex::new(Vec::<bool>::new()));
+        let (pending_tx, _pending_rx) = watch::channel::<usize>(0);
+        let pending_tx = Arc::new(pending_tx);
         let router: ResponseRouter = Arc::new(StdMutex::new(HashMap::new()));
 
         // Route successful replies and their frame-owned dispatch failures by
-        // the same 32-byte request ID, so AuthFetch never turns a concrete auth
-        // failure into a generic 30-second response timeout.
-        spawn_response_dispatchers(general_rx, error_rx, router.clone());
+        // the same 32-byte request ID, storing handles so Drop aborts them
+        // when the peer is evicted or AuthFetch is dropped (H-3).
+        let dispatcher_tasks = spawn_response_dispatchers(general_rx, error_rx, router.clone());
 
         // Register the cert-request listener. Captures a Weak<Peer>, wallet,
-        // and the pending queue. Fires synchronously inside dispatch, then
-        // spawns an async task that waits for dispatch to release the lock
-        // before sending the response.
+        // pending watch sender, and a bounded concurrency semaphore (F-03).
         {
-            // The listener is stored inside the Peer it answers for, so a
-            // strong Arc here is a reference cycle that leaks every peer
-            // (transport, HTTP client, background tasks) when it is dropped.
             let peer_cb = Arc::downgrade(&peer_arc);
-            let pending_cb = pending.clone();
+            let pending_cb = pending_tx.clone();
             let wallet = self.wallet.clone();
+            let cert_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CERT_REQUESTS));
             let listener: Arc<crate::auth::peer::OnCertificateRequestReceived> = Arc::new(
                 move |verifier_key: String, requested: RequestedCertificateSet| {
-                    // The owning AuthPeer is gone (AuthFetch dropped or the
-                    // peer evicted): nobody waits on this queue any more.
                     let Some(peer_arc) = peer_cb.upgrade() else {
                         return;
                     };
+                    let Ok(permit) = Arc::clone(&cert_semaphore).try_acquire_owned() else {
+                        return;
+                    };
 
-                    // Push marker synchronously so `fetch` sees a non-empty
-                    // queue before it starts its polling wait.
-                    pending_cb
-                        .lock()
-                        .expect("pending queue mutex poisoned")
-                        .push(true);
+                    // Increment synchronously so `fetch` sees pending > 0
+                    // before it starts waiting on the watch channel. The RAII
+                    // guard ensures decrement even on panic or cancellation (F-03).
+                    pending_cb.send_modify(|count| *count = count.saturating_add(1));
+                    let pending_guard = PendingCertificateGuard {
+                        pending: pending_cb.clone(),
+                    };
 
-                    let pending = pending_cb.clone();
                     let wallet = wallet.clone();
                     tokio::spawn(async move {
-                        // Mirror TS listener: fetch + send inside a
-                        // try-block; on success or failure, still run the
-                        // 500ms grace + shift in the finally. Errors are
-                        // swallowed — fire-and-forget, matching TS which
-                        // calls the callback without awaiting its result.
+                        let _permit = permit;
+                        let _pending_guard = pending_guard;
                         let _result: Result<(), AuthError> = async {
                             let verifier_pubkey =
                                 crate::primitives::public_key::PublicKey::from_string(
@@ -916,14 +1167,6 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                             let verifiable =
                                 get_verifiable_certificates(&wallet, &requested, &verifier_pubkey)
                                     .await?;
-                            // Sent even when empty, as the TS Peer's own
-                            // auto-response path does (TS AuthFetch's listener
-                            // suppresses it): a client holding no certificate
-                            // answers the request with `[]` and the server's
-                            // authorizer decides — certificate-less admission
-                            // against a record the server holds. The finally
-                            // block still releases the pending queue after the
-                            // grace window below.
                             peer_arc
                                 .send_certificate_response(&verifier_key, verifiable)
                                 .await?;
@@ -931,15 +1174,10 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                         }
                         .await;
 
-                        // Release the queue entry 500ms after the send (or
-                        // the failure path) so the server has time to
-                        // ingest the certificates before the general
+                        // Hold the guard for 500ms after send (or failure) so the
+                        // server has time to ingest certificates before the general
                         // message arrives — mirrors TS listener finally.
                         tokio::time::sleep(CERTIFICATE_POST_SEND_GRACE).await;
-                        let mut queue = pending.lock().expect("pending queue mutex poisoned");
-                        if !queue.is_empty() {
-                            queue.remove(0);
-                        }
                     });
                 },
             );
@@ -953,16 +1191,67 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             router,
             handshake_once: OnceCell::new(),
             transport,
-            pending_certificate_requests: pending,
+            pending_certificate_tx: pending_tx,
+            last_used: AtomicU64::new(now_seq),
+            last_used_ms: AtomicU64::new(now_ms),
+            dispatcher_tasks,
         });
 
-        // Insert under a write lock, but only if another concurrent
-        // ensure_peer didn't beat us to it (last-writer-wins would otherwise
-        // orphan a peer + its dispatcher task).
+        // Insert under a write lock, pruning idle-expired peers first (F-09)
+        // and then evicting the least-recently-used origin when at capacity (H-3).
+        // If another concurrent `ensure_peer` won the race with a fresh peer,
+        // dropping our unused `auth_peer` aborts its dispatcher tasks via `Drop`.
         let mut peers = self.peers.write().await;
-        peers.entry(base_url.to_string()).or_insert(auth_peer);
-        Ok(())
+        peers.retain(|_, peer| {
+            now_ms.saturating_sub(peer.last_used_ms.load(Ordering::Relaxed)) <= PEER_IDLE_TTL_MS
+        });
+        self.last_prune_ms.store(now_ms, Ordering::Relaxed);
+        if let Some(existing) = peers.get(base_url).cloned() {
+            existing.last_used.store(now_seq, Ordering::Relaxed);
+            existing.last_used_ms.store(now_ms, Ordering::Relaxed);
+            return Ok(existing);
+        }
+        while peers.len() >= MAX_CACHED_PEERS {
+            let Some(lru_key) = peers
+                .iter()
+                .min_by_key(|(_, peer)| peer.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            peers.remove(&lru_key);
+        }
+        if peers.capacity() > 64 && peers.len() * 4 < peers.capacity() {
+            let target = peers.len().max(16);
+            peers.shrink_to(target);
+        }
+        peers.insert(base_url.to_string(), auth_peer.clone());
+        Ok(auth_peer)
     }
+}
+
+/// Internal result of phase-1 (`no_send: true`) payment creation.
+struct PreparedPaymentAction {
+    ctx: PaymentRetryContext,
+    txid: Option<String>,
+    abort_reference: Option<Vec<u8>>,
+}
+
+/// Returns `true` iff a subsequent 402 response carries identical payment
+/// requirements (satoshis, server identity key, derivation prefix) so the
+/// already-created `PaymentRetryContext` may be safely reused without
+/// minting a replacement transaction (P0-6).
+fn is_payment_context_compatible(
+    ctx: &PaymentRetryContext,
+    satoshis_required: u64,
+    server_identity_key: &str,
+    derivation_prefix: &str,
+) -> bool {
+    ctx.satoshis_required == satoshis_required
+        && ctx
+            .server_identity_key
+            .eq_ignore_ascii_case(server_identity_key)
+        && ctx.derivation_prefix == derivation_prefix
 }
 
 // ---------------------------------------------------------------------------
@@ -972,19 +1261,21 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
 /// Classify whether a fetch error indicates a stale session, mirroring the TS
 /// `isStaleSession` detection (AuthFetch.ts:268-272):
 ///
-/// - any local `SessionNotFound` (TS matches the message
-///   `'Session not found for nonce'` — the Rust variant is a superset that
-///   also covers idle-expired sessions refused by the TTL-aware reuse path);
-/// - a transport error whose message carries the normalized stale marker
-///   (matched case-insensitively so cross-stack casing drift cannot break
-///   self-healing);
-/// - an unsigned HTTP 401 (`without valid BSV authentication`) from a peer
-///   whose identity key we had already learned — i.e. a server that
-///   previously authenticated us but no longer recognises the session (TS
-///   additionally requires `peerToUse.identityKey != null && status === 401`).
+/// - any local `SessionNotFound`;
+/// - an unsigned HTTP response (`AuthError::HttpStatus`) whose body contains
+///   `"session not found for nonce"` (case-insensitively) OR whose status is
+///   401 from a peer whose identity key we had already learned (P1-2);
+/// - a legacy `TransportError` carrying the normalized stale marker or
+///   unsigned HTTP 401 wording.
 fn is_stale_session_error(err: &AuthError, identity_known: bool) -> bool {
     match err {
         AuthError::SessionNotFound(_) => true,
+        AuthError::HttpStatus { status, body, .. } => {
+            if body.to_lowercase().contains("session not found for nonce") {
+                return true;
+            }
+            identity_known && *status == 401
+        }
         AuthError::TransportError(msg) => {
             if msg.to_lowercase().contains("session not found for nonce") {
                 return true;
@@ -1233,6 +1524,13 @@ fn extract_query(url: &str) -> String {
 // Request/Response serialization
 // ---------------------------------------------------------------------------
 
+/// BRC-104 response payload deserializer bounds (P1-5).
+const MAX_AUTH_RESPONSE_HEADERS: usize = 512;
+const MAX_AUTH_RESPONSE_HEADER_KEY_BYTES: usize = 1024;
+const MAX_AUTH_RESPONSE_HEADER_VALUE_BYTES: usize = 32 * 1024;
+const MAX_AUTH_RESPONSE_PAYMENT_HEADER_VALUE_BYTES: usize = 256 * 1024;
+const MAX_AUTH_RESPONSE_TOTAL_HEADER_BYTES: usize = 256 * 1024;
+
 /// Serialize an HTTP request into the BRC-103 general message payload format.
 ///
 /// Format (matching TS SDK AuthFetch.serializeRequest):
@@ -1242,14 +1540,25 @@ fn extract_query(url: &str) -> String {
 /// - varint + bytes: query (or varint(-1) if empty)
 /// - varint: number of headers
 /// - for each header: varint + key bytes, varint + value bytes
-/// - varint + bytes: body (or varint(-1) if no body)
-fn serialize_request(
+/// - varint + bytes: body (or varint(-1) if absent or empty, per BRC-104 / P0-1)
+pub fn serialize_request(
     nonce: &[u8],
     method: &str,
     path: &str,
     query: &str,
     headers: &HashMap<String, String>,
     body: &Option<Vec<u8>>,
+) -> Result<Vec<u8>, AuthError> {
+    serialize_request_slice(nonce, method, path, query, headers, body.as_deref())
+}
+
+fn serialize_request_slice(
+    nonce: &[u8],
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&[u8]>,
 ) -> Result<Vec<u8>, AuthError> {
     let mut buf = Vec::new();
 
@@ -1293,13 +1602,13 @@ fn serialize_request(
         buf.extend_from_slice(value_bytes);
     }
 
-    // Body
+    // Body (P0-1: treat empty `Some(vec![])` identically to `None` -> varint(-1))
     match body {
-        Some(b) => {
+        Some(b) if !b.is_empty() => {
             write_varint_num(&mut buf, b.len() as i64);
             buf.extend_from_slice(b);
         }
-        None => {
+        _ => {
             write_varint_num(&mut buf, -1);
         }
     }
@@ -1367,58 +1676,147 @@ fn signable_request_headers(
     Ok(included)
 }
 
+fn read_checked_response_slice<'a>(
+    data: &'a [u8],
+    pos: &mut usize,
+    raw_len: i64,
+    max_len: usize,
+    field: &str,
+) -> Result<&'a [u8], AuthError> {
+    if raw_len < 0 {
+        return Err(AuthError::SerializationError(format!(
+            "negative length varint for response {field}"
+        )));
+    }
+    let len = usize::try_from(raw_len).map_err(|_| {
+        AuthError::SerializationError(format!("length overflow for response {field}"))
+    })?;
+    if len > max_len {
+        return Err(AuthError::SerializationError(format!(
+            "response {field} length {len} exceeds maximum allowed {max_len} bytes"
+        )));
+    }
+    let end = pos.checked_add(len).ok_or_else(|| {
+        AuthError::SerializationError(format!("offset overflow reading response {field}"))
+    })?;
+    if end > data.len() {
+        return Err(AuthError::SerializationError(format!(
+            "response {field} extends past data"
+        )));
+    }
+    let slice = &data[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
 /// Deserialize a response payload from the BRC-103 general message format.
 ///
 /// Format (matching TS SDK AuthFetch response deserialization):
-/// - varint: status code
+/// - varint: status code (`100..=599`)
 /// - varint: number of headers
 /// - for each header: varint + key bytes, varint + value bytes
-/// - varint: body length
+/// - varint: body length (`-1` or `0` for empty)
 /// - body bytes
-fn deserialize_response(data: &[u8]) -> Result<AuthFetchResponse, AuthError> {
-    let mut pos = 0;
+///
+/// Enforces overflow-safe checked arithmetic, strict UTF-8, HTTP status range,
+/// header/field size limits, and exact trailing-byte exhaustion (P1-5).
+pub fn deserialize_response(data: &[u8]) -> Result<AuthFetchResponse, AuthError> {
+    let mut pos = 0usize;
 
     // Status code
-    let status = read_varint_num(data, &mut pos)? as u16;
+    let status_raw = read_varint_num(data, &mut pos)?;
+    if !(100..=599).contains(&status_raw) {
+        return Err(AuthError::SerializationError(format!(
+            "invalid HTTP status code in response payload: {status_raw}"
+        )));
+    }
+    let status = status_raw as u16;
 
     // Headers
-    let num_headers = read_varint_num(data, &mut pos)?;
-    let mut headers = HashMap::new();
-    for _ in 0..num_headers {
-        let key_len = read_varint_num(data, &mut pos)? as usize;
-        if pos + key_len > data.len() {
-            return Err(AuthError::SerializationError(
-                "response header key extends past data".to_string(),
-            ));
+    let num_headers_raw = read_varint_num(data, &mut pos)?;
+    let num_headers: usize = if num_headers_raw == -1 {
+        0
+    } else if num_headers_raw < 0 {
+        return Err(AuthError::SerializationError(format!(
+            "negative header count in response payload: {num_headers_raw}"
+        )));
+    } else {
+        let n = usize::try_from(num_headers_raw).map_err(|_| {
+            AuthError::SerializationError("response header count overflow".to_string())
+        })?;
+        if n > MAX_AUTH_RESPONSE_HEADERS {
+            return Err(AuthError::SerializationError(format!(
+                "response header count {n} exceeds maximum allowed {MAX_AUTH_RESPONSE_HEADERS}"
+            )));
         }
-        let key = String::from_utf8_lossy(&data[pos..pos + key_len]).to_string();
-        pos += key_len;
+        n
+    };
 
-        let val_len = read_varint_num(data, &mut pos)? as usize;
-        if pos + val_len > data.len() {
-            return Err(AuthError::SerializationError(
-                "response header value extends past data".to_string(),
-            ));
+    let mut headers = HashMap::with_capacity(num_headers.min(32));
+    let mut total_header_bytes = 0usize;
+    for _ in 0..num_headers {
+        let key_len = read_varint_num(data, &mut pos)?;
+        let key_bytes = read_checked_response_slice(
+            data,
+            &mut pos,
+            key_len,
+            MAX_AUTH_RESPONSE_HEADER_KEY_BYTES,
+            "header key",
+        )?;
+        let key = std::str::from_utf8(key_bytes)
+            .map_err(|_| {
+                AuthError::SerializationError("invalid UTF-8 in response header key".to_string())
+            })?
+            .to_string();
+
+        let val_len = read_varint_num(data, &mut pos)?;
+        let val_cap = if key.eq_ignore_ascii_case("x-bsv-payment") {
+            MAX_AUTH_RESPONSE_PAYMENT_HEADER_VALUE_BYTES
+        } else {
+            MAX_AUTH_RESPONSE_HEADER_VALUE_BYTES
+        };
+        let val_bytes =
+            read_checked_response_slice(data, &mut pos, val_len, val_cap, "header value")?;
+        let value = std::str::from_utf8(val_bytes)
+            .map_err(|_| {
+                AuthError::SerializationError("invalid UTF-8 in response header value".to_string())
+            })?
+            .to_string();
+
+        total_header_bytes = total_header_bytes
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(value.len()))
+            .ok_or_else(|| {
+                AuthError::SerializationError("response total header bytes overflow".to_string())
+            })?;
+        if total_header_bytes > MAX_AUTH_RESPONSE_TOTAL_HEADER_BYTES {
+            return Err(AuthError::SerializationError(format!(
+                "response headers total size exceeds maximum allowed {MAX_AUTH_RESPONSE_TOTAL_HEADER_BYTES} bytes"
+            )));
         }
-        let value = String::from_utf8_lossy(&data[pos..pos + val_len]).to_string();
-        pos += val_len;
 
         headers.insert(key, value);
     }
 
     // Body
     let body_len = read_varint_num(data, &mut pos)?;
-    let body = if body_len > 0 {
-        let body_len = body_len as usize;
-        if pos + body_len > data.len() {
-            return Err(AuthError::SerializationError(
-                "response body extends past data".to_string(),
-            ));
-        }
-        data[pos..pos + body_len].to_vec()
-    } else {
+    let body = if body_len == -1 || body_len == 0 {
         Vec::new()
+    } else if body_len < -1 {
+        return Err(AuthError::SerializationError(format!(
+            "invalid negative response body length: {body_len}"
+        )));
+    } else {
+        let remaining = data.len().saturating_sub(pos);
+        read_checked_response_slice(data, &mut pos, body_len, remaining, "body")?.to_vec()
     };
+
+    if pos != data.len() {
+        return Err(AuthError::SerializationError(format!(
+            "response payload has {} unexpected trailing bytes",
+            data.len() - pos
+        )));
+    }
 
     Ok(AuthFetchResponse {
         status,
@@ -1472,28 +1870,37 @@ fn read_varint_num(data: &[u8], pos: &mut usize) -> Result<i64, AuthError> {
     *pos += 1;
     match first {
         0xfd => {
-            if *pos + 2 > data.len() {
+            let end = pos.checked_add(2).ok_or_else(|| {
+                AuthError::SerializationError("varint 2-byte offset overflow".to_string())
+            })?;
+            if end > data.len() {
                 return Err(AuthError::SerializationError(
                     "varint 2-byte value truncated".to_string(),
                 ));
             }
             let val = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
-            *pos += 2;
+            *pos = end;
             Ok(val as i64)
         }
         0xfe => {
-            if *pos + 4 > data.len() {
+            let end = pos.checked_add(4).ok_or_else(|| {
+                AuthError::SerializationError("varint 4-byte offset overflow".to_string())
+            })?;
+            if end > data.len() {
                 return Err(AuthError::SerializationError(
                     "varint 4-byte value truncated".to_string(),
                 ));
             }
             let val =
                 u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
-            *pos += 4;
+            *pos = end;
             Ok(val as i64)
         }
         0xff => {
-            if *pos + 8 > data.len() {
+            let end = pos.checked_add(8).ok_or_else(|| {
+                AuthError::SerializationError("varint 8-byte offset overflow".to_string())
+            })?;
+            if end > data.len() {
                 return Err(AuthError::SerializationError(
                     "varint 8-byte value truncated".to_string(),
                 ));
@@ -1508,7 +1915,7 @@ fn read_varint_num(data: &[u8], pos: &mut usize) -> Result<i64, AuthError> {
                 data[*pos + 6],
                 data[*pos + 7],
             ]);
-            *pos += 8;
+            *pos = end;
             Ok(val as i64)
         }
         _ => Ok(first as i64),
@@ -1516,14 +1923,22 @@ fn read_varint_num(data: &[u8], pos: &mut usize) -> Result<i64, AuthError> {
 }
 
 // ---------------------------------------------------------------------------
-// Transport factory (creates SimplifiedHTTPTransport stub)
+// Transport factory
 // ---------------------------------------------------------------------------
 
-/// Create an HTTP transport for the given base URL.
-fn create_http_transport(base_url: &str) -> Result<Arc<dyn Transport>, AuthError> {
-    Ok(Arc::new(
-        crate::auth::transports::http::SimplifiedHTTPTransport::new(base_url),
-    ))
+/// Create an HTTP transport for the given base URL, sharing the caller's
+/// `reqwest::Client` and forwarding any configured per-response body cap.
+fn create_http_transport(
+    base_url: &str,
+    client: reqwest::Client,
+    max_response_bytes: Option<usize>,
+) -> Result<Arc<dyn Transport>, AuthError> {
+    let mut transport =
+        crate::auth::transports::http::SimplifiedHTTPTransport::with_client(base_url, client);
+    if let Some(limit) = max_response_bytes {
+        transport.set_max_response_bytes(limit);
+    }
+    Ok(Arc::new(transport))
 }
 
 // ---------------------------------------------------------------------------
@@ -1531,27 +1946,7 @@ fn create_http_transport(base_url: &str) -> Result<Arc<dyn Transport>, AuthError
 // ---------------------------------------------------------------------------
 
 fn b64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::new();
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        result.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        result.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
+    crate::auth::utils::nonce::base64_encode(data)
 }
 
 // ---------------------------------------------------------------------------
@@ -1933,14 +2328,18 @@ mod tests {
         let general_rx = client_peer.on_general_message().unwrap();
         let error_rx = client_peer.on_error().unwrap();
         let router: ResponseRouter = Arc::new(StdMutex::new(HashMap::new()));
-        spawn_response_dispatchers(general_rx, error_rx, router.clone());
+        let dispatcher_tasks = spawn_response_dispatchers(general_rx, error_rx, router.clone());
+        let (pending_tx, _pending_rx) = watch::channel(0);
         let auth_peer = Arc::new(AuthPeer {
             peer: client_peer.clone(),
             identity_key: RwLock::new(Some(server_identity.clone())),
             router,
             handshake_once: OnceCell::new(),
             transport: client_transport,
-            pending_certificate_requests: Arc::new(StdMutex::new(Vec::new())),
+            pending_certificate_tx: Arc::new(pending_tx),
+            last_used: AtomicU64::new(0),
+            last_used_ms: AtomicU64::new(now_epoch_ms()),
+            dispatcher_tasks,
         });
         auth_peer.handshake_once.set(()).unwrap();
         let fetch = AuthFetch::new(client_wallet);
@@ -2020,7 +2419,8 @@ mod tests {
         let general_rx = client_peer.on_general_message().unwrap();
         let error_rx = client_peer.on_error().unwrap();
         let router: ResponseRouter = Arc::new(StdMutex::new(HashMap::new()));
-        spawn_response_dispatchers(general_rx, error_rx, router.clone());
+        let dispatcher_tasks = spawn_response_dispatchers(general_rx, error_rx, router.clone());
+        let (pending_tx, _pending_rx) = watch::channel(0);
         let auth_peer = Arc::new(AuthPeer {
             peer: client_peer,
             // A session nonce is also accepted by the signing/session APIs.
@@ -2031,7 +2431,10 @@ mod tests {
             router,
             handshake_once: OnceCell::new(),
             transport: client_transport,
-            pending_certificate_requests: Arc::new(StdMutex::new(Vec::new())),
+            pending_certificate_tx: Arc::new(pending_tx),
+            last_used: AtomicU64::new(0),
+            last_used_ms: AtomicU64::new(now_epoch_ms()),
+            dispatcher_tasks,
         });
         auth_peer.handshake_once.set(()).unwrap();
         let fetch = AuthFetch::new(client_wallet);
@@ -2092,14 +2495,18 @@ mod tests {
         let general_rx = client_peer.on_general_message().unwrap();
         let error_rx = client_peer.on_error().unwrap();
         let router: ResponseRouter = Arc::new(StdMutex::new(HashMap::new()));
-        spawn_response_dispatchers(general_rx, error_rx, router.clone());
+        let dispatcher_tasks = spawn_response_dispatchers(general_rx, error_rx, router.clone());
+        let (pending_tx, _pending_rx) = watch::channel(0);
         let auth_peer = Arc::new(AuthPeer {
             peer: client_peer,
             identity_key: RwLock::new(Some(server_identity)),
             router,
             handshake_once: OnceCell::new(),
             transport: client_transport,
-            pending_certificate_requests: Arc::new(StdMutex::new(Vec::new())),
+            pending_certificate_tx: Arc::new(pending_tx),
+            last_used: AtomicU64::new(0),
+            last_used_ms: AtomicU64::new(now_epoch_ms()),
+            dispatcher_tasks,
         });
         auth_peer.handshake_once.set(()).unwrap();
         let fetch = AuthFetch::new(client_wallet);
@@ -2163,14 +2570,18 @@ mod tests {
         let general_rx = client_peer.on_general_message().unwrap();
         let error_rx = client_peer.on_error().unwrap();
         let router: ResponseRouter = Arc::new(StdMutex::new(HashMap::new()));
-        spawn_response_dispatchers(general_rx, error_rx, router.clone());
+        let dispatcher_tasks = spawn_response_dispatchers(general_rx, error_rx, router.clone());
+        let (pending_tx, _pending_rx) = watch::channel(0);
         let auth_peer = Arc::new(AuthPeer {
             peer: client_peer,
             identity_key: RwLock::new(Some(server_identity)),
             router,
             handshake_once: OnceCell::new(),
             transport: client_transport,
-            pending_certificate_requests: Arc::new(StdMutex::new(Vec::new())),
+            pending_certificate_tx: Arc::new(pending_tx),
+            last_used: AtomicU64::new(0),
+            last_used_ms: AtomicU64::new(now_epoch_ms()),
+            dispatcher_tasks,
         });
         auth_peer.handshake_once.set(()).unwrap();
         let fetch = AuthFetch::new(client_wallet);
@@ -2209,10 +2620,8 @@ mod tests {
         .expect("AuthFetch hid the dispatch error behind its 30-second timeout")
         .unwrap_err();
         assert!(
-            matches!(
-                error,
-                AuthError::InvalidSignature(_) | AuthError::Wallet(WalletError::InvalidSignature)
-            ),
+            matches!(error, AuthError::InvalidSignature(_))
+                || matches!(error, AuthError::Wallet(ref w) if matches!(**w, WalletError::InvalidSignature)),
             "unexpected surfaced dispatch error: {error:?}"
         );
         tokio::time::timeout(Duration::from_secs(1), server)
@@ -2449,7 +2858,7 @@ mod tests {
 
         // The listener answers over HTTP, then releases its queue entry after
         // the post-send grace window.
-        let pending = auth_peer.pending_certificate_requests.clone();
+        let pending = auth_peer.pending_certificate_tx.clone();
         let answered = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let sent = server
@@ -2459,7 +2868,7 @@ mod tests {
                     .iter()
                     .filter_map(|request| serde_json::from_slice::<AuthMessage>(&request.body).ok())
                     .any(|message| message.message_type == MessageType::CertificateResponse);
-                if sent && pending.lock().unwrap().is_empty() {
+                if sent && *pending.borrow() == 0 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3007,5 +3416,67 @@ mod tests {
         assert!(ts.len() >= 20, "timestamp too short: {}", ts);
         assert!(ts.ends_with('Z'));
         assert!(ts.contains('T'));
+    }
+
+    /// F-03 regression: cancelling an in-flight request must drop `RouterEntryGuard`
+    /// and remove the pending entry from the response router.
+    #[tokio::test]
+    async fn test_router_entry_guard_removes_entry_on_cancellation() {
+        let router: ResponseRouter = Arc::new(StdMutex::new(HashMap::new()));
+        let key = "cancelled-request-key".to_string();
+
+        let (tx, _rx) = oneshot::channel();
+        router.lock().unwrap().insert(key.clone(), tx);
+        assert_eq!(router.lock().unwrap().len(), 1);
+
+        let router_ref = router.clone();
+        let key_ref = key.clone();
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(15), async move {
+            let _guard = RouterEntryGuard::new(&router_ref, key_ref);
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(timed_out.is_err(), "future should be cancelled by timeout");
+        assert!(
+            router.lock().unwrap().is_empty(),
+            "RouterEntryGuard must remove cancelled entry from router"
+        );
+
+        // Disarmed guard leaves the router entry untouched.
+        let (tx2, _rx2) = oneshot::channel();
+        router.lock().unwrap().insert(key.clone(), tx2);
+        {
+            let mut guard = RouterEntryGuard::new(&router, key.clone());
+            guard.disarm();
+        }
+        assert!(
+            router.lock().unwrap().contains_key(&key),
+            "disarmed guard must not remove entry"
+        );
+    }
+
+    /// F-03 regression: `PendingCertificateGuard` decrements the pending counter
+    /// even when a certificate-handling task is cancelled or panics.
+    #[test]
+    fn test_pending_certificate_guard_decrements_on_unwind() {
+        let (tx, rx) = watch::channel(0usize);
+        let pending = Arc::new(tx);
+
+        pending.send_modify(|c| *c += 1);
+        assert_eq!(*rx.borrow(), 1);
+
+        let pending_clone = Arc::clone(&pending);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = PendingCertificateGuard {
+                pending: pending_clone,
+            };
+            panic!("simulated certificate handler panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            *rx.borrow(),
+            0,
+            "PendingCertificateGuard must decrement count on unwind"
+        );
     }
 }

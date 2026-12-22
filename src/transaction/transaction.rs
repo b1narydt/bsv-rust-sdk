@@ -1,21 +1,37 @@
 //! Bitcoin transaction type with wire format and EF format serialization.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Write};
+use std::sync::Arc;
 
 use crate::primitives::hash::hash256;
 use crate::primitives::transaction_signature::{
-    SIGHASH_ANYONECANPAY, SIGHASH_FORKID, SIGHASH_NONE, SIGHASH_SINGLE,
+    SIGHASH_ANYONECANPAY, SIGHASH_CHRONICLE, SIGHASH_FORKID, SIGHASH_NONE, SIGHASH_SINGLE,
 };
+use crate::primitives::utils::{from_hex, to_hex};
 use crate::script::locking_script::LockingScript;
+use crate::script::spend::{Spend, SpendParams};
 use crate::script::templates::ScriptTemplateUnlock;
+use crate::transaction::chain_tracker::ChainTracker;
 use crate::transaction::error::TransactionError;
+use crate::transaction::fee_model::FeeModel;
 use crate::transaction::merkle_path::MerklePath;
 use crate::transaction::sighash_preimage::SighashPreimage;
 use crate::transaction::transaction_input::TransactionInput;
 use crate::transaction::transaction_output::TransactionOutput;
 use crate::transaction::{
-    read_u32_le, read_u64_le, read_varint, write_u32_le, write_u64_le, write_varint,
+    read_bounded_bytes, read_u32_le, read_u64_le, read_varint, write_u32_le, write_u64_le,
+    write_varint,
 };
+
+/// Maximum valid satoshi supply (21,000,000 BSV = 2,100,000,000,000,000 satoshis).
+pub const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
+
+/// Cap for upfront `Vec::with_capacity` allocations from untrusted wire counts.
+const MAX_INITIAL_CAPACITY: usize = 1024;
+
+/// Maximum `source_output_index` accepted by Extended Format (`from_ef`) padding.
+const MAX_EF_SOURCE_OUTPUT_INDEX: u32 = 100_000;
 
 /// EF format marker bytes: [0x00, 0x00, 0x00, 0x00, 0x00, 0xEF]
 const EF_MARKER: [u8; 6] = [0x00, 0x00, 0x00, 0x00, 0x00, 0xEF];
@@ -55,14 +71,18 @@ impl Transaction {
     pub fn from_binary(reader: &mut impl Read) -> Result<Self, TransactionError> {
         let version = read_u32_le(reader)?;
 
-        let input_count = read_varint(reader)? as usize;
-        let mut inputs = Vec::with_capacity(input_count);
+        let input_count = usize::try_from(read_varint(reader)?).map_err(|_| {
+            TransactionError::InvalidFormat("input count exceeds usize".to_string())
+        })?;
+        let mut inputs = Vec::with_capacity(input_count.min(MAX_INITIAL_CAPACITY));
         for _ in 0..input_count {
             inputs.push(TransactionInput::from_binary(reader)?);
         }
 
-        let output_count = read_varint(reader)? as usize;
-        let mut outputs = Vec::with_capacity(output_count);
+        let output_count = usize::try_from(read_varint(reader)?).map_err(|_| {
+            TransactionError::InvalidFormat("output count exceeds usize".to_string())
+        })?;
+        let mut outputs = Vec::with_capacity(output_count.min(MAX_INITIAL_CAPACITY));
         for _ in 0..output_count {
             outputs.push(TransactionOutput::from_binary(reader)?);
         }
@@ -78,12 +98,18 @@ impl Transaction {
         })
     }
 
-    /// Deserialize a transaction from a hex string.
+    /// Deserialize a transaction from a hex string, rejecting any trailing bytes.
     pub fn from_hex(hex: &str) -> Result<Self, TransactionError> {
-        let bytes = hex_to_bytes(hex)
+        let bytes = from_hex(hex)
             .map_err(|e| TransactionError::InvalidFormat(format!("invalid hex: {e}")))?;
-        let mut cursor = Cursor::new(bytes);
-        Self::from_binary(&mut cursor)
+        let mut cursor = Cursor::new(&bytes);
+        let tx = Self::from_binary(&mut cursor)?;
+        if cursor.position() as usize != bytes.len() {
+            return Err(TransactionError::InvalidFormat(
+                "trailing bytes after transaction".to_string(),
+            ));
+        }
+        Ok(tx)
     }
 
     /// Parse a transaction from a BEEF hex string, returning the subject transaction.
@@ -92,6 +118,34 @@ impl Transaction {
     /// subject transaction (the last tx, or the atomic txid target).
     pub fn from_beef(beef_hex: &str) -> Result<Self, TransactionError> {
         let beef = crate::transaction::beef::Beef::from_hex(beef_hex)?;
+        beef.into_transaction()
+    }
+
+    /// Parse a transaction from raw BEEF bytes (V1, V2, or Atomic BEEF),
+    /// enforcing exact framing with no trailing bytes.
+    pub fn from_beef_bytes(bytes: &[u8]) -> Result<Self, TransactionError> {
+        let beef = crate::transaction::beef::Beef::from_binary_strict(bytes)?;
+        beef.into_transaction()
+    }
+
+    /// Parse a transaction from Atomic BEEF (BRC-95) bytes, requiring the
+    /// `0x01010101` Atomic BEEF prefix, exact framing, subject presence, and
+    /// no unrelated transactions outside the subject's dependency graph.
+    pub fn from_atomic_beef(bytes: &[u8]) -> Result<Self, TransactionError> {
+        let beef = crate::transaction::beef::Beef::from_binary_strict(bytes)?;
+        let subject = beef.atomic_txid.as_deref().ok_or_else(|| {
+            TransactionError::BeefError("expected Atomic BEEF (0x01010101 prefix)".to_string())
+        })?;
+        if beef.find_txid(subject).is_none() {
+            return Err(TransactionError::BeefError(format!(
+                "Atomic BEEF does not contain transaction for atomic txid {subject}"
+            )));
+        }
+        if !beef.is_atomic(None) {
+            return Err(TransactionError::BeefError(
+                "Atomic BEEF contains unrelated transaction data.".to_string(),
+            ));
+        }
         beef.into_transaction()
     }
 
@@ -116,7 +170,7 @@ impl Transaction {
     /// Serialize a transaction to a hex string.
     pub fn to_hex(&self) -> Result<String, TransactionError> {
         let bytes = self.to_bytes()?;
-        Ok(bytes_to_hex(&bytes))
+        Ok(to_hex(&bytes))
     }
 
     /// Serialize a transaction to a byte vector.
@@ -126,28 +180,40 @@ impl Transaction {
         Ok(buf)
     }
 
-    /// Index every owned placement in this source tree by transaction id.
-    ///
-    /// A proof tree reconstructed from BEEF can contain the same transaction
-    /// more than once: one placement owns its ancestry and the others are
-    /// leaves. Consumers use this index to resolve a leaf's inputs through the
-    /// complete placement elsewhere in the tree. A placement carrying a proof
-    /// is preferred because a proven transaction terminates ancestry walks.
-    pub(crate) fn source_transaction_index(
+    /// Index every owned placement in this source tree by transaction id, while
+    /// also returning a pointer-identity map (`tx as *const Transaction as usize -> txid`)
+    /// so callers like [`Transaction::verify`] never re-serialize and re-hash the same
+    /// transaction node multiple times.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn source_transaction_index_with_ids(
         &self,
-    ) -> Result<std::collections::HashMap<String, &Transaction>, TransactionError> {
-        use std::collections::HashMap;
-
+    ) -> Result<(HashMap<String, &Transaction>, HashMap<usize, String>), TransactionError> {
         let mut index: HashMap<String, &Transaction> = HashMap::new();
+        let mut ptr_to_txid: HashMap<usize, String> = HashMap::new();
         let mut stack = vec![self];
         while let Some(tx) = stack.pop() {
-            let txid = tx.id()?;
+            let ptr = tx as *const Transaction as usize;
+            let txid = if let Some(cached) = ptr_to_txid.get(&ptr) {
+                cached.clone()
+            } else {
+                let computed = tx.id()?;
+                ptr_to_txid.insert(ptr, computed.clone());
+                computed
+            };
             match index.entry(txid) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(tx);
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry)
-                    if entry.get().merkle_path.is_none() && tx.merkle_path.is_some() =>
+                    if (entry.get().merkle_path.is_none() && tx.merkle_path.is_some())
+                        || (entry.get().merkle_path.is_none()
+                            && tx.merkle_path.is_none()
+                            && entry
+                                .get()
+                                .inputs
+                                .iter()
+                                .all(|i| i.source_transaction.is_none())
+                            && tx.inputs.iter().any(|i| i.source_transaction.is_some())) =>
                 {
                     entry.insert(tx);
                 }
@@ -159,37 +225,44 @@ impl Transaction {
                 }
             }
         }
-        Ok(index)
+        Ok((index, ptr_to_txid))
     }
 
-    /// Serialize this transaction and its input chain to BEEF (BRC-62) format.
-    ///
-    /// Indexes the `source_transaction` tree by txid, then recursively collects
-    /// all ancestor transactions and their merkle paths. Indexing lets a leaf
-    /// placement of a repeated transaction resolve ancestry held by another
-    /// placement in the owned tree. The result is delegated to `Beef` for
-    /// deduplication, topological sorting, and serialization.
-    /// Matches the TS SDK's `Transaction.toBEEF()`.
-    pub fn to_beef(&self) -> Result<Vec<u8>, TransactionError> {
-        use crate::transaction::beef::{Beef, BEEF_V1};
+    /// Collect this transaction and its ancestor chain into a [`Beef`] container
+    /// with the specified BEEF version (`BEEF_V1` or `BEEF_V2`).
+    fn build_beef(&self, version: u32) -> Result<crate::transaction::beef::Beef, TransactionError> {
+        use crate::transaction::beef::Beef;
         use crate::transaction::beef_tx::BeefTx;
-        use std::collections::{HashMap, HashSet};
 
-        let mut beef = Beef::new(BEEF_V1);
-        let mut seen = HashSet::new();
-        let txid_index = self.source_transaction_index()?;
+        let mut beef = Beef::new(version);
+        let mut seen: HashSet<String> = HashSet::new();
+        let (txid_index, mut ptr_to_txid) = self.source_transaction_index_with_ids()?;
 
-        fn collect(
-            tx: &Transaction,
-            beef: &mut Beef,
-            seen: &mut HashSet<String>,
-            txid_index: &HashMap<String, &Transaction>,
-        ) -> Result<(), TransactionError> {
-            let txid = tx.id()?;
-            if seen.contains(&txid) {
-                return Ok(());
+        // Explicit post-order stack `(tx, expanded)` avoids thread-stack overflow
+        // on deep unmined transaction chains while preserving ancestor-before-child
+        // insertion order.
+        let mut stack: Vec<(&Transaction, bool)> = vec![(self, false)];
+
+        while let Some((tx, expanded)) = stack.pop() {
+            let ptr = tx as *const Transaction as usize;
+            let txid = if let Some(cached) = ptr_to_txid.get(&ptr) {
+                cached.clone()
+            } else {
+                let computed = tx.id()?;
+                ptr_to_txid.insert(ptr, computed.clone());
+                computed
+            };
+
+            if expanded {
+                let btx = BeefTx::from_tx(tx.clone(), None)?;
+                beef.remove_existing_txid(&btx.txid);
+                beef.txs.push(btx);
+                continue;
             }
-            seen.insert(txid.clone());
+
+            if !seen.insert(txid.clone()) {
+                continue;
+            }
 
             // Use the best placement known for this txid. In particular, a
             // proven placement must win over an unproven leaf placement.
@@ -202,13 +275,27 @@ impl Transaction {
                 beef.remove_existing_txid(&btx.txid);
                 beef.txs.push(btx);
             } else {
-                // Unproven tx: recurse into source transactions first.
-                for input in &tx.inputs {
+                // Unproven tx: emit after all source transactions have been processed.
+                stack.push((tx, true));
+                for input in tx.inputs.iter().rev() {
                     let source_tx = if let Some(source) = input.source_transaction.as_deref() {
-                        let source_txid = source.id()?;
+                        let source_ptr = source as *const Transaction as usize;
+                        let source_txid = if let Some(cached) = ptr_to_txid.get(&source_ptr) {
+                            cached.clone()
+                        } else {
+                            let computed = source.id()?;
+                            ptr_to_txid.insert(source_ptr, computed.clone());
+                            computed
+                        };
                         txid_index.get(&source_txid).copied().unwrap_or(source)
                     } else if let Some(source_txid) = input.source_txid.as_deref() {
-                        txid_index.get(source_txid).copied().ok_or_else(|| {
+                        let looked_up = if source_txid.bytes().any(|b| b.is_ascii_uppercase()) {
+                            let lower = source_txid.to_ascii_lowercase();
+                            txid_index.get(lower.as_str()).copied()
+                        } else {
+                            txid_index.get(source_txid).copied()
+                        };
+                        looked_up.ok_or_else(|| {
                             TransactionError::BeefError(format!(
                                 "input spending {source_txid}:{} has no source transaction and tx {txid} has no merkle proof — cannot build BEEF",
                                 input.source_output_index,
@@ -222,17 +309,10 @@ impl Transaction {
                             txid,
                         )));
                     };
-                    collect(source_tx, beef, seen, txid_index)?;
+                    stack.push((source_tx, false));
                 }
-                let btx = BeefTx::from_tx(tx.clone(), None)?;
-                beef.remove_existing_txid(&btx.txid);
-                beef.txs.push(btx);
             }
-
-            Ok(())
         }
-
-        collect(self, &mut beef, &mut seen, &txid_index)?;
 
         if beef.bumps.is_empty() {
             return Err(TransactionError::BeefError(
@@ -241,10 +321,34 @@ impl Transaction {
         }
 
         beef.sort_txs();
+        Ok(beef)
+    }
 
+    /// Serialize this transaction and its input chain to BEEF V2 (BRC-96) format.
+    ///
+    /// Indexes the `source_transaction` tree by txid, then recursively collects
+    /// all ancestor transactions and their merkle paths. Use
+    /// [`Transaction::to_beef_with_version`] to request `BEEF_V1` explicitly, or
+    /// [`Transaction::to_atomic_beef`] for Atomic BEEF (BRC-95).
+    pub fn to_beef(&self) -> Result<Vec<u8>, TransactionError> {
+        self.to_beef_with_version(crate::transaction::beef::BEEF_V2)
+    }
+
+    /// Serialize this transaction and its input chain to BEEF using an explicit
+    /// version constant (`BEEF_V1` or `BEEF_V2`).
+    pub fn to_beef_with_version(&self, version: u32) -> Result<Vec<u8>, TransactionError> {
+        let beef = self.build_beef(version)?;
         let mut buf = Vec::new();
         beef.to_binary(&mut buf)?;
         Ok(buf)
+    }
+
+    /// Serialize this transaction and its input chain to Atomic BEEF (BRC-95)
+    /// format: `0x01010101 + reversed_txid(32) + BEEF_V2`.
+    pub fn to_atomic_beef(&self) -> Result<Vec<u8>, TransactionError> {
+        let beef = self.build_beef(crate::transaction::beef::BEEF_V2)?;
+        let txid = self.id()?;
+        beef.to_binary_atomic(&txid)
     }
 
     /// Compute the transaction hash (double SHA-256).
@@ -261,7 +365,7 @@ impl Transaction {
     pub fn id(&self) -> Result<String, TransactionError> {
         let mut h = self.hash()?;
         h.reverse();
-        Ok(bytes_to_hex(&h))
+        Ok(to_hex(&h))
     }
 
     /// Add an input to the transaction.
@@ -302,8 +406,10 @@ impl Transaction {
             ));
         }
 
-        let input_count = read_varint(reader)? as usize;
-        let mut inputs = Vec::with_capacity(input_count);
+        let input_count = usize::try_from(read_varint(reader)?).map_err(|_| {
+            TransactionError::InvalidFormat("input count exceeds usize".to_string())
+        })?;
+        let mut inputs = Vec::with_capacity(input_count.min(MAX_INITIAL_CAPACITY));
         for _ in 0..input_count {
             // Read standard input fields
             let mut input = TransactionInput::from_binary(reader)?;
@@ -311,13 +417,21 @@ impl Transaction {
             // Read source satoshis (u64 LE)
             let source_satoshis = read_u64_le(reader)?;
 
-            // Read source locking script (varint + bytes)
-            let script_len = read_varint(reader)? as usize;
-            let mut script_bytes = vec![0u8; script_len];
-            if script_len > 0 {
-                reader.read_exact(&mut script_bytes)?;
-            }
+            // Read source locking script (varint + bytes) incrementally
+            let script_len = read_varint(reader)?;
+            let script_bytes = if script_len > 0 {
+                read_bounded_bytes(reader, script_len)?
+            } else {
+                Vec::new()
+            };
             let source_locking_script = LockingScript::from_binary(&script_bytes);
+
+            if input.source_output_index > MAX_EF_SOURCE_OUTPUT_INDEX {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "EF source_output_index {} exceeds maximum allowed ({MAX_EF_SOURCE_OUTPUT_INDEX})",
+                    input.source_output_index
+                )));
+            }
 
             // Create a minimal source transaction with one output at the referenced index
             let mut source_tx = Transaction::new();
@@ -335,8 +449,10 @@ impl Transaction {
             inputs.push(input);
         }
 
-        let output_count = read_varint(reader)? as usize;
-        let mut outputs = Vec::with_capacity(output_count);
+        let output_count = usize::try_from(read_varint(reader)?).map_err(|_| {
+            TransactionError::InvalidFormat("output count exceeds usize".to_string())
+        })?;
+        let mut outputs = Vec::with_capacity(output_count.min(MAX_INITIAL_CAPACITY));
         for _ in 0..output_count {
             outputs.push(TransactionOutput::from_binary(reader)?);
         }
@@ -352,12 +468,18 @@ impl Transaction {
         })
     }
 
-    /// Deserialize a transaction from an EF format hex string.
+    /// Deserialize a transaction from an EF format hex string, rejecting any trailing bytes.
     pub fn from_hex_ef(hex: &str) -> Result<Self, TransactionError> {
-        let bytes = hex_to_bytes(hex)
+        let bytes = from_hex(hex)
             .map_err(|e| TransactionError::InvalidFormat(format!("invalid hex: {e}")))?;
-        let mut cursor = Cursor::new(bytes);
-        Self::from_ef(&mut cursor)
+        let mut cursor = Cursor::new(&bytes);
+        let tx = Self::from_ef(&mut cursor)?;
+        if cursor.position() as usize != bytes.len() {
+            return Err(TransactionError::InvalidFormat(
+                "trailing bytes after EF transaction".to_string(),
+            ));
+        }
+        Ok(tx)
     }
 
     /// Serialize a transaction to EF format (BRC-30).
@@ -402,7 +524,7 @@ impl Transaction {
     pub fn to_hex_ef(&self) -> Result<String, TransactionError> {
         let mut buf = Vec::new();
         self.to_ef(&mut buf)?;
-        Ok(bytes_to_hex(&buf))
+        Ok(to_hex(&buf))
     }
 
     /// Serialize a transaction to EF format raw bytes. Equivalent to
@@ -419,13 +541,17 @@ impl Transaction {
     fn resolve_input_txid_bytes(&self, input_index: usize) -> Result<[u8; 32], TransactionError> {
         let input = &self.inputs[input_index];
         if let Some(ref txid) = input.source_txid {
-            let mut bytes = hex_to_bytes(txid)
+            let mut bytes = from_hex(txid)
                 .map_err(|e| TransactionError::InvalidFormat(format!("invalid txid hex: {e}")))?;
+            if bytes.len() != 32 {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "input {input_index} source_txid must be 32 bytes, got {}",
+                    bytes.len()
+                )));
+            }
             bytes.reverse(); // display (BE) -> internal (LE)
             let mut arr = [0u8; 32];
-            if bytes.len() == 32 {
-                arr.copy_from_slice(&bytes);
-            }
+            arr.copy_from_slice(&bytes);
             Ok(arr)
         } else if let Some(ref source_tx) = input.source_transaction {
             source_tx.hash()
@@ -436,21 +562,19 @@ impl Transaction {
         }
     }
 
-    /// Compute the BIP143/ForkID sighash preimage for the input at `input_index`.
+    /// Compute the sighash preimage for the input at `input_index`.
     ///
-    /// This is the standard BSV post-fork sighash format. The `scope` flags
-    /// should include SIGHASH_FORKID for normal BSV transactions; this format
-    /// implies it, so the bit is set for you and the returned
-    /// [`SighashPreimage`] reports the EFFECTIVE scope.
+    /// When `scope` includes `SIGHASH_CHRONICLE` (`0x20`), computes the
+    /// Chronicle Original Transaction Digest Algorithm (OTDA) preimage and
+    /// preserves `scope` verbatim.
     ///
-    /// The result carries the scope alongside the bytes because a signature
-    /// commits to it twice — once inside the preimage, once as the byte appended
-    /// to the DER in the unlocking script — and the two must be the same value.
-    /// See [`SighashPreimage`].
+    /// Otherwise computes the standard BSV BIP-143/ForkID preimage, setting
+    /// `SIGHASH_FORKID` (`0x40`) so the returned [`SighashPreimage`] reports
+    /// the effective scope committed inside the preimage.
     ///
     /// Parameters:
     /// - `input_index`: index of the input being signed
-    /// - `scope`: sighash flags (e.g., SIGHASH_ALL | SIGHASH_FORKID)
+    /// - `scope`: sighash flags (e.g., `SIGHASH_ALL | SIGHASH_FORKID` or `SIGHASH_ALL | SIGHASH_CHRONICLE`)
     /// - `source_satoshis`: value of the UTXO being spent
     /// - `source_locking_script`: locking script of the UTXO being spent
     pub fn sighash_preimage(
@@ -466,6 +590,13 @@ impl Transaction {
                 input_index,
                 self.inputs.len()
             )));
+        }
+
+        // Chronicle OTDA preimage when SIGHASH_CHRONICLE (0x20) is set
+        if (scope & SIGHASH_CHRONICLE) != 0 {
+            let sub_script = source_locking_script.to_binary();
+            let preimage = self.sighash_preimage_legacy(input_index, scope, &sub_script)?;
+            return Ok(SighashPreimage::new(preimage, scope));
         }
 
         let base_type = scope & 0x1f;
@@ -762,21 +893,394 @@ impl Transaction {
 
         Ok(())
     }
+
+    // -- SPV verification -----------------------------------------------------
+
+    /// Verify this transaction and its unmined ancestor graph using Simplified
+    /// Payment Verification (SPV).
+    ///
+    /// Traverses the ancestor graph breadth-first (linear in unique transactions,
+    /// safe on diamond DAGs):
+    /// - For any transaction carrying a [`MerklePath`], verifies the Merkle proof
+    ///   against `chain_tracker` (when `Some`) and stops descending.
+    /// - For every unmined transaction, enforces:
+    ///   - non-empty inputs and outputs,
+    ///   - no coinbase inputs (`00..00:0xffffffff`),
+    ///   - no duplicate spent outpoints,
+    ///   - locktime finality (when non-final sequence and `chain_tracker.current_height()` is available),
+    ///   - coinbase maturity (100 blocks, when `chain_tracker.current_height()` is available),
+    ///   - per-output and cumulative satoshi bounds (`<= MAX_MONEY`) and satoshi conservation (`inputs >= outputs`),
+    ///   - input `source_txid` consistency against `source_transaction.id()` (in full SPV mode),
+    ///   - script execution via [`Spend::validate`] for every input.
+    /// - When `fee_model` is `Some` and the root transaction is unmined, verifies
+    ///   that the paid fee (`inputs - outputs`) meets or exceeds `fee_model.compute_fee(self)`.
+    ///
+    /// Pass `chain_tracker = None` for scripts-only verification (equivalent to
+    /// [`Transaction::verify_scripts_only`]).
+    ///
+    /// Returns `Ok(true)` when valid, `Ok(false)` when a Merkle root or script
+    /// evaluates to false, or `Err(TransactionError)` on structural, consensus,
+    /// fee, or script execution errors.
+    pub async fn verify(
+        &self,
+        chain_tracker: Option<&dyn ChainTracker>,
+        fee_model: Option<&dyn FeeModel>,
+    ) -> Result<bool, TransactionError> {
+        const ZERO_TXID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+        const COINBASE_MATURITY: u32 = 100;
+        const LOCKTIME_THRESHOLD: u32 = 500_000_000;
+
+        fn is_coinbase_input(txid: &str, output_index: u32) -> bool {
+            txid == ZERO_TXID && output_index == 0xffff_ffff
+        }
+
+        fn is_coinbase_tx(tx: &Transaction) -> bool {
+            if tx.inputs.len() != 1 {
+                return false;
+            }
+            let inp = &tx.inputs[0];
+            inp.source_output_index == 0xffff_ffff
+                && (inp.source_txid.as_deref() == Some(ZERO_TXID)
+                    || (inp.source_txid.is_none() && inp.source_transaction.is_none()))
+        }
+
+        fn cached_txid(
+            tx: &Transaction,
+            ptr_to_txid: &mut HashMap<usize, String>,
+        ) -> Result<String, TransactionError> {
+            let ptr = tx as *const Transaction as usize;
+            if let Some(id) = ptr_to_txid.get(&ptr) {
+                return Ok(id.clone());
+            }
+            let id = tx.id()?;
+            ptr_to_txid.insert(ptr, id.clone());
+            Ok(id)
+        }
+
+        let (txid_index, mut ptr_to_txid) = self.source_transaction_index_with_ids()?;
+        let mut queue: VecDeque<(&Transaction, bool)> = VecDeque::new();
+        let mut verified_txids: HashSet<String> = HashSet::new();
+        let mut queued_txids: HashSet<String> = HashSet::new();
+        let mut cached_tip: Option<u32> = None;
+
+        let root_txid = cached_txid(self, &mut ptr_to_txid)?;
+        queued_txids.insert(root_txid);
+        queue.push_back((self, true));
+
+        while let Some((tx_ref, is_root)) = queue.pop_front() {
+            let txid = cached_txid(tx_ref, &mut ptr_to_txid)?;
+            let tx = txid_index.get(&txid).copied().unwrap_or(tx_ref);
+            if verified_txids.contains(&txid) {
+                continue;
+            }
+
+            if let Some(ref mp) = tx.merkle_path {
+                if let Some(ct) = chain_tracker {
+                    if !mp.verify(&txid, ct).await? {
+                        return Ok(false);
+                    }
+                }
+                verified_txids.insert(txid);
+                continue;
+            }
+
+            // Unmined transaction structural checks
+            if tx.inputs.is_empty() {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "verification failed: unmined transaction {txid} has no inputs"
+                )));
+            }
+            if tx.outputs.is_empty() {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "verification failed: unmined transaction {txid} has no outputs"
+                )));
+            }
+
+            // Locktime finality check for non-final sequences (block-height and timestamp)
+            if tx.lock_time > 0 && tx.inputs.iter().any(|i| i.sequence != 0xffff_ffff) {
+                if let Some(ct) = chain_tracker {
+                    if tx.lock_time < LOCKTIME_THRESHOLD {
+                        // Fail-closed: propagate ChainTracker::current_height() errors instead
+                        // of silently skipping the finality check.
+                        let tip_height = match cached_tip {
+                            Some(h) => h,
+                            None => {
+                                let fetched = ct.current_height().await?;
+                                cached_tip = Some(fetched);
+                                fetched
+                            }
+                        };
+                        if tx.lock_time > tip_height {
+                            return Err(TransactionError::InvalidFormat(format!(
+                                "verification failed: transaction {txid} is not final (lock_time {} > tip {tip_height})",
+                                tx.lock_time
+                            )));
+                        }
+                    } else {
+                        // Timestamp locktime (>= 500_000_000): compare against current UNIX time.
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .map_err(|_| {
+                                TransactionError::InvalidFormat(
+                                    "verification failed: system clock precedes UNIX epoch"
+                                        .to_string(),
+                                )
+                            })?;
+                        if u64::from(tx.lock_time) > now_secs {
+                            return Err(TransactionError::InvalidFormat(format!(
+                                "verification failed: transaction {txid} is not final (timestamp lock_time {} > now {now_secs})",
+                                tx.lock_time
+                            )));
+                        }
+                    }
+                }
+            }
+
+            // Output satoshi validation
+            let mut output_total: u64 = 0;
+            for (out_idx, output) in tx.outputs.iter().enumerate() {
+                let sats = output
+                    .satoshis
+                    .ok_or(TransactionError::MissingOutputValue)?;
+                if sats > MAX_MONEY {
+                    return Err(TransactionError::InvalidFormat(format!(
+                        "verification failed: output {out_idx} of {txid} exceeds MAX_MONEY ({sats})"
+                    )));
+                }
+                output_total = output_total.checked_add(sats).ok_or_else(|| {
+                    TransactionError::InvalidFormat(format!(
+                        "verification failed: output total overflow in {txid}"
+                    ))
+                })?;
+                if output_total > MAX_MONEY {
+                    return Err(TransactionError::InvalidFormat(format!(
+                        "verification failed: output total of {txid} exceeds MAX_MONEY ({output_total})"
+                    )));
+                }
+            }
+
+            // Pre-resolve every input's source transaction, txid, and outpoint uniqueness
+            let mut resolved_sources: Vec<(&Transaction, String)> =
+                Vec::with_capacity(tx.inputs.len());
+            let mut spent_outpoints: HashSet<(String, u32)> =
+                HashSet::with_capacity(tx.inputs.len());
+
+            for (idx, input) in tx.inputs.iter().enumerate() {
+                let raw_source = if let Some(src) = input.source_transaction.as_deref() {
+                    src
+                } else if let Some(ref stxid) = input.source_txid {
+                    let found = if stxid.bytes().any(|b| b.is_ascii_uppercase()) {
+                        txid_index.get(&stxid.to_ascii_lowercase())
+                    } else {
+                        txid_index.get(stxid)
+                    };
+                    found
+                        .copied()
+                        .ok_or(TransactionError::MissingSourceTransaction)?
+                } else {
+                    return Err(TransactionError::MissingSourceTransaction);
+                };
+
+                let computed_source_txid = cached_txid(raw_source, &mut ptr_to_txid)?;
+                let source_tx = txid_index
+                    .get(&computed_source_txid)
+                    .copied()
+                    .unwrap_or(raw_source);
+
+                if chain_tracker.is_some() {
+                    if let Some(ref declared) = input.source_txid {
+                        if !declared.eq_ignore_ascii_case(&computed_source_txid) {
+                            return Err(TransactionError::InvalidFormat(format!(
+                                "verification failed: input {idx} of {txid} declares source_txid {declared} but source_transaction has id {computed_source_txid}"
+                            )));
+                        }
+                    }
+                }
+
+                let effective_source_txid = if chain_tracker.is_none() {
+                    input
+                        .source_txid
+                        .clone()
+                        .unwrap_or_else(|| computed_source_txid.clone())
+                } else {
+                    computed_source_txid.clone()
+                };
+
+                if is_coinbase_input(&effective_source_txid, input.source_output_index)
+                    || is_coinbase_input(&computed_source_txid, input.source_output_index)
+                {
+                    return Err(TransactionError::InvalidFormat(format!(
+                        "verification failed: unmined transaction {txid} contains a coinbase input"
+                    )));
+                }
+
+                // Always deduplicate spent outpoints by the resolved source
+                // transaction's canonical computed txid so spoofed `input.source_txid`
+                // strings cannot bypass double-spend checks in scripts-only mode.
+                if !spent_outpoints
+                    .insert((computed_source_txid.clone(), input.source_output_index))
+                {
+                    return Err(TransactionError::InvalidFormat(format!(
+                        "verification failed: transaction {txid} spends outpoint {computed_source_txid}:{} more than once",
+                        input.source_output_index
+                    )));
+                }
+
+                resolved_sources.push((source_tx, effective_source_txid));
+            }
+
+            // Build lightweight input descriptors once (Spend only reads source_txid,
+            // source_output_index, and sequence from other_inputs — never unlocking_script
+            // or source_transaction), avoiding O(N^2) script cloning.
+            let lightweight_inputs: Vec<TransactionInput> = tx
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(j, inp)| TransactionInput {
+                    source_transaction: None,
+                    source_txid: Some(resolved_sources[j].1.clone()),
+                    source_output_index: inp.source_output_index,
+                    unlocking_script: None,
+                    sequence: inp.sequence,
+                })
+                .collect();
+
+            let shared_outputs = Arc::new(tx.outputs.clone());
+
+            // Validate input values, coinbase maturity, scripts, and enqueue ancestors
+            let mut input_total: u64 = 0;
+            for (idx, input) in tx.inputs.iter().enumerate() {
+                let (source_tx, ref source_txid) = resolved_sources[idx];
+                let source_output = source_tx
+                    .outputs
+                    .get(input.source_output_index as usize)
+                    .ok_or(TransactionError::MissingSourceOutput {
+                        input_index: idx,
+                        output_index: input.source_output_index,
+                    })?;
+
+                let source_satoshis = source_output
+                    .satoshis
+                    .ok_or(TransactionError::MissingInputSourceValue)?;
+                if source_satoshis > MAX_MONEY {
+                    return Err(TransactionError::InvalidFormat(format!(
+                        "verification failed: input {idx} of {txid} source satoshis exceeds MAX_MONEY ({source_satoshis})"
+                    )));
+                }
+                input_total = input_total.checked_add(source_satoshis).ok_or_else(|| {
+                    TransactionError::InvalidFormat(format!(
+                        "verification failed: input total overflow in {txid}"
+                    ))
+                })?;
+                if input_total > MAX_MONEY {
+                    return Err(TransactionError::InvalidFormat(format!(
+                        "verification failed: input total of {txid} exceeds MAX_MONEY ({input_total})"
+                    )));
+                }
+
+                // Coinbase maturity check (100 blocks) — fail-closed on tracker error.
+                if let Some(ct) = chain_tracker {
+                    if is_coinbase_tx(source_tx) {
+                        if let Some(ref mp) = source_tx.merkle_path {
+                            let tip_height = match cached_tip {
+                                Some(h) => h,
+                                None => {
+                                    let fetched = ct.current_height().await?;
+                                    cached_tip = Some(fetched);
+                                    fetched
+                                }
+                            };
+                            if tip_height.saturating_add(1).saturating_sub(mp.block_height)
+                                < COINBASE_MATURITY
+                            {
+                                return Err(TransactionError::InvalidFormat(format!(
+                                    "verification failed: input {idx} of {txid} spends immature coinbase output from block {} at tip {tip_height}",
+                                    mp.block_height
+                                )));
+                            }
+                        }
+                    }
+                }
+
+                let unlocking_script = input
+                    .unlocking_script
+                    .as_ref()
+                    .ok_or(TransactionError::MissingUnlockingScript)?
+                    .clone();
+
+                let other_inputs: Vec<TransactionInput> = lightweight_inputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != idx)
+                    .map(|(_, inp)| inp.clone())
+                    .collect();
+
+                let mut spend = Spend::new(SpendParams {
+                    locking_script: source_output.locking_script.clone(),
+                    unlocking_script,
+                    source_txid: source_txid.clone(),
+                    source_output_index: input.source_output_index as usize,
+                    source_satoshis,
+                    transaction_version: tx.version,
+                    transaction_lock_time: tx.lock_time,
+                    transaction_sequence: input.sequence,
+                    other_inputs,
+                    other_outputs: Vec::new(),
+                    input_index: idx,
+                })
+                .with_shared_outputs(Arc::clone(&shared_outputs));
+
+                if !spend.validate()? {
+                    return Ok(false);
+                }
+
+                // Queue source transaction for verification (deduplicated by txid)
+                let src_id = cached_txid(source_tx, &mut ptr_to_txid)?;
+                if !verified_txids.contains(&src_id) && queued_txids.insert(src_id) {
+                    queue.push_back((source_tx, false));
+                }
+            }
+
+            // Satoshi conservation check
+            if input_total < output_total {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "verification failed: transaction {txid} outputs ({output_total}) exceed inputs ({input_total})"
+                )));
+            }
+
+            // Fee model check on the root unmined transaction only
+            if is_root {
+                if let Some(model) = fee_model {
+                    let paid_fee = input_total - output_total;
+                    let required_fee = model.compute_fee(tx)?;
+                    if paid_fee < required_fee {
+                        return Err(TransactionError::FeeCalculationFailed(format!(
+                            "verification failed: transaction {txid} paid fee {paid_fee} < required {required_fee}"
+                        )));
+                    }
+                }
+            }
+
+            verified_txids.insert(txid);
+        }
+
+        Ok(true)
+    }
+
+    /// Verify scripts and satoshi conservation across this transaction and its
+    /// unmined ancestors without consulting a [`ChainTracker`].
+    ///
+    /// Equivalent to `self.verify(None, None)` and TS `tx.verify('scripts only')`.
+    pub async fn verify_scripts_only(&self) -> Result<bool, TransactionError> {
+        self.verify(None, None).await
+    }
 }
 
 impl Default for Transaction {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Convert a byte slice to a lowercase hex string.
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
 }
 
 /// Strip OP_CODESEPARATOR (0xab) opcodes from a raw script byte array.
@@ -865,18 +1369,10 @@ pub(crate) fn write_varint_to_vec(buf: &mut Vec<u8>, val: u64) {
     }
 }
 
-/// Convert a hex string to bytes.
+/// Convert a hex string to bytes (UTF-8 safe).
+#[cfg(test)]
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
-    if !hex.len().is_multiple_of(2) {
-        return Err("odd length hex string".to_string());
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        let byte = u8::from_str_radix(&hex[i..i + 2], 16)
-            .map_err(|e| format!("invalid hex at position {i}: {e}"))?;
-        bytes.push(byte);
-    }
-    Ok(bytes)
+    from_hex(hex).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1082,7 +1578,7 @@ mod tests {
         let hash = tx.hash().unwrap();
         let mut reversed_hash = hash;
         reversed_hash.reverse();
-        let reversed_hex = bytes_to_hex(&reversed_hash);
+        let reversed_hex = to_hex(&reversed_hash);
         assert_eq!(reversed_hex, tx2idhex);
     }
 
@@ -1123,7 +1619,7 @@ mod tests {
             // The expected hash is in display (BE/reversed) format
             let mut hash_bytes = hash256(&preimage);
             hash_bytes.reverse();
-            let computed_hash = bytes_to_hex(&hash_bytes);
+            let computed_hash = to_hex(&hash_bytes);
 
             if computed_hash == *expected_hash {
                 passed += 1;
@@ -1160,7 +1656,7 @@ mod tests {
         let preimage = tx
             .sighash_preimage(0, scope, source_satoshis, &source_locking_script)
             .unwrap();
-        let preimage_hex = bytes_to_hex(&preimage);
+        let preimage_hex = to_hex(&preimage);
 
         assert_eq!(
             preimage_hex, expected_preimage_hex,
@@ -1306,8 +1802,8 @@ mod tests {
 
     #[test]
     fn test_to_beef_round_trip_all_vectors() {
-        // Parse known valid BEEFs via from_beef, re-serialize with to_beef(),
-        // and verify the round-trip produces valid BEEF with the same subject tx.
+        // Parse known valid BEEFs via from_beef, re-serialize with to_beef() (V2)
+        // and to_beef_with_version(BEEF_V1), and verify round-trip integrity.
         let vectors_json = std::fs::read_to_string("test-vectors/beef_valid.json").unwrap();
         let vectors: Vec<serde_json::Value> = serde_json::from_str(&vectors_json).unwrap();
 
@@ -1315,7 +1811,7 @@ mod tests {
             let hex = v["hex"].as_str().unwrap();
             let version = v["version"].as_u64().unwrap();
             if version != 1 {
-                continue; // to_beef() produces V1 only
+                continue;
             }
 
             // Parse BEEF at the Beef level to get subject tx with full source chain
@@ -1325,22 +1821,21 @@ mod tests {
                 .into_transaction()
                 .unwrap_or_else(|e| panic!("vector {i}: into_transaction failed: {e}"));
 
-            // Re-serialize to BEEF
+            // Re-serialize to BEEF V2 (default)
             let beef_bytes = tx
                 .to_beef()
                 .unwrap_or_else(|e| panic!("vector {i}: to_beef failed: {e}"));
 
-            // Verify BEEF V1 header
+            // Verify BEEF V2 header
             assert_eq!(
                 &beef_bytes[0..4],
-                &[0x01, 0x00, 0xBE, 0xEF],
-                "vector {i}: wrong BEEF header"
+                &[0x02, 0x00, 0xBE, 0xEF],
+                "vector {i}: wrong BEEF V2 header"
             );
 
             // Parse back and verify same subject txid
-            let re_hex: String = beef_bytes.iter().map(|b| format!("{b:02x}")).collect();
-            let re_parsed = Transaction::from_beef(&re_hex)
-                .unwrap_or_else(|e| panic!("vector {i}: round-trip from_beef failed: {e}"));
+            let re_parsed = Transaction::from_beef_bytes(&beef_bytes)
+                .unwrap_or_else(|e| panic!("vector {i}: round-trip from_beef_bytes failed: {e}"));
             assert_eq!(
                 re_parsed.id().unwrap(),
                 tx.id().unwrap(),
@@ -1351,25 +1846,40 @@ mod tests {
                 tx.outputs.len(),
                 "vector {i}: output count mismatch"
             );
+
+            // Also verify explicit V1 round-trip
+            let v1_bytes = tx
+                .to_beef_with_version(crate::transaction::beef::BEEF_V1)
+                .unwrap_or_else(|e| panic!("vector {i}: to_beef_with_version(V1) failed: {e}"));
+            assert_eq!(&v1_bytes[0..4], &[0x01, 0x00, 0xBE, 0xEF]);
         }
     }
 
     #[test]
     fn test_to_beef_byte_equality_simple() {
-        // For the simple single-tx vector, check that to_beef produces
-        // byte-identical output to the original.
+        // For the simple single-tx V1 vector, check that to_beef_with_version(BEEF_V1)
+        // produces byte-identical output to the original, and to_beef() emits valid V2.
         let vectors_json = std::fs::read_to_string("test-vectors/beef_valid.json").unwrap();
         let vectors: Vec<serde_json::Value> = serde_json::from_str(&vectors_json).unwrap();
         let original_hex = vectors[0]["hex"].as_str().unwrap();
 
         let tx = Transaction::from_beef(original_hex).expect("from_beef");
-        let beef_bytes = tx.to_beef().expect("to_beef");
-        let result_hex: String = beef_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let beef_v1_bytes = tx
+            .to_beef_with_version(crate::transaction::beef::BEEF_V1)
+            .expect("to_beef_with_version V1");
+        let result_hex: String = beef_v1_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
         assert_eq!(
             result_hex, original_hex,
-            "round-trip should produce identical bytes"
+            "V1 round-trip should produce identical bytes"
         );
+
+        let beef_v2_bytes = tx.to_beef().expect("to_beef V2");
+        assert_eq!(&beef_v2_bytes[0..4], &[0x02, 0x00, 0xBE, 0xEF]);
+        let atomic = tx.to_atomic_beef().expect("to_atomic_beef");
+        assert_eq!(&atomic[0..4], &[0x01, 0x01, 0x01, 0x01]);
+        let re_atomic = Transaction::from_atomic_beef(&atomic).expect("from_atomic_beef");
+        assert_eq!(re_atomic.id().unwrap(), tx.id().unwrap());
     }
 
     #[test]
@@ -1433,11 +1943,11 @@ mod tests {
             })
             .unwrap();
 
-        // Serialize to BEEF.
+        // Serialize to BEEF (V2 default).
         let beef_bytes = child.to_beef().expect("to_beef should succeed");
 
-        // Verify header.
-        assert_eq!(&beef_bytes[0..4], &[0x01, 0x00, 0xBE, 0xEF]);
+        // Verify BEEF V2 header.
+        assert_eq!(&beef_bytes[0..4], &[0x02, 0x00, 0xBE, 0xEF]);
 
         // Parse back via Beef and verify structure.
         let re_beef = crate::transaction::beef::Beef::from_hex(
@@ -1518,6 +2028,269 @@ mod tests {
         assert!(
             err.contains("no source transaction"),
             "error should mention missing source transaction, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_verify_fails_closed_when_chain_tracker_current_height_errors() {
+        use crate::transaction::merkle_path::{MerklePath, MerklePathLeaf};
+
+        struct FailingHeightTracker;
+
+        #[async_trait::async_trait]
+        impl ChainTracker for FailingHeightTracker {
+            async fn is_valid_root_for_height(
+                &self,
+                _root: &str,
+                _height: u32,
+            ) -> Result<bool, TransactionError> {
+                Ok(true)
+            }
+
+            async fn current_height(&self) -> Result<u32, TransactionError> {
+                Err(TransactionError::MerklePathVerificationFailed(
+                    "upstream tracker unavailable".to_string(),
+                ))
+            }
+        }
+
+        let key = PrivateKey::from_hex("123456").unwrap();
+        let p2pkh = P2PKH::from_private_key(key);
+        let lock_script = p2pkh.lock().unwrap();
+
+        // 1. Block-height locktime > 0 with non-final sequence must propagate tracker error.
+        let mut parent = Transaction::new();
+        parent
+            .add_output(TransactionOutput {
+                satoshis: Some(50_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        let parent_txid = parent.id().unwrap();
+        parent.merkle_path = Some(MerklePath {
+            block_height: 100,
+            path: vec![vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(parent_txid.clone()),
+                txid: true,
+                duplicate: false,
+            }]],
+        });
+
+        let mut locked_tx = Transaction::new();
+        locked_tx.lock_time = 900_000;
+        locked_tx
+            .add_input(TransactionInput {
+                source_transaction: Some(Box::new(parent.clone())),
+                source_txid: Some(parent_txid.clone()),
+                source_output_index: 0,
+                unlocking_script: None,
+                sequence: 0,
+            })
+            .unwrap();
+        locked_tx
+            .add_output(TransactionOutput {
+                satoshis: Some(40_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        locked_tx
+            .sign(
+                0,
+                &p2pkh,
+                SIGHASH_ALL | SIGHASH_FORKID,
+                50_000,
+                &lock_script,
+            )
+            .await
+            .unwrap();
+
+        let err = locked_tx
+            .verify(Some(&FailingHeightTracker), None)
+            .await
+            .expect_err("locktime check must fail closed on ChainTracker::current_height error");
+        assert!(matches!(
+            err,
+            TransactionError::MerklePathVerificationFailed(_)
+        ));
+
+        // 2. Future timestamp locktime (>= 500_000_000) with non-final sequence must be rejected.
+        let mut future_ts_tx = Transaction::new();
+        future_ts_tx.lock_time = u32::MAX; // Year 2106
+        future_ts_tx
+            .add_input(TransactionInput {
+                source_transaction: Some(Box::new(parent)),
+                source_txid: Some(parent_txid),
+                source_output_index: 0,
+                unlocking_script: None,
+                sequence: 0,
+            })
+            .unwrap();
+        future_ts_tx
+            .add_output(TransactionOutput {
+                satoshis: Some(40_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        future_ts_tx
+            .sign(
+                0,
+                &p2pkh,
+                SIGHASH_ALL | SIGHASH_FORKID,
+                50_000,
+                &lock_script,
+            )
+            .await
+            .unwrap();
+
+        let err = future_ts_tx
+            .verify(Some(&FailingHeightTracker), None)
+            .await
+            .expect_err("future timestamp locktime must be rejected");
+        assert!(err.to_string().contains("timestamp lock_time"));
+
+        // 3. Coinbase maturity check must fail closed when tracker errors.
+        let mut coinbase = Transaction::new();
+        coinbase
+            .add_input(TransactionInput {
+                source_transaction: None,
+                source_txid: Some("00".repeat(32)),
+                source_output_index: 0xffff_ffff,
+                unlocking_script: None,
+                sequence: 0xffff_ffff,
+            })
+            .unwrap();
+        coinbase
+            .add_output(TransactionOutput {
+                satoshis: Some(50_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        let cb_txid = coinbase.id().unwrap();
+        coinbase.merkle_path = Some(MerklePath {
+            block_height: 850_000,
+            path: vec![vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(cb_txid.clone()),
+                txid: true,
+                duplicate: false,
+            }]],
+        });
+
+        let mut spend_cb = Transaction::new();
+        spend_cb
+            .add_input(TransactionInput {
+                source_transaction: Some(Box::new(coinbase)),
+                source_txid: Some(cb_txid),
+                source_output_index: 0,
+                unlocking_script: None,
+                sequence: 0xffff_ffff,
+            })
+            .unwrap();
+        spend_cb
+            .add_output(TransactionOutput {
+                satoshis: Some(40_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        spend_cb
+            .sign(
+                0,
+                &p2pkh,
+                SIGHASH_ALL | SIGHASH_FORKID,
+                50_000,
+                &lock_script,
+            )
+            .await
+            .unwrap();
+
+        let err = spend_cb
+            .verify(Some(&FailingHeightTracker), None)
+            .await
+            .expect_err(
+                "coinbase maturity check must fail closed on ChainTracker::current_height error",
+            );
+        assert!(matches!(
+            err,
+            TransactionError::MerklePathVerificationFailed(_)
+        ));
+    }
+
+    /// P1-6 regression: in `verify_scripts_only()` (`chain_tracker: None`), two
+    /// inputs spending the exact same `source_transaction` outpoint with
+    /// distinct spoofed `input.source_txid` values must still be rejected as a
+    /// duplicate outpoint spend.
+    #[tokio::test]
+    async fn test_verify_scripts_only_rejects_duplicate_outpoint_with_spoofed_source_txid() {
+        use crate::script::op::Op;
+        use crate::script::script::Script;
+        use crate::script::UnlockingScript;
+        use crate::transaction::MerklePathLeaf;
+
+        let mut lock = Script::new();
+        lock.write_op_code(Op::Op1);
+        let lock_script = LockingScript::from_script(lock);
+
+        let mut source = Transaction::new();
+        source
+            .add_output(TransactionOutput {
+                satoshis: Some(10_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        // Give the source tx a dummy merkle path so verify_scripts_only stops at it.
+        let source_txid = source.id().unwrap();
+        source.merkle_path = Some(MerklePath {
+            block_height: 850_000,
+            path: vec![vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(source_txid.clone()),
+                txid: true,
+                duplicate: false,
+            }]],
+        });
+
+        let mut unlock = Script::new();
+        unlock.write_op_code(Op::Op1);
+        let unlock_script = UnlockingScript::from_script(unlock);
+
+        let mut tx = Transaction::new();
+        tx.add_input(TransactionInput {
+            source_transaction: Some(Box::new(source.clone())),
+            source_txid: Some("aa".repeat(32)),
+            source_output_index: 0,
+            unlocking_script: Some(unlock_script.clone()),
+            sequence: 0xffff_ffff,
+        })
+        .unwrap();
+        tx.add_input(TransactionInput {
+            source_transaction: Some(Box::new(source)),
+            source_txid: Some("bb".repeat(32)),
+            source_output_index: 0,
+            unlocking_script: Some(unlock_script),
+            sequence: 0xffff_ffff,
+        })
+        .unwrap();
+        tx.add_output(TransactionOutput {
+            satoshis: Some(15_000),
+            locking_script: lock_script,
+            change: false,
+        })
+        .unwrap();
+
+        let err = tx
+            .verify_scripts_only()
+            .await
+            .expect_err("duplicate outpoint with spoofed source_txid must fail");
+        assert!(
+            err.to_string().contains("more than once"),
+            "expected duplicate-outpoint error, got: {err}"
         );
     }
 }

@@ -3,12 +3,23 @@
 //! Broadcasts transactions to the WhatsOnChain API by POSTing the raw
 //! transaction hex to `/v1/bsv/{network}/tx/raw`.
 
+use std::sync::OnceLock;
+
 use async_trait::async_trait;
 use reqwest::Client;
 
 use super::util::classify_reqwest_err;
 use crate::transaction::broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 use crate::transaction::Transaction;
+
+const MAX_WOC_BROADCAST_BODY_BYTES: usize = 64 * 1024;
+
+fn shared_http_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::http_client::build_http_client(crate::http_client::DEFAULT_REQUEST_TIMEOUT)
+    })
+}
 
 /// WhatsOnChain broadcaster that sends transactions via the WoC API.
 pub struct WhatsOnChainBroadcaster {
@@ -21,7 +32,7 @@ impl WhatsOnChainBroadcaster {
     pub fn new(network: &str) -> Self {
         Self {
             network: network.to_string(),
-            client: Client::new(),
+            client: shared_http_client().clone(),
         }
     }
 
@@ -43,7 +54,7 @@ impl WhatsOnChainBroadcasterWithUrl {
         Self {
             network: network.to_string(),
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: Client::new(),
+            client: shared_http_client().clone(),
         }
     }
 }
@@ -86,18 +97,14 @@ async fn broadcast_to_woc_url(
         })?;
 
     let status = response.status().as_u16() as u32;
-    let body_text = response.text().await.map_err(|e| {
-        let (code, description) = classify_reqwest_err(&e);
-        BroadcastFailure {
+    let body_text = crate::http_client::read_bounded_text(response, MAX_WOC_BROADCAST_BODY_BYTES)
+        .await
+        .map_err(|e| BroadcastFailure {
             status,
-            // Body-read failures are mid-stream — usually mid-body timeout or
-            // peer reset. Carry the upstream HTTP status (we got a header) and
-            // the classified error code.
-            code: code.to_string(),
-            description: format!("failed to read WoC response body: {description}"),
+            code: "NETWORK_ERROR".to_string(),
+            description: format!("failed to read WoC response body: {e}"),
             ..Default::default()
-        }
-    })?;
+        })?;
 
     if status == 200 || status == 201 {
         // WoC returns the txid as plain text (quoted string)
@@ -206,7 +213,7 @@ pub async fn wait_for_visibility_against(
         network,
         txid
     );
-    let client = reqwest::Client::new();
+    let client = shared_http_client();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_wait_secs);
     let mut sleep_ms: u64 = 2_000;
     let mut attempts: u32 = 0;

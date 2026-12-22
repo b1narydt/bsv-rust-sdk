@@ -9,11 +9,33 @@ use crate::primitives::random::random_bytes;
 use crate::wallet::interfaces::{CreateHmacArgs, VerifyHmacArgs, WalletInterface};
 use crate::wallet::types::{Counterparty, CounterpartyType, Protocol};
 
-/// Create a new nonce using the wallet's HMAC capability.
+/// Exact decoded byte length of a BRC-103 nonce: 16 random bytes + 32-byte HMAC-SHA256.
+const NONCE_BYTES: usize = 48;
+/// Exact canonical base64 character length for 48 bytes (48 / 3 * 4 = 64, no padding).
+const CANONICAL_NONCE_B64_LEN: usize = 64;
+
+/// Create a new nonce using the wallet's HMAC capability with `CounterpartyType::Self_`.
 ///
 /// Generates 16 random bytes, computes an HMAC over them using the wallet,
 /// concatenates random_bytes + hmac, and returns the result as a base64 string.
 pub async fn create_nonce<W: WalletInterface + ?Sized>(wallet: &W) -> Result<String, AuthError> {
+    create_nonce_for_counterparty(
+        wallet,
+        Counterparty {
+            counterparty_type: CounterpartyType::Self_,
+            public_key: None,
+        },
+    )
+    .await
+}
+
+/// Create a new nonce using the wallet's HMAC capability for a specific counterparty.
+///
+/// Matches TS SDK `createNonce(wallet, counterparty)` / Go SDK `CreateNonce`.
+pub async fn create_nonce_for_counterparty<W: WalletInterface + ?Sized>(
+    wallet: &W,
+    counterparty: Counterparty,
+) -> Result<String, AuthError> {
     let random = random_bytes(16);
     let key_id = String::from_utf8_lossy(&random).to_string();
 
@@ -25,10 +47,7 @@ pub async fn create_nonce<W: WalletInterface + ?Sized>(wallet: &W) -> Result<Str
                     protocol: SERVER_HMAC_PROTOCOL.into(),
                 },
                 key_id,
-                counterparty: Counterparty {
-                    counterparty_type: CounterpartyType::Self_,
-                    public_key: None,
-                },
+                counterparty,
                 data: random.clone(),
                 privileged: false,
                 privileged_reason: None,
@@ -44,26 +63,55 @@ pub async fn create_nonce<W: WalletInterface + ?Sized>(wallet: &W) -> Result<Str
     Ok(base64_encode(&combined))
 }
 
-/// Verify that a nonce was created by this wallet.
+/// Verify that a nonce was created by this wallet with `CounterpartyType::Self_`.
 ///
-/// Decodes the base64 nonce, splits at byte 16 (random vs hmac),
-/// and verifies the HMAC using the wallet.
+/// Strictly requires canonical RFC 4648 base64 encoding of exactly 48 bytes
+/// (16 random bytes + 32-byte HMAC-SHA256), with no whitespace, invalid padding,
+/// or non-canonical characters. Malformed or wrong-length nonces return `Ok(false)`.
 pub async fn verify_nonce<W: WalletInterface + ?Sized>(
     wallet: &W,
     nonce: &str,
 ) -> Result<bool, AuthError> {
-    let decoded = base64_decode(nonce)?;
-    if decoded.len() < 17 {
-        return Err(AuthError::InvalidNonce(
-            "nonce too short after base64 decode".into(),
-        ));
+    verify_nonce_for_counterparty(
+        wallet,
+        nonce,
+        Counterparty {
+            counterparty_type: CounterpartyType::Self_,
+            public_key: None,
+        },
+    )
+    .await
+}
+
+/// Verify that a nonce was created by this wallet for a specific counterparty.
+///
+/// Matches TS SDK `verifyNonce(nonce, wallet, counterparty)` / Go SDK `VerifyNonce`.
+/// Strictly requires canonical RFC 4648 base64 encoding of exactly 48 bytes
+/// (16 random bytes + 32-byte HMAC-SHA256). Malformed or wrong-length inputs return `Ok(false)`.
+pub async fn verify_nonce_for_counterparty<W: WalletInterface + ?Sized>(
+    wallet: &W,
+    nonce: &str,
+    counterparty: Counterparty,
+) -> Result<bool, AuthError> {
+    if nonce.len() != CANONICAL_NONCE_B64_LEN {
+        return Ok(false);
+    }
+
+    let decoded = match base64_decode_strict(nonce) {
+        Ok(bytes) if bytes.len() == NONCE_BYTES => bytes,
+        _ => return Ok(false),
+    };
+
+    // Enforce exact canonical RFC 4648 round-trip.
+    if base64_encode(&decoded) != nonce {
+        return Ok(false);
     }
 
     let random = &decoded[..16];
     let hmac_bytes = &decoded[16..];
     let key_id = String::from_utf8_lossy(random).to_string();
 
-    let result = wallet
+    match wallet
         .verify_hmac(
             VerifyHmacArgs {
                 protocol_id: Protocol {
@@ -71,10 +119,7 @@ pub async fn verify_nonce<W: WalletInterface + ?Sized>(
                     protocol: SERVER_HMAC_PROTOCOL.into(),
                 },
                 key_id,
-                counterparty: Counterparty {
-                    counterparty_type: CounterpartyType::Self_,
-                    public_key: None,
-                },
+                counterparty,
                 data: random.to_vec(),
                 hmac: hmac_bytes.to_vec(),
                 privileged: false,
@@ -83,18 +128,21 @@ pub async fn verify_nonce<W: WalletInterface + ?Sized>(
             },
             None,
         )
-        .await?;
-
-    Ok(result.valid)
+        .await
+    {
+        Ok(result) => Ok(result.valid),
+        Err(crate::wallet::error::WalletError::InvalidHmac) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Base64 helpers (inline, matching wallet serializer pattern)
+// Base64 helpers (strict RFC 4648 standard alphabet)
 // ---------------------------------------------------------------------------
 
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::new();
+    let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < data.len() {
         let a = data[i] as u32;
@@ -126,52 +174,75 @@ fn base64_encode(data: &[u8]) -> String {
     result
 }
 
-fn base64_decode(s: &str) -> Result<Vec<u8>, AuthError> {
-    let mut result = Vec::new();
-    let chars: Vec<char> = s
-        .chars()
-        .filter(|c| *c != '=' && *c != '\n' && *c != '\r')
-        .collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let a = b64_val(chars[i])?;
-        let b = if i + 1 < chars.len() {
-            b64_val(chars[i + 1])?
+/// Strictly decode standard RFC 4648 base64 (no whitespace, exact multiple of 4,
+/// valid padding only in the final quantum, zeroed unused pad bits).
+pub(crate) fn base64_decode_strict(s: &str) -> Result<Vec<u8>, AuthError> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err(AuthError::SerializationError(
+            "invalid base64 length".into(),
+        ));
+    }
+
+    let mut result = Vec::with_capacity((bytes.len() / 4) * 3);
+    let chunks = bytes.chunks_exact(4);
+    let num_chunks = chunks.len();
+    for (idx, chunk) in chunks.enumerate() {
+        let is_last = idx + 1 == num_chunks;
+        let a = b64_val_byte(chunk[0])?;
+        let b = b64_val_byte(chunk[1])?;
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(AuthError::SerializationError(
+                    "invalid base64 padding".into(),
+                ));
+            }
+            if (b & 0x0f) != 0 {
+                return Err(AuthError::SerializationError(
+                    "non-canonical base64 trailing bits".into(),
+                ));
+            }
+            result.push((a << 2) | (b >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(AuthError::SerializationError(
+                    "invalid base64 padding".into(),
+                ));
+            }
+            let c = b64_val_byte(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return Err(AuthError::SerializationError(
+                    "non-canonical base64 trailing bits".into(),
+                ));
+            }
+            result.push((a << 2) | (b >> 4));
+            result.push((b << 4) | (c >> 2));
         } else {
-            0
-        };
-        let c = if i + 2 < chars.len() {
-            b64_val(chars[i + 2])?
-        } else {
-            0
-        };
-        let d = if i + 3 < chars.len() {
-            b64_val(chars[i + 3])?
-        } else {
-            0
-        };
-        let n = (a as u32) << 18 | (b as u32) << 12 | (c as u32) << 6 | (d as u32);
-        result.push((n >> 16) as u8);
-        if i + 2 < chars.len() {
-            result.push((n >> 8) as u8);
+            let c = b64_val_byte(chunk[2])?;
+            let d = b64_val_byte(chunk[3])?;
+            result.push((a << 2) | (b >> 4));
+            result.push((b << 4) | (c >> 2));
+            result.push((c << 6) | d);
         }
-        if i + 3 < chars.len() {
-            result.push(n as u8);
-        }
-        i += 4;
     }
     Ok(result)
 }
 
-fn b64_val(c: char) -> Result<u8, AuthError> {
-    match c {
-        'A'..='Z' => Ok(c as u8 - b'A'),
-        'a'..='z' => Ok(c as u8 - b'a' + 26),
-        '0'..='9' => Ok(c as u8 - b'0' + 52),
-        '+' => Ok(62),
-        '/' => Ok(63),
+#[cfg(test)]
+fn base64_decode(s: &str) -> Result<Vec<u8>, AuthError> {
+    base64_decode_strict(s)
+}
+
+fn b64_val_byte(b: u8) -> Result<u8, AuthError> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
         _ => Err(AuthError::SerializationError(format!(
-            "invalid base64 char: {c}"
+            "invalid base64 byte: 0x{b:02x}"
         ))),
     }
 }

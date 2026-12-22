@@ -66,7 +66,7 @@ pub fn deserialize_certificate(data: &[u8]) -> Result<Certificate, WalletError> 
     let revocation_outpoint = Some(read_outpoint(&mut r)?);
     // Fields
     let fields_len = read_varint(&mut r)?;
-    let mut fields = IndexMap::with_capacity(fields_len as usize);
+    let mut fields = IndexMap::with_capacity(bounded_capacity(fields_len)?);
     for _ in 0..fields_len {
         let key = String::from_utf8(read_bytes(&mut r)?)
             .map_err(|e| WalletError::Internal(e.to_string()))?;
@@ -139,7 +139,7 @@ pub fn deserialize_identity_certificate(
     let trust = read_byte(reader)?;
     // PubliclyRevealedKeyring
     let keyring_len = read_varint(reader)?;
-    let mut publicly_revealed_keyring = IndexMap::with_capacity(keyring_len as usize);
+    let mut publicly_revealed_keyring = IndexMap::with_capacity(bounded_capacity(keyring_len)?);
     for _ in 0..keyring_len {
         let key = read_string(reader)?;
         let value_bytes = read_bytes(reader)?;
@@ -147,7 +147,7 @@ pub fn deserialize_identity_certificate(
     }
     // DecryptedFields
     let decrypted_fields_len = read_varint(reader)?;
-    let mut decrypted_fields = IndexMap::with_capacity(decrypted_fields_len as usize);
+    let mut decrypted_fields = IndexMap::with_capacity(bounded_capacity(decrypted_fields_len)?);
     for _ in 0..decrypted_fields_len {
         decrypted_fields.insert(read_string(reader)?, read_string(reader)?);
     }

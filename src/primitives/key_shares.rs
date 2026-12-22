@@ -3,6 +3,8 @@
 //! Implements key splitting and reconstruction using polynomial interpolation
 //! over GF(p). Follows the TS SDK PrivateKey.ts KeyShares implementation.
 
+use zeroize::Zeroize;
+
 use crate::primitives::big_number::{BigNumber, Endian};
 use crate::primitives::curve::Curve;
 use crate::primitives::error::PrimitivesError;
@@ -12,22 +14,62 @@ use crate::primitives::private_key::PrivateKey;
 use crate::primitives::random::random_bytes;
 use crate::primitives::utils::to_hex;
 
+/// Maximum number of Shamir secret shares supported (matches hardened TS SDK).
+pub const MAX_SHAMIR_SHARES: usize = 255;
+
+/// Maximum allowed length (in bytes) of a single serialized backup share string.
+pub const MAX_BACKUP_SHARE_LENGTH: usize = 256;
+
 /// Shamir's Secret Sharing for PrivateKey backup and recovery.
 ///
 /// Splits a private key into `total` shares such that any `threshold`
 /// shares can reconstruct the original key, but fewer shares reveal
 /// nothing about the secret.
 ///
-/// Share format (backup string): "base58(x).base58(y).threshold.integrity"
-/// where integrity is the first 8 hex chars of hash160(pubkey) as hex.
+/// Share format (backup string): `"base58(x).base58(y).threshold.integrity"`
+/// where integrity is the first 8 hex chars of `hash160(pubkey)` as hex.
+///
+/// # Security
+///
+/// - Share points are automatically zeroized on drop.
+/// - [`std::fmt::Debug`] redacts share coordinates.
+/// - Parse errors never echo raw share payloads.
 pub struct KeyShares {
     pub points: Vec<PointInFiniteField>,
     pub threshold: usize,
     pub integrity: String,
 }
 
+impl Zeroize for KeyShares {
+    fn zeroize(&mut self) {
+        for pt in &mut self.points {
+            pt.zeroize();
+        }
+        self.points.clear();
+        self.threshold.zeroize();
+        self.integrity.zeroize();
+    }
+}
+
+impl Drop for KeyShares {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for KeyShares {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyShares")
+            .field("points_len", &self.points.len())
+            .field("threshold", &self.threshold)
+            .field("integrity", &self.integrity)
+            .finish()
+    }
+}
+
 impl KeyShares {
     /// Create a new KeyShares instance.
+    #[must_use]
     pub fn new(points: Vec<PointInFiniteField>, threshold: usize, integrity: String) -> Self {
         KeyShares {
             points,
@@ -40,11 +82,11 @@ impl KeyShares {
     ///
     /// # Arguments
     /// * `key` - The private key to split
-    /// * `threshold` - Minimum shares needed to reconstruct (must be >= 2)
-    /// * `total` - Total shares to generate (must be >= threshold)
+    /// * `threshold` - Minimum shares needed to reconstruct (`2..=total`)
+    /// * `total` - Total shares to generate (`2..=MAX_SHAMIR_SHARES`)
     ///
     /// # Returns
-    /// A KeyShares instance containing the shares, threshold, and integrity hash.
+    /// A `KeyShares` instance containing the shares, threshold, and integrity hash.
     pub fn split(
         key: &PrivateKey,
         threshold: usize,
@@ -60,6 +102,11 @@ impl KeyShares {
                 "totalShares must be at least 2".to_string(),
             ));
         }
+        if total > MAX_SHAMIR_SHARES {
+            return Err(PrimitivesError::ThresholdError(format!(
+                "totalShares must be at most {MAX_SHAMIR_SHARES}"
+            )));
+        }
         if threshold > total {
             return Err(PrimitivesError::ThresholdError(
                 "threshold should be less than or equal to totalShares".to_string(),
@@ -67,34 +114,38 @@ impl KeyShares {
         }
 
         let curve = Curve::secp256k1();
-        let key_bytes = key.to_bytes();
+        let mut key_bytes = key.to_bytes();
         let poly = Polynomial::from_private_key(&key_bytes, threshold);
+        key_bytes.zeroize();
 
         let mut points = Vec::with_capacity(total);
         let mut used_x_coords: Vec<BigNumber> = Vec::new();
 
         // Cryptographically secure x-coordinate generation
         // Matching TS SDK: uses HMAC-SHA-512 with master seed for x-coordinate generation
-        let seed = random_bytes(64);
+        let mut seed = random_bytes(64);
 
         for i in 0..total {
             let mut x: BigNumber;
             let mut attempts = 0u32;
 
             loop {
-                let mut counter = Vec::new();
+                let mut counter = Vec::with_capacity(34);
                 counter.push(i as u8);
                 counter.push(attempts as u8);
                 counter.extend_from_slice(&random_bytes(32));
 
-                let h = sha512_hmac(&seed, &counter);
+                let mut h = sha512_hmac(&seed, &counter);
+                counter.zeroize();
                 x = BigNumber::from_bytes(&h, Endian::Big);
+                h.zeroize();
                 x = x
                     .umod(&curve.p)
                     .map_err(|e| PrimitivesError::ArithmeticError(format!("mod p: {e}")))?;
 
                 attempts += 1;
                 if attempts > 5 {
+                    seed.zeroize();
                     return Err(PrimitivesError::ThresholdError(
                         "Failed to generate unique x coordinate after 5 attempts".to_string(),
                     ));
@@ -120,6 +171,10 @@ impl KeyShares {
             let y = poly.value_at(&x);
             points.push(PointInFiniteField::new(x, y));
         }
+        seed.zeroize();
+        for ux in &mut used_x_coords {
+            ux.zeroize();
+        }
 
         // Integrity hash: first 8 hex chars of hash160(compressed pubkey) as hex
         // TS SDK: this.toPublicKey().toHash('hex').slice(0, 8)
@@ -137,7 +192,7 @@ impl KeyShares {
 
     /// Convert shares to backup format strings.
     ///
-    /// Each share is formatted as: "base58(x).base58(y).threshold.integrity"
+    /// Each share is formatted as: `"base58(x).base58(y).threshold.integrity"`
     pub fn to_backup_format(&self) -> Vec<String> {
         self.points
             .iter()
@@ -154,12 +209,19 @@ impl KeyShares {
 
     /// Parse shares from backup format strings.
     ///
-    /// Each share must be in format: "base58(x).base58(y).threshold.integrity"
+    /// Each share must be in format: `"base58(x).base58(y).threshold.integrity"`,
+    /// at most [`MAX_BACKUP_SHARE_LENGTH`] bytes, with threshold in `2..=255` and
+    /// an 8-character lowercase hex integrity tag.
     pub fn from_backup_format(shares: &[String]) -> Result<Self, PrimitivesError> {
         if shares.is_empty() {
             return Err(PrimitivesError::InvalidFormat(
                 "No shares provided".to_string(),
             ));
+        }
+        if shares.len() > MAX_SHAMIR_SHARES {
+            return Err(PrimitivesError::InvalidFormat(format!(
+                "Too many shares provided: maximum is {MAX_SHAMIR_SHARES}"
+            )));
         }
 
         let mut threshold = 0usize;
@@ -167,10 +229,16 @@ impl KeyShares {
         let mut points = Vec::with_capacity(shares.len());
 
         for (idx, share) in shares.iter().enumerate() {
+            if share.len() > MAX_BACKUP_SHARE_LENGTH {
+                return Err(PrimitivesError::InvalidFormat(format!(
+                    "Share {idx} exceeds maximum allowed length of {MAX_BACKUP_SHARE_LENGTH} bytes"
+                )));
+            }
+
             let parts: Vec<&str> = share.split('.').collect();
             if parts.len() != 4 {
                 return Err(PrimitivesError::InvalidFormat(format!(
-                    "Invalid share format in share {idx}. Expected format: \"x.y.t.i\" - received {share}"
+                    "Invalid share format in share {idx}. Expected format: \"x.y.t.i\""
                 )));
             }
 
@@ -182,6 +250,21 @@ impl KeyShares {
                     "Threshold not a valid number in share {idx}"
                 ))
             })?;
+            if !(2..=MAX_SHAMIR_SHARES).contains(&t) {
+                return Err(PrimitivesError::InvalidFormat(format!(
+                    "Threshold in share {idx} must be between 2 and {MAX_SHAMIR_SHARES}"
+                )));
+            }
+
+            if i_str.len() != 8
+                || !i_str
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(PrimitivesError::InvalidFormat(format!(
+                    "Invalid integrity hash format in share {idx}"
+                )));
+            }
 
             if idx != 0 && threshold != t {
                 return Err(PrimitivesError::InvalidFormat(format!(
@@ -197,9 +280,10 @@ impl KeyShares {
             threshold = t;
             integrity = i_str.to_string();
 
-            let point_str = format!("{}.{}", parts[0], parts[1]);
-            let point = PointInFiniteField::from_string_repr(&point_str)?;
-            points.push(point);
+            let mut point_str = format!("{}.{}", parts[0], parts[1]);
+            let point = PointInFiniteField::from_string_repr(&point_str);
+            point_str.zeroize();
+            points.push(point?);
         }
 
         Ok(KeyShares::new(points, threshold, integrity))
@@ -218,10 +302,10 @@ impl KeyShares {
     pub fn reconstruct(shares: &KeyShares) -> Result<PrivateKey, PrimitivesError> {
         let threshold = shares.threshold;
 
-        if threshold < 2 {
-            return Err(PrimitivesError::ThresholdError(
-                "threshold must be at least 2".to_string(),
-            ));
+        if !(2..=MAX_SHAMIR_SHARES).contains(&threshold) {
+            return Err(PrimitivesError::ThresholdError(format!(
+                "threshold must be between 2 and {MAX_SHAMIR_SHARES}"
+            )));
         }
 
         if shares.points.len() < threshold {

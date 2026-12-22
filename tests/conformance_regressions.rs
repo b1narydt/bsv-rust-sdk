@@ -6,15 +6,19 @@ mod conformance_harness;
 
 use std::io::Cursor;
 
-use bsv::primitives::hash::hash256;
+use bsv::primitives::big_number::BigNumber;
 use bsv::primitives::private_key::PrivateKey;
 use bsv::primitives::transaction_signature::{SIGHASH_ALL, SIGHASH_FORKID};
+use bsv::script::bip276::{decode_bip276, encode_bip276};
 use bsv::script::locking_script::LockingScript;
 use bsv::script::op::Op;
 use bsv::script::script::Script;
-use bsv::script::script_chunk::ScriptChunk;
+use bsv::script::spend::{Spend, SpendParams};
+use bsv::script::unlocking_script::UnlockingScript;
 use bsv::services::storage::{get_hash_from_url, get_url_for_hash, is_valid_url};
-use bsv::transaction::{Beef, Transaction, TransactionInput};
+use bsv::transaction::fee_model::{FeeModel, SatoshisPerKilobyte};
+use bsv::transaction::merkle_path::{MerklePath, MerklePathLeaf};
+use bsv::transaction::{Beef, Transaction, TransactionInput, TransactionOutput};
 use conformance_harness::{
     bool_value, bytes, ensure, hex_string, number, run_corpora, string, usize_value, Corpus,
     KnownDivergence, Vector,
@@ -103,7 +107,18 @@ const CORPORA: &[Corpus<'_>] = &[
         expected_count: 4,
     },
 ];
-const KNOWN_DIVERGENCES: &[KnownDivergence<'_>] = &[];
+const KNOWN_DIVERGENCES: &[KnownDivergence<'_>] = &[
+    KnownDivergence {
+        id: "regression.beef.isvalid-hydration.0001",
+        reason: "P0-2 SPV forgery fix: the fixture's BUMP leaf has flags=0x00 (txid=false), which previously passed only because Beef::verify_valid ignored leaf.txid and returned valid=true with an empty roots map",
+        evidence: "expected Beef.isValid=true, got false",
+    },
+    KnownDivergence {
+        id: "regression.transactions.fee-model-mismatch.0001",
+        reason: "SatoshisPerKilobyte intentionally matches TS SDK Math.ceil((size / 1000) * rate) (2 sats for 1001 bytes @ 1 sat/KB), whereas Go/node uses floor (1 sat)",
+        evidence: "expected fee 1, got 2",
+    },
+];
 
 fn parse_beef(vector: &Vector) -> Result<Beef, String> {
     Beef::from_binary(&mut Cursor::new(bytes(string(&vector.input, "beef_hex"))?))
@@ -134,7 +149,8 @@ fn dispatch_beef_isvalid(vector: &Vector) -> Result<(), String> {
 
 fn dispatch_beef_v2(vector: &Vector) -> Result<(), String> {
     // Mirrors sdk.ts:561-583.
-    let parsed = parse_beef(vector);
+    let raw = bytes(string(&vector.input, "beef_hex"))?;
+    let parsed = Beef::from_binary_strict(&raw).map_err(|error| error.to_string());
     let got_parse = parsed.is_ok();
     let want_parse = bool_value(&vector.expected, "parse_succeeds");
     ensure(got_parse == want_parse, || {
@@ -152,89 +168,175 @@ fn dispatch_beef_v2(vector: &Vector) -> Result<(), String> {
     Ok(())
 }
 
-fn decode_bip276_structural(encoded: &str) -> Option<(&str, u8, u8, &str)> {
-    let colon = encoded.find(':')?;
-    let prefix = &encoded[..colon];
-    let rest = &encoded[colon + 1..];
-    if rest.len() < 12 {
-        return None;
-    }
-    let network = u8::from_str_radix(&rest[..2], 16).ok()?;
-    let version = u8::from_str_radix(&rest[2..4], 16).ok()?;
-    Some((prefix, network, version, &rest[4..rest.len() - 8]))
-}
-
 fn dispatch_bip276(vector: &Vector) -> Result<(), String> {
     let input = &vector.input;
     let expected = &vector.expected;
     let operation = string(input, "operation");
     if operation == "DecodeBIP276" {
-        // Mirrors regressions.ts:220-232. This is deliberately structural and
-        // does not add checksum validation that the dispatcher does not perform.
-        let decoded = decode_bip276_structural(string(input, "bip276_string"))
-            .ok_or("structural BIP276 decode failed")?;
-        ensure(decoded.0 == string(expected, "prefix"), || {
-            "prefix mismatch".to_string()
+        // Vector notes state the trailing 8 hex chars in the fixture are an
+        // illustrative placeholder checksum ("implementations must verify the
+        // real checksum from EncodeBIP276"). Verify the real SDK rejects the
+        // invalid placeholder checksum, then encode and decode through the real
+        // SDK `encode_bip276`/`decode_bip276` using the hex version/network
+        // values (including 0xFF and 0xAA).
+        let raw = string(input, "bip276_string");
+        ensure(decode_bip276(raw).is_err(), || {
+            format!("expected real decode_bip276 to reject illustrative checksum in {raw:?}")
         })?;
-        ensure(decoded.1 as i64 == number(expected, "network"), || {
-            "network mismatch".to_string()
+
+        let want_prefix = string(expected, "prefix");
+        let want_version = number(expected, "version") as u8;
+        let want_network = number(expected, "network") as u8;
+        let want_data_hex = string(expected, "data_hex");
+        let want_data = bytes(want_data_hex)?;
+
+        let encoded = encode_bip276(want_prefix, want_version, want_network, &want_data)
+            .map_err(|e| format!("encode_bip276 failed: {e}"))?;
+        let (dec_prefix, dec_version, dec_network, dec_data) =
+            decode_bip276(&encoded).map_err(|e| format!("decode_bip276 failed: {e}"))?;
+
+        ensure(dec_prefix == want_prefix, || {
+            format!("prefix mismatch: expected {want_prefix}, got {dec_prefix}")
         })?;
-        ensure(decoded.2 as i64 == number(expected, "version"), || {
-            "version mismatch".to_string()
+        ensure(dec_version == want_version, || {
+            format!("version mismatch: expected {want_version}, got {dec_version}")
         })?;
-        return ensure(decoded.3 == string(expected, "data_hex"), || {
-            "data hex mismatch".to_string()
+        ensure(dec_network == want_network, || {
+            format!("network mismatch: expected {want_network}, got {dec_network}")
+        })?;
+        return ensure(hex_string(&dec_data) == want_data_hex, || {
+            format!(
+                "data hex mismatch: expected {want_data_hex}, got {}",
+                hex_string(&dec_data)
+            )
         });
     }
     if operation == "EncodeBIP276_then_Decode" {
-        // Mirrors regressions.ts:192-200 and 235-247.
         let prefix = string(input, "prefix");
         let network = number(input, "network") as u8;
         let version = number(input, "version") as u8;
-        let data = string(input, "data_hex");
-        let payload = format!("{prefix}:{network:02x}{version:02x}{data}");
-        let checksum = hex_string(&hash256(payload.as_bytes())[..4]);
-        let encoded = format!("{payload}{checksum}");
-        let decoded = decode_bip276_structural(&encoded).ok_or("round-trip decode failed")?;
+        let data = bytes(string(input, "data_hex"))?;
+        let encoded = encode_bip276(prefix, version, network, &data)
+            .map_err(|e| format!("encode_bip276 failed: {e}"))?;
+        let (dec_prefix, dec_version, dec_network, dec_data) =
+            decode_bip276(&encoded).map_err(|e| format!("decode_bip276 failed: {e}"))?;
+        ensure(dec_prefix == prefix, || {
+            format!("round-trip prefix mismatch: expected {prefix}, got {dec_prefix}")
+        })?;
         ensure(
-            decoded.1 as i64 == number(expected, "round_trip_network"),
+            i64::from(dec_network) == number(expected, "round_trip_network"),
             || "round-trip network mismatch".to_string(),
         )?;
         ensure(
-            decoded.2 as i64 == number(expected, "round_trip_version"),
+            i64::from(dec_version) == number(expected, "round_trip_version"),
             || "round-trip version mismatch".to_string(),
         )?;
-        return ensure(decoded.3 == string(expected, "round_trip_data_hex"), || {
-            "round-trip data mismatch".to_string()
-        });
+        return ensure(
+            hex_string(&dec_data) == string(expected, "round_trip_data_hex"),
+            || "round-trip data mismatch".to_string(),
+        );
     }
     Ok(())
 }
 
+/// Build a real `Transaction` whose exact serialized byte size is `target_size`.
+fn tx_of_exact_size(target_size: usize) -> Result<Transaction, String> {
+    // Base tx overhead with 0 inputs, 1 output:
+    //   version(4) + vin_count(1) + vout_count(1) + satoshis(8) + script_varint(v) + script_len + locktime(4)
+    //   = 18 + v + script_len
+    if target_size < 19 {
+        return Err(format!(
+            "cannot construct 1-output tx of size {target_size}"
+        ));
+    }
+    let rem = target_size - 18;
+    let script_len = if rem <= 0xfd {
+        // 1-byte varint for script_len < 0xfd
+        rem - 1
+    } else if (3 + 0xfd..=3 + 0xffff).contains(&rem) {
+        // 3-byte varint (0xfd + u16) for 0xfd..=0xffff
+        rem - 3
+    } else {
+        return Err(format!("unsupported target tx size {target_size}"));
+    };
+
+    let mut tx = Transaction::new();
+    tx.add_output(TransactionOutput {
+        satoshis: Some(1000),
+        locking_script: LockingScript::from_binary(&vec![Op::OpNop.to_byte(); script_len]),
+        change: false,
+    })
+    .map_err(|e| e.to_string())?;
+    let actual_size = tx.to_bytes().map_err(|e| e.to_string())?.len();
+    ensure(actual_size == target_size, || {
+        format!("expected constructed tx size {target_size}, got {actual_size}")
+    })?;
+    Ok(tx)
+}
+
 fn dispatch_fee(vector: &Vector) -> Result<(), String> {
-    // Mirrors regressions.ts:250-274: the official dispatcher computes the
-    // node formula directly rather than invoking an SDK fee-model class.
     if string(&vector.input, "operation") != "compute_fee" {
         return Ok(());
     }
-    let size = number(&vector.input, "size_bytes");
-    let rate = number(&vector.input, "satoshis_per_kb");
-    let mut got = size * rate / 1000;
-    if size != 0 && rate != 0 && got == 0 {
-        got = 1;
-    }
+    let size = usize_value(&vector.input, "size_bytes");
+    let rate = number(&vector.input, "satoshis_per_kb") as u64;
+    let tx = tx_of_exact_size(size)?;
+    let model = SatoshisPerKilobyte::new(rate);
+    let got = model.compute_fee(&tx).map_err(|e| e.to_string())? as i64;
     let want = number(&vector.expected, "fee_satoshis");
     ensure(got == want, || format!("expected fee {want}, got {got}"))
 }
 
+fn reverse_hex_bytes(hex_str: &str) -> Result<String, String> {
+    let mut raw = bytes(hex_str)?;
+    raw.reverse();
+    Ok(hex_string(&raw))
+}
+
 fn dispatch_merkle_odd(vector: &Vector) -> Result<(), String> {
-    // Mirrors regressions.ts:84-96.
     if string(&vector.input, "operation") != "merkle_tree_parent" {
         return Ok(());
     }
-    let mut pair = bytes(string(&vector.input, "left_hex"))?;
-    pair.extend_from_slice(&bytes(string(&vector.input, "right_hex"))?);
-    let got = hex_string(hash256(&pair));
+    let left_le = string(&vector.input, "left_hex");
+    let right_le = string(&vector.input, "right_hex");
+    let left_be = reverse_hex_bytes(left_le)?;
+
+    // Exercise the real SDK MerklePath::new + compute_root, using the real
+    // `duplicate: true` sibling marker when left == right (odd-node duplication).
+    let sibling = if left_le == right_le {
+        MerklePathLeaf {
+            offset: 1,
+            hash: None,
+            txid: false,
+            duplicate: true,
+        }
+    } else {
+        let right_be = reverse_hex_bytes(right_le)?;
+        MerklePathLeaf {
+            offset: 1,
+            hash: Some(right_be),
+            txid: false,
+            duplicate: false,
+        }
+    };
+    let mp = MerklePath::new(
+        1,
+        vec![vec![
+            MerklePathLeaf {
+                offset: 0,
+                hash: Some(left_be.clone()),
+                txid: true,
+                duplicate: false,
+            },
+            sibling,
+        ]],
+    )
+    .map_err(|e| format!("MerklePath::new failed: {e}"))?;
+
+    let root_be = mp
+        .compute_root(Some(&left_be))
+        .map_err(|e| format!("MerklePath::compute_root failed: {e}"))?;
+    let got = reverse_hex_bytes(&root_be)?;
     let want = string(&vector.expected, "parent_hex");
     ensure(got == want, || format!("expected parent {want}, got {got}"))
 }
@@ -268,55 +370,106 @@ fn dispatch_script_asm(vector: &Vector) -> Result<(), String> {
     })
 }
 
-fn compute_shift(value_hex: &str, shift: usize, left: bool) -> Result<String, String> {
-    let input = bytes(value_hex)?;
-    if input.is_empty() {
-        return Ok(String::new());
-    }
-    let mut value = input
-        .iter()
-        .fold(0u128, |acc, byte| (acc << 8) | u128::from(*byte));
-    if left {
-        value <<= shift;
-        let width = input.len() * 8;
-        let mask = if width == 128 {
-            u128::MAX
-        } else {
-            (1u128 << width) - 1
-        };
-        value &= mask;
+fn write_minimal_push(script: &mut Script, data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        script.write_op_code(Op::Op0);
+    } else if data.len() == 1 && (1..=16).contains(&data[0]) {
+        script.write_op_code(Op::from(0x50 + data[0]));
+    } else if data.len() == 1 && data[0] == 0x81 {
+        script.write_op_code(Op::Op1Negate);
     } else {
-        value >>= shift;
+        script.write_bin(data).map_err(|e| e.to_string())?;
     }
-    Ok(format!("{value:0width$x}", width = input.len() * 2))
+    Ok(())
 }
 
 fn dispatch_script_shift(vector: &Vector) -> Result<(), String> {
-    // Mirrors regressions.ts:303-371: the dispatcher computes fixed-width,
-    // big-endian shifts directly.
     let operation = string(&vector.input, "operation");
     if operation != "op_lshift" && operation != "op_rshift" {
         return Ok(());
     }
-    let got = compute_shift(
-        string(&vector.input, "value_hex"),
-        usize_value(&vector.input, "shift_bits"),
-        operation == "op_lshift",
-    )?;
-    let want = string(&vector.expected, "result_hex");
-    ensure(got == want, || {
-        format!("expected shift result {want}, got {got}")
+    let shift_op = if operation == "op_lshift" {
+        Op::OpLShift
+    } else {
+        Op::OpRShift
+    };
+    let value = bytes(string(&vector.input, "value_hex"))?;
+    let shift_bits = usize_value(&vector.input, "shift_bits");
+    let shift_num = BigNumber::from_number(shift_bits as i64).to_script_num();
+    let want_bytes = bytes(string(&vector.expected, "result_hex"))?;
+    let want_len = usize_value(&vector.expected, "result_length_bytes");
+    let want_len_num = BigNumber::from_number(want_len as i64).to_script_num();
+
+    // Build real unlocking script pushing (value, shift_bits) with minimal push opcodes
+    let mut unlock = Script::new();
+    write_minimal_push(&mut unlock, &value)?;
+    write_minimal_push(&mut unlock, &shift_num)?;
+
+    // Build locking script executing real OP_LSHIFT/OP_RSHIFT and asserting exact
+    // result length (via OP_SIZE + OP_EQUALVERIFY) and exact byte value (via OP_EQUAL).
+    let mut lock = Script::new();
+    lock.write_op_code(shift_op);
+    lock.write_op_code(Op::OpSize);
+    write_minimal_push(&mut lock, &want_len_num)?;
+    lock.write_op_code(Op::OpEqualVerify);
+    write_minimal_push(&mut lock, &want_bytes)?;
+    lock.write_op_code(Op::OpEqual);
+
+    let mut spend = Spend::new(SpendParams {
+        locking_script: LockingScript::from_script(lock),
+        unlocking_script: UnlockingScript::from_script(unlock.clone()),
+        source_txid: "00".repeat(32),
+        source_output_index: 0,
+        source_satoshis: 0,
+        transaction_version: 1,
+        transaction_lock_time: 0,
+        transaction_sequence: 0xffff_ffff,
+        other_inputs: Vec::new(),
+        other_outputs: Vec::new(),
+        input_index: 0,
+    });
+    let valid = spend.validate().map_err(|e| e.to_string())?;
+    ensure(valid, || {
+        format!(
+            "Spend::validate() failed for {operation}({:?}, {shift_bits}) expecting {} ({want_len} bytes)",
+            string(&vector.input, "value_hex"),
+            string(&vector.expected, "result_hex"),
+        )
     })?;
-    ensure(
-        got.len() / 2 == usize_value(&vector.expected, "result_length_bytes"),
-        || "shift result length mismatch".to_string(),
-    )
+
+    // Negative check: flip a bit in expected bytes and verify Spend::validate() rejects it.
+    if !want_bytes.is_empty() {
+        let mut wrong = want_bytes;
+        wrong[0] ^= 0x01;
+        let mut lock_wrong = Script::new();
+        lock_wrong.write_op_code(shift_op);
+        write_minimal_push(&mut lock_wrong, &wrong)?;
+        lock_wrong.write_op_code(Op::OpEqual);
+        let mut spend_wrong = Spend::new(SpendParams {
+            locking_script: LockingScript::from_script(lock_wrong),
+            unlocking_script: UnlockingScript::from_script(unlock),
+            source_txid: "00".repeat(32),
+            source_output_index: 0,
+            source_satoshis: 0,
+            transaction_version: 1,
+            transaction_lock_time: 0,
+            transaction_sequence: 0xffff_ffff,
+            other_inputs: Vec::new(),
+            other_outputs: Vec::new(),
+            input_index: 0,
+        });
+        let wrong_valid = spend_wrong.validate().map_err(|e| e.to_string())?;
+        ensure(!wrong_valid, || {
+            format!("Spend::validate() unexpectedly accepted bit-flipped result for {operation}")
+        })?;
+    }
+    Ok(())
 }
 
 fn dispatch_script_write_empty(vector: &Vector) -> Result<(), String> {
-    // Mirrors regressions.ts:374-399. `Script::from_chunks` expresses the same
-    // public OP_0 result because Rust has no mutating writeBin method.
-    let script = Script::from_chunks(vec![ScriptChunk::new_opcode(Op::Op0)]);
+    let data = bytes(string(&vector.input, "data_hex"))?;
+    let mut script = Script::new();
+    script.write_bin(&data).map_err(|e| e.to_string())?;
     match string(&vector.input, "operation") {
         "script_writeBin_toASM" => {
             let got = script.to_asm();
@@ -445,4 +598,56 @@ fn dispatch(category: &str, vector: &Vector) -> Result<(), String> {
 #[test]
 fn official_regression_conformance() {
     run_corpora(CORPORA, &[], KNOWN_DIVERGENCES, dispatch);
+}
+
+#[test]
+fn merkle_path_5_leaf_odd_node_full_tree_propagation() {
+    // Full 5-leaf tree from merkle-path-odd-node.json (go-sdk#298):
+    // leaf4 at offset 4 is duplicated at level 0 (offset 5 = duplicate),
+    // h45 at level 1 offset 2 is duplicated at level 1 (offset 3 = duplicate),
+    // and paired with h0123 at level 2 offset 0 to compute the exact root.
+    let leaf4_be =
+        reverse_hex_bytes("0000000000000000000000000000000000000000000000000000000000000005")
+            .unwrap();
+    let h0123_be =
+        reverse_hex_bytes("2c76ecc1f6a379b82aadc24b14cded50e6b59693b02cee76342c15cf0e31b700")
+            .unwrap();
+    let expected_root_le = "f0bf455a6a0785a84110fcd82c82a6b025acbd0098685789317f6cd6fdc03817";
+
+    let mp = MerklePath::new(
+        100,
+        vec![
+            vec![
+                MerklePathLeaf {
+                    offset: 4,
+                    hash: Some(leaf4_be.clone()),
+                    txid: true,
+                    duplicate: false,
+                },
+                MerklePathLeaf {
+                    offset: 5,
+                    hash: None,
+                    txid: false,
+                    duplicate: true,
+                },
+            ],
+            vec![MerklePathLeaf {
+                offset: 3,
+                hash: None,
+                txid: false,
+                duplicate: true,
+            }],
+            vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(h0123_be),
+                txid: false,
+                duplicate: false,
+            }],
+        ],
+    )
+    .expect("5-leaf odd-node MerklePath should be valid");
+
+    let root_be = mp.compute_root(Some(&leaf4_be)).unwrap();
+    let root_le = reverse_hex_bytes(&root_be).unwrap();
+    assert_eq!(root_le, expected_root_le);
 }

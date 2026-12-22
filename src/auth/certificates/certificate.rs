@@ -93,78 +93,11 @@ pub(crate) fn locale_compare_field_name(a: &str, b: &str) -> std::cmp::Ordering 
 // ---------------------------------------------------------------------------
 
 pub(crate) fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::new();
-    let chunks = data.chunks(3);
-    for chunk in chunks {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        result.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        result.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
+    crate::auth::utils::nonce::base64_encode(data)
 }
 
 pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>, AuthError> {
-    fn char_to_val(c: u8) -> Result<u8, AuthError> {
-        match c {
-            b'A'..=b'Z' => Ok(c - b'A'),
-            b'a'..=b'z' => Ok(c - b'a' + 26),
-            b'0'..=b'9' => Ok(c - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(AuthError::SerializationError(format!(
-                "invalid base64 character: {}",
-                c as char
-            ))),
-        }
-    }
-    let bytes = s.as_bytes();
-    let mut result = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'=' {
-            break;
-        }
-        let a = char_to_val(bytes[i])?;
-        let b = if i + 1 < bytes.len() && bytes[i + 1] != b'=' {
-            char_to_val(bytes[i + 1])?
-        } else {
-            0
-        };
-        let c = if i + 2 < bytes.len() && bytes[i + 2] != b'=' {
-            char_to_val(bytes[i + 2])?
-        } else {
-            0
-        };
-        let d = if i + 3 < bytes.len() && bytes[i + 3] != b'=' {
-            char_to_val(bytes[i + 3])?
-        } else {
-            0
-        };
-        let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
-        result.push(((triple >> 16) & 0xFF) as u8);
-        if i + 2 < bytes.len() && bytes[i + 2] != b'=' {
-            result.push(((triple >> 8) & 0xFF) as u8);
-        }
-        if i + 3 < bytes.len() && bytes[i + 3] != b'=' {
-            result.push((triple & 0xFF) as u8);
-        }
-        i += 4;
-    }
-    Ok(result)
+    crate::auth::utils::nonce::base64_decode_strict(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -199,11 +132,15 @@ impl AuthCertificate {
 
     /// Serialize the certificate to binary for signing/verification.
     ///
-    /// Follows the TS SDK Certificate.toBinary(false) format:
+    /// Follows the current TS SDK `Certificate.toBinary(false)` format:
     /// cert_type(32) + serial_number(32) + subject(33) + certifier(33)
     /// + revocation_outpoint(txid_32 + varint_output_index)
     /// + varint(num_fields) + for each field: varint(name_len) + name + varint(val_len) + val
-    fn to_binary_for_signing(cert: &Certificate) -> Vec<u8> {
+    ///
+    /// Bare-TXID outpoints (no `.vout` suffix, e.g. `'00'.repeat(32)`) default
+    /// `outputIndex` to `0` (emitting single byte `0x00`), matching TS SDK
+    /// `Certificate.ts:265-285` and Go SDK `certificate.go`.
+    fn to_binary_for_signing(cert: &Certificate) -> Result<Vec<u8>, AuthError> {
         let mut data = Vec::new();
 
         // cert_type: 32 bytes
@@ -221,39 +158,14 @@ impl AuthCertificate {
         data.extend_from_slice(&certifier_bytes);
 
         // revocation_outpoint: txid(32 bytes) + varint(output_index)
-        //
-        // TS parity (Certificate.toBinary):
-        //   const [txid, outputIndex] = revocationOutpoint.split('.')
-        //   writer.write(Utils.toArray(txid, 'hex'))
-        //   writer.writeVarIntNum(Number(outputIndex))
-        //
-        // Two subtleties are load-bearing and mirrored exactly here:
-        //  1. `split('.')` with destructuring takes the segment BEFORE the first
-        //     dot as txid and the segment between the first and second dot as
-        //     outputIndex (any trailing segments are ignored).
-        //  2. When there is NO dot (the default sentinel `'00'.repeat(32)`),
-        //     `outputIndex` is `undefined`, so `Number(undefined)` is `NaN`, and
-        //     `writeVarIntNum(NaN)` falls through every `<` comparison into the
-        //     64-bit branch, emitting `0xff` followed by 8 zero bytes (ToInt32(NaN)
-        //     == 0 for both the low and high words). This is verified against the
-        //     TS SDK: `'00'.repeat(32)` serializes to 32 zero bytes + `ff` + 8
-        //     zero bytes (41 bytes total), NOT 32 zero bytes + `00` (33 bytes).
-        if let Some(ref outpoint) = cert.revocation_outpoint {
-            let mut segments = outpoint.split('.');
-            let txid_hex = segments.next().unwrap_or("");
-            let output_index_segment = segments.next();
-
-            // Decode txid hex to bytes and write.
-            let txid_bytes = hex_decode(txid_hex);
-            data.extend_from_slice(&txid_bytes);
-
-            // Number(outputIndex): `undefined` (no dot) -> NaN.
-            let output_index = match output_index_segment {
-                None => f64::NAN,
-                Some(s) => js_number(s),
-            };
-            write_var_int_num_js(&mut data, output_index);
-        }
+        let outpoint = cert.revocation_outpoint.as_deref().ok_or_else(|| {
+            AuthError::CertificateValidation(
+                "certificate revocation_outpoint is required for signing/verification".to_string(),
+            )
+        })?;
+        let (txid_bytes, output_index) = parse_revocation_outpoint(outpoint)?;
+        data.extend_from_slice(&txid_bytes);
+        write_varint(&mut data, u64::from(output_index));
 
         // fields: sorted by name
         if let Some(ref fields) = cert.fields {
@@ -276,7 +188,7 @@ impl AuthCertificate {
             write_varint(&mut data, 0);
         }
 
-        data
+        Ok(data)
     }
 
     /// Sign the certificate using the certifier wallet.
@@ -313,7 +225,7 @@ impl AuthCertificate {
             .await?;
         cert.certifier = identity_result.public_key;
 
-        let preimage = Self::to_binary_for_signing(cert);
+        let preimage = Self::to_binary_for_signing(cert)?;
         let key_id = format!(
             "{} {}",
             base64_encode(&cert.cert_type.0),
@@ -361,7 +273,7 @@ impl AuthCertificate {
         cert: &Certificate,
         _wallet: &W,
     ) -> Result<bool, AuthError> {
-        let preimage = Self::to_binary_for_signing(cert);
+        let preimage = Self::to_binary_for_signing(cert)?;
         let signature = cert.signature.clone().unwrap_or_default();
         let key_id = format!(
             "{} {}",
@@ -525,7 +437,7 @@ impl AuthCertificate {
                 .await?;
 
             // Use the decrypted symmetric key to decrypt the field value
-            let sym_key = SymmetricKey::from_bytes(&decrypt_result.plaintext)?;
+            let sym_key = symmetric_key_from_legacy_bytes(&decrypt_result.plaintext)?;
             let encrypted_field_value = match encrypted_fields.get(field_name) {
                 Some(v) => base64_decode(v)?,
                 None => {
@@ -551,26 +463,89 @@ impl AuthCertificate {
 // Helper functions
 // ---------------------------------------------------------------------------
 
-/// Decode hex string to bytes.
-fn hex_decode(hex: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    let mut i = 0;
-    let hex_bytes = hex.as_bytes();
-    while i + 1 < hex_bytes.len() {
-        let hi = hex_nibble(hex_bytes[i]);
-        let lo = hex_nibble(hex_bytes[i + 1]);
-        bytes.push((hi << 4) | lo);
-        i += 2;
+/// Construct a [`SymmetricKey`] from decrypted field-revelation key bytes,
+/// left-padding legacy 1..=31-byte keys with leading zero bytes to match
+/// TS `new SymmetricKey(bytes)` / Go `SymmetricKey`.
+pub(crate) fn symmetric_key_from_legacy_bytes(bytes: &[u8]) -> Result<SymmetricKey, AuthError> {
+    if bytes.is_empty() || bytes.len() > 32 {
+        return Err(AuthError::CertificateValidation(format!(
+            "invalid symmetric key length: {} (expected 1..=32 bytes)",
+            bytes.len()
+        )));
     }
-    bytes
+    if bytes.len() == 32 {
+        return Ok(SymmetricKey::from_bytes(bytes)?);
+    }
+    let mut padded = [0u8; 32];
+    padded[32 - bytes.len()..].copy_from_slice(bytes);
+    Ok(SymmetricKey::from_bytes(&padded)?)
 }
 
-fn hex_nibble(c: u8) -> u8 {
+/// Strictly parse and validate a certificate `revocationOutpoint` (`<64-hex-txid>` or
+/// `<64-hex-txid>.<u32-vout>`), mirroring TS SDK `Certificate.ts:265-285`.
+///
+/// Bare TXIDs (no `.vout` suffix) default `outputIndex` to `0`.
+fn parse_revocation_outpoint(outpoint: &str) -> Result<([u8; 32], u32), AuthError> {
+    let mut segments = outpoint.split('.');
+    let txid_hex = segments.next().unwrap_or("");
+    let output_index_segment = segments.next();
+    if segments.next().is_some() {
+        return Err(AuthError::CertificateValidation(format!(
+            "invalid certificate revocation outpoint: {outpoint}"
+        )));
+    }
+
+    if txid_hex.len() != 64 {
+        return Err(AuthError::CertificateValidation(format!(
+            "invalid certificate revocation outpoint: {outpoint}"
+        )));
+    }
+    let mut txid = [0u8; 32];
+    let hex_bytes = txid_hex.as_bytes();
+    for i in 0..32 {
+        let hi = hex_nibble_strict(hex_bytes[2 * i]).ok_or_else(|| {
+            AuthError::CertificateValidation(format!(
+                "invalid certificate revocation outpoint: {outpoint}"
+            ))
+        })?;
+        let lo = hex_nibble_strict(hex_bytes[2 * i + 1]).ok_or_else(|| {
+            AuthError::CertificateValidation(format!(
+                "invalid certificate revocation outpoint: {outpoint}"
+            ))
+        })?;
+        txid[i] = (hi << 4) | lo;
+    }
+
+    let output_index = match output_index_segment {
+        None => 0u32,
+        Some(seg) => {
+            // Strict canonical non-negative decimal matching TS `/^(?:0|[1-9]\d*)$/`.
+            let valid_decimal = seg == "0"
+                || (!seg.is_empty()
+                    && matches!(seg.as_bytes()[0], b'1'..=b'9')
+                    && seg.bytes().all(|b| b.is_ascii_digit()));
+            if !valid_decimal {
+                return Err(AuthError::CertificateValidation(format!(
+                    "invalid certificate revocation outpoint: {outpoint}"
+                )));
+            }
+            seg.parse::<u32>().map_err(|_| {
+                AuthError::CertificateValidation(format!(
+                    "invalid certificate revocation outpoint: {outpoint}"
+                ))
+            })?
+        }
+    };
+
+    Ok((txid, output_index))
+}
+
+fn hex_nibble_strict(c: u8) -> Option<u8> {
     match c {
-        b'0'..=b'9' => c - b'0',
-        b'a'..=b'f' => c - b'a' + 10,
-        b'A'..=b'F' => c - b'A' + 10,
-        _ => 0,
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -588,55 +563,6 @@ fn write_varint(buf: &mut Vec<u8>, val: u64) {
         buf.push(0xff);
         buf.extend_from_slice(&val.to_le_bytes());
     }
-}
-
-/// Mirror of the TS SDK `Utils.Writer.varIntNum(n: number)` for the
-/// revocation-outpoint output index, which is a JS `number` (f64) — including
-/// the `NaN` case that arises from `Number(undefined)` when the outpoint has no
-/// `.vout` suffix (the default sentinel).
-///
-/// For all finite, non-negative integer values this is byte-for-byte identical
-/// to [`write_varint`]. The extra fidelity is the `NaN` path: because every
-/// `NaN < x` comparison in JS is `false`, `varIntNum(NaN)` falls into the 64-bit
-/// branch and, since `ToInt32(NaN) == 0`, emits `0xff` followed by 8 zero bytes.
-fn write_var_int_num_js(buf: &mut Vec<u8>, n: f64) {
-    if n < 0.0 {
-        // TS routes negatives through varIntBn(n) which adds 2^64. This is not a
-        // valid outpoint index; reproduce the wrap-around best-effort so we never
-        // silently diverge on the (unreachable-for-outpoints) negative path.
-        let wrapped = (n as i64) as u64;
-        buf.push(0xff);
-        buf.extend_from_slice(&wrapped.to_le_bytes());
-    } else if n < 253.0 {
-        buf.push(n as u8);
-    } else if n < 0x1_0000 as f64 {
-        buf.push(0xfd);
-        buf.extend_from_slice(&(n as u16).to_le_bytes());
-    } else if n < 0x1_0000_0000u64 as f64 {
-        buf.push(0xfe);
-        buf.extend_from_slice(&(n as u32).to_le_bytes());
-    } else {
-        // >= 2^32 OR NaN (all `<` comparisons above are false for NaN).
-        // Rust's `NaN as u64` saturates to 0, matching JS `ToInt32(NaN) == 0`
-        // for both the low and high 32-bit words.
-        let v = n as u64;
-        let low = (v & 0xffff_ffff) as u32;
-        let high = ((v >> 32) & 0xffff_ffff) as u32;
-        buf.push(0xff);
-        buf.extend_from_slice(&low.to_le_bytes());
-        buf.extend_from_slice(&high.to_le_bytes());
-    }
-}
-
-/// Mirror of JS `Number(s)` for the outpoint output-index segment, restricted to
-/// the inputs that occur in practice: a decimal integer string, an empty/blank
-/// string (JS `Number('') === 0`), or a non-numeric string (JS -> `NaN`).
-fn js_number(s: &str) -> f64 {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return 0.0;
-    }
-    trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 // ---------------------------------------------------------------------------
@@ -711,20 +637,14 @@ mod tests {
         f
     }
 
-    /// Golden vector cross-checked against the TS SDK `@bsv/sdk`
-    /// `Certificate.toBinary(false)`. The default revocation-outpoint sentinel
-    /// (`'00'.repeat(32)`, no `.vout`) MUST serialize as 32 zero bytes followed by
-    /// `ff` + 8 zero bytes (the `writeVarIntNum(Number(undefined)) == varIntNum(NaN)`
-    /// path), NOT 32 zero bytes + `00`.
-    ///
-    /// Provenance (Node, @bsv/sdk):
-    ///   subject   = new PrivateKey(1).toPublicKey() = 0279be66...f81798
-    ///   certifier = new PrivateKey(2).toPublicKey() = 02c6047f...709ee5
-    ///   type      = base64([1;32]), serial = base64([2;32])
-    ///   revocationOutpoint = '00'.repeat(32), fields = { b: 'two', a: 'one' }
+    /// Golden vector cross-checked against current TS SDK `@bsv/sdk`
+    /// `Certificate.toBinary(false)` (`Certificate.ts:265-285`) and Go SDK.
+    /// The default revocation-outpoint sentinel (`'00'.repeat(32)`, no `.vout`)
+    /// defaults `outputIndex` to `0` and MUST serialize as 32 zero bytes + `00`
+    /// (33 bytes total), identical to `'00'.repeat(32) + '.0'`.
     #[test]
     fn to_binary_for_signing_default_sentinel_matches_ts_golden() {
-        const GOLDEN_DEFAULT: &str = "010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202020279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179802c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee50000000000000000000000000000000000000000000000000000000000000000ff0000000000000000020161036f6e6501620374776f";
+        const GOLDEN_DEFAULT: &str = "010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202020279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179802c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5000000000000000000000000000000000000000000000000000000000000000000020161036f6e6501620374776f";
 
         let cert = Certificate {
             cert_type: CertificateType([1u8; 32]),
@@ -737,16 +657,15 @@ mod tests {
             signature: None,
         };
 
-        let bin = AuthCertificate::to_binary_for_signing(&cert);
+        let bin = AuthCertificate::to_binary_for_signing(&cert).unwrap();
         assert_eq!(hex_encode(&bin), GOLDEN_DEFAULT);
 
-        // Explicitly pin the revocation portion: 32 zero bytes + NaN-varint.
-        assert!(
-            hex_encode(&bin).contains(
-                "0000000000000000000000000000000000000000000000000000000000000000ff0000000000000000"
-            ),
-            "default sentinel must serialize the NaN varint (0xff + 8 zero bytes)"
-        );
+        let dotted_zero = Certificate {
+            revocation_outpoint: Some(format!("{}.0", "00".repeat(32))),
+            ..cert
+        };
+        let bin_dotted_zero = AuthCertificate::to_binary_for_signing(&dotted_zero).unwrap();
+        assert_eq!(bin, bin_dotted_zero);
     }
 
     /// Golden vector for a normal dotted outpoint (`<txid>.1`) — regression guard
@@ -768,28 +687,26 @@ mod tests {
             signature: None,
         };
 
-        let bin = AuthCertificate::to_binary_for_signing(&cert);
+        let bin = AuthCertificate::to_binary_for_signing(&cert).unwrap();
         assert_eq!(hex_encode(&bin), GOLDEN_DOTTED);
     }
 
-    /// `write_var_int_num_js` unit checks: NaN (no dot) and small integers.
     #[test]
-    fn write_var_int_num_js_nan_and_small_ints() {
-        let mut nan_buf = Vec::new();
-        write_var_int_num_js(&mut nan_buf, f64::NAN);
-        assert_eq!(nan_buf, vec![0xff, 0, 0, 0, 0, 0, 0, 0, 0]);
-
-        let mut zero_buf = Vec::new();
-        write_var_int_num_js(&mut zero_buf, 0.0);
-        assert_eq!(zero_buf, vec![0x00]);
-
-        let mut one_buf = Vec::new();
-        write_var_int_num_js(&mut one_buf, 1.0);
-        assert_eq!(one_buf, vec![0x01]);
-
-        // 253 crosses into the 0xfd branch (little-endian u16).
-        let mut wide_buf = Vec::new();
-        write_var_int_num_js(&mut wide_buf, 253.0);
-        assert_eq!(wide_buf, vec![0xfd, 0xfd, 0x00]);
+    fn parse_revocation_outpoint_validates_strictly() {
+        let txid = "aa".repeat(32);
+        assert_eq!(parse_revocation_outpoint(&txid).unwrap().1, 0);
+        assert_eq!(
+            parse_revocation_outpoint(&format!("{txid}.0")).unwrap().1,
+            0
+        );
+        assert_eq!(
+            parse_revocation_outpoint(&format!("{txid}.42")).unwrap().1,
+            42
+        );
+        assert!(parse_revocation_outpoint(&format!("{txid}.01")).is_err());
+        assert!(parse_revocation_outpoint(&format!("{txid}.1.2")).is_err());
+        assert!(parse_revocation_outpoint(&format!("{txid}.abc")).is_err());
+        assert!(parse_revocation_outpoint("short.0").is_err());
+        assert!(parse_revocation_outpoint(&format!("{txid}.4294967296")).is_err());
     }
 }

@@ -81,9 +81,9 @@ impl Signature {
         pos += 1;
 
         let r_len = Self::read_der_length(data, &mut pos)?;
-        if pos + r_len > data.len() {
+        if r_len == 0 || pos + r_len > data.len() {
             return Err(PrimitivesError::InvalidSignature(
-                "DER signature truncated at r".to_string(),
+                "DER signature invalid or truncated r".to_string(),
             ));
         }
         let mut r_bytes = &data[pos..pos + r_len];
@@ -98,29 +98,41 @@ impl Signature {
         pos += 1;
 
         let s_len = Self::read_der_length(data, &mut pos)?;
-        if data.len() != s_len + pos {
+        if s_len == 0 || data.len() != s_len + pos {
             return Err(PrimitivesError::InvalidSignature(
-                "DER signature has trailing data".to_string(),
+                "DER signature invalid s length or trailing data".to_string(),
             ));
         }
         let mut s_bytes = &data[pos..pos + s_len];
 
+        // Reject negative ASN.1 integers (high bit set without leading 0x00)
+        if (r_bytes[0] & 0x80) != 0 {
+            return Err(PrimitivesError::InvalidSignature(
+                "invalid R-value in DER: negative integer".to_string(),
+            ));
+        }
+        if (s_bytes[0] & 0x80) != 0 {
+            return Err(PrimitivesError::InvalidSignature(
+                "invalid S-value in DER: negative integer".to_string(),
+            ));
+        }
+
         // Strip leading zero padding (used for positive integer encoding)
-        if !r_bytes.is_empty() && r_bytes[0] == 0 {
+        if r_bytes[0] == 0 {
             if r_bytes.len() > 1 && (r_bytes[1] & 0x80) != 0 {
                 r_bytes = &r_bytes[1..];
-            } else if r_bytes.len() > 1 {
+            } else {
                 return Err(PrimitivesError::InvalidSignature(
-                    "invalid R-value in DER: unnecessary leading zero".to_string(),
+                    "invalid R-value in DER: zero or unnecessary leading zero".to_string(),
                 ));
             }
         }
-        if !s_bytes.is_empty() && s_bytes[0] == 0 {
+        if s_bytes[0] == 0 {
             if s_bytes.len() > 1 && (s_bytes[1] & 0x80) != 0 {
                 s_bytes = &s_bytes[1..];
-            } else if s_bytes.len() > 1 {
+            } else {
                 return Err(PrimitivesError::InvalidSignature(
-                    "invalid S-value in DER: unnecessary leading zero".to_string(),
+                    "invalid S-value in DER: zero or unnecessary leading zero".to_string(),
                 ));
             }
         }
@@ -128,12 +140,24 @@ impl Signature {
         let r = BigNumber::from_bytes(r_bytes, Endian::Big);
         let s = BigNumber::from_bytes(s_bytes, Endian::Big);
 
+        let curve = Curve::secp256k1();
+        if r.is_zero() || r.cmp(&curve.n) >= 0 {
+            return Err(PrimitivesError::InvalidSignature(
+                "invalid R-value in DER: out of curve order range".to_string(),
+            ));
+        }
+        if s.is_zero() || s.cmp(&curve.n) >= 0 {
+            return Err(PrimitivesError::InvalidSignature(
+                "invalid S-value in DER: out of curve order range".to_string(),
+            ));
+        }
+
         Ok(Signature { r, s })
     }
 
     /// Parse a signature from a hex-encoded DER string.
     pub fn from_hex(hex: &str) -> Result<Self, PrimitivesError> {
-        let bytes = hex_to_bytes(hex)?;
+        let bytes = crate::primitives::utils::from_hex(hex)?;
         Self::from_der(&bytes)
     }
 
@@ -144,9 +168,12 @@ impl Signature {
         let r_bytes = self.canonicalize_int(&self.r);
         let s_bytes = self.canonicalize_int(&self.s);
 
-        let inner_len = 2 + r_bytes.len() + 2 + s_bytes.len();
+        let r_len_bytes = Self::der_length_byte_count(r_bytes.len());
+        let s_len_bytes = Self::der_length_byte_count(s_bytes.len());
+        let inner_len = 1 + r_len_bytes + r_bytes.len() + 1 + s_len_bytes + s_bytes.len();
+        let outer_len_bytes = Self::der_length_byte_count(inner_len);
 
-        let mut result = Vec::with_capacity(inner_len + 2);
+        let mut result = Vec::with_capacity(1 + outer_len_bytes + inner_len);
         result.push(0x30);
         Self::write_der_length(&mut result, inner_len);
         result.push(0x02);
@@ -210,10 +237,26 @@ impl Signature {
         Ok(initial as usize)
     }
 
-    /// Write a DER length byte.
+    fn der_length_byte_count(len: usize) -> usize {
+        if len < 0x80 {
+            1
+        } else {
+            let bytes = (usize::BITS as usize - len.leading_zeros() as usize).div_ceil(8);
+            1 + bytes
+        }
+    }
+
+    /// Write an ASN.1 DER length without panicking on oversized values.
     fn write_der_length(buf: &mut Vec<u8>, len: usize) {
-        assert!(len < 0x80, "DER length must be < 0x80");
-        buf.push(len as u8);
+        if len < 0x80 {
+            buf.push(len as u8);
+        } else {
+            let be = len.to_be_bytes();
+            let first = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+            let slice = &be[first..];
+            buf.push(0x80 | (slice.len() as u8));
+            buf.extend_from_slice(slice);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -247,22 +290,34 @@ impl Signature {
     // Low-S normalization
     // -----------------------------------------------------------------------
 
-    /// Check if this signature has a low S value (S <= N/2).
+    /// Check if this signature has a low S value (0 < S <= N/2).
     ///
     /// Bitcoin requires low-S for transaction malleability prevention.
     pub fn has_low_s(&self) -> bool {
         let curve = Curve::secp256k1();
-        self.s.cmp(&curve.half_n) <= 0
+        !self.s.is_neg() && !self.s.is_zero() && self.s.cmp(&curve.half_n) <= 0
     }
 
     /// Return a signature with low-S normalization.
-    /// If S > N/2, replace S with N - S.
+    /// If N/2 < S < N, replace S with N - S.
+    /// If S >= N or S <= 0, reduces S mod N first to avoid underflow.
     pub fn to_low_s(&self) -> Signature {
         if self.has_low_s() {
             return self.clone();
         }
         let curve = Curve::secp256k1();
-        let new_s = curve.n.sub(&self.s);
+        let s_mod = if self.s.is_neg() || self.s.cmp(&curve.n) >= 0 {
+            self.s.umod(&curve.n).unwrap_or_else(|_| BigNumber::zero())
+        } else {
+            self.s.clone()
+        };
+        if s_mod.is_zero() || s_mod.cmp(&curve.half_n) <= 0 {
+            return Signature {
+                r: self.r.clone(),
+                s: s_mod,
+            };
+        }
+        let new_s = curve.n.sub(&s_mod);
         Signature {
             r: self.r.clone(),
             s: new_s,
@@ -410,23 +465,13 @@ impl Signature {
 // Hex helpers
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, PrimitivesError> {
-    if hex.len() & 1 != 0 {
-        return Err(PrimitivesError::InvalidHex(
-            "odd-length hex string".to_string(),
-        ));
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        let byte = u8::from_str_radix(&hex[i..i + 2], 16)
-            .map_err(|e| PrimitivesError::InvalidHex(e.to_string()))?;
-        bytes.push(byte);
-    }
-    Ok(bytes)
+    crate::primitives::utils::from_hex(hex)
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 // ---------------------------------------------------------------------------

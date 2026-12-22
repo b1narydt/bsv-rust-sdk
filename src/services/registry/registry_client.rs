@@ -4,13 +4,18 @@
 //! basket, protocol, and certificate definitions via PushDrop tokens
 //! broadcast to overlay topics.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::types::{
     definition_type_to_basket, definition_type_to_protocol, definition_type_to_service,
-    definition_type_to_topic, DefinitionData, DefinitionType, RegistryClientOptions,
-    RegistryRecord, TokenData, REGISTRANT_TOKEN_AMOUNT,
+    definition_type_to_topic, BasketDefinitionData, CertificateDefinitionData,
+    CertificateFieldDescriptor, DefinitionData, DefinitionType, ProtocolDefinitionData,
+    RegistryClientOptions, RegistryRecord, TokenData, REGISTRANT_KEY_ID, REGISTRANT_TOKEN_AMOUNT,
 };
+use crate::script::locking_script::LockingScript;
+use crate::script::templates::push_drop::{self, LockPosition, PushDrop};
+use crate::script::templates::ScriptTemplateUnlock;
 use crate::services::overlay_tools::lookup_resolver::LookupResolver;
 use crate::services::overlay_tools::topic_broadcaster::TopicBroadcaster;
 use crate::services::overlay_tools::types::{
@@ -18,13 +23,51 @@ use crate::services::overlay_tools::types::{
     TopicBroadcasterConfig,
 };
 use crate::services::ServicesError;
+use crate::transaction::beef::Beef;
 use crate::transaction::broadcaster::BroadcastResponse;
 use crate::wallet::interfaces::{
-    CreateActionArgs, CreateActionInput, CreateActionOutput, GetPublicKeyArgs, ListOutputsArgs,
-    OutputInclude,
+    AbortActionArgs, CreateActionArgs, CreateActionInput, CreateActionOptions, CreateActionOutput,
+    GetPublicKeyArgs, ListOutputsArgs, OutputInclude, SignActionArgs, SignActionSpend,
 };
-use crate::wallet::types::{BooleanDefaultFalse, BooleanDefaultTrue};
+use crate::wallet::types::{
+    BooleanDefaultFalse, BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol,
+};
 use crate::wallet::WalletInterface;
+
+fn tx_input_outpoint(
+    input: &crate::transaction::TransactionInput,
+) -> Result<String, ServicesError> {
+    let txid = if let Some(ref s) = input.source_txid {
+        s.to_ascii_lowercase()
+    } else if let Some(ref src_tx) = input.source_transaction {
+        src_tx
+            .id()
+            .map_err(|e| ServicesError::Registry(format!("Failed to compute input txid: {e}")))?
+            .to_ascii_lowercase()
+    } else {
+        return Err(ServicesError::Registry(
+            "Signable registry transaction input is missing source txid".to_string(),
+        ));
+    };
+    Ok(format!("{txid}.{}", input.source_output_index))
+}
+
+fn hex_decode(hex: &str) -> Result<Vec<u8>, ServicesError> {
+    if !hex.len().is_multiple_of(2) {
+        return Err(ServicesError::Registry(
+            "Invalid hex string length".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair)
+            .map_err(|_| ServicesError::Registry("Invalid UTF-8 in hex".to_string()))?;
+        let byte = u8::from_str_radix(s, 16)
+            .map_err(|_| ServicesError::Registry("Invalid hex character".to_string()))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
 
 /// RegistryClient manages on-chain registry definitions for three types:
 /// basket, protocol, and certificate.
@@ -37,7 +80,6 @@ pub struct RegistryClient<W: WalletInterface + ?Sized> {
     /// Lookup resolver for querying the overlay.
     resolver: LookupResolver,
     /// Configuration options.
-    #[allow(dead_code)]
     options: RegistryClientOptions,
     /// Cached identity key.
     cached_identity_key: Option<String>,
@@ -45,6 +87,8 @@ pub struct RegistryClient<W: WalletInterface + ?Sized> {
     cached_network: Option<String>,
     /// Optional originator domain name.
     originator: Option<String>,
+    /// Optional custom TopicBroadcaster override (e.g. with a mock facilitator in tests).
+    broadcaster: Option<TopicBroadcaster>,
 }
 
 impl<W: WalletInterface + ?Sized> RegistryClient<W> {
@@ -63,6 +107,20 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
             cached_identity_key: None,
             cached_network: None,
             originator,
+            broadcaster: None,
+        }
+    }
+
+    /// Attach a custom [`TopicBroadcaster`] for overlay registration broadcasts.
+    pub fn with_broadcaster(mut self, broadcaster: TopicBroadcaster) -> Self {
+        self.broadcaster = Some(broadcaster);
+        self
+    }
+
+    fn anyone_counterparty() -> Counterparty {
+        Counterparty {
+            counterparty_type: CounterpartyType::Anyone,
+            public_key: None,
         }
     }
 
@@ -108,6 +166,201 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
         Ok(net)
     }
 
+    async fn broadcast_to_topic(
+        &mut self,
+        topic: String,
+        tx_bytes: Vec<u8>,
+    ) -> Result<BroadcastResponse, ServicesError> {
+        let result = if let Some(ref broadcaster) = self.broadcaster {
+            broadcaster.broadcast_beef(tx_bytes).await
+        } else {
+            let network = self.get_network().await?;
+            let overlay_network = match network.as_str() {
+                "testnet" => OverlayNetwork::Testnet,
+                "teratestnet" => OverlayNetwork::TeraTestnet,
+                "local" => OverlayNetwork::Local,
+                _ => OverlayNetwork::Mainnet,
+            };
+            let resolver = LookupResolver::new(LookupResolverConfig {
+                network: overlay_network.clone(),
+                ..Default::default()
+            });
+            let broadcaster = TopicBroadcaster::new(
+                vec![topic],
+                TopicBroadcasterConfig {
+                    network: overlay_network,
+                    ..Default::default()
+                },
+                resolver,
+            )
+            .map_err(|e| ServicesError::Registry(format!("Failed to create broadcaster: {}", e)))?;
+            broadcaster.broadcast_beef(tx_bytes).await
+        };
+
+        result.map_err(|failure| {
+            ServicesError::Overlay(format!(
+                "Registry overlay broadcast failed ({}): {}",
+                failure.code, failure.description
+            ))
+        })
+    }
+
+    /// Resolve the source output's locking script and satoshis from `TokenData`.
+    fn resolve_source_output(token: &TokenData) -> Result<(LockingScript, u64), ServicesError> {
+        if !token.beef.is_empty() {
+            let beef = Beef::from_binary_strict(&token.beef).map_err(|e| {
+                ServicesError::Registry(format!("Registry record has invalid BEEF: {e}"))
+            })?;
+            let tx = beef
+                .find_txid(&token.txid)
+                .and_then(|btx| btx.tx.as_ref())
+                .cloned()
+                .or_else(|| beef.into_transaction().ok())
+                .ok_or_else(|| {
+                    ServicesError::Registry(format!(
+                        "Registry record BEEF missing transaction {}",
+                        token.txid
+                    ))
+                })?;
+            let out = tx.outputs.get(token.output_index as usize).ok_or_else(|| {
+                ServicesError::Registry(format!(
+                    "Registry record output index {} out of bounds",
+                    token.output_index
+                ))
+            })?;
+            let satoshis = out.satoshis.unwrap_or(token.satoshis);
+            if !token.locking_script.is_empty()
+                && !out
+                    .locking_script
+                    .to_hex()
+                    .eq_ignore_ascii_case(&token.locking_script)
+            {
+                return Err(ServicesError::Registry(
+                    "Registry record lockingScript does not match BEEF source output".to_string(),
+                ));
+            }
+            return Ok((out.locking_script.clone(), satoshis));
+        }
+
+        if !token.locking_script.is_empty() {
+            let script_bytes = hex_decode(&token.locking_script)?;
+            return Ok((LockingScript::from_binary(&script_bytes), token.satoshis));
+        }
+
+        Err(ServicesError::Registry(
+            "Registry record has neither BEEF nor lockingScript".to_string(),
+        ))
+    }
+
+    /// Complete a registry create_action, signing a PushDrop input if present,
+    /// and return the final AtomicBEEF/BEEF tx bytes.
+    async fn complete_registry_action(
+        &self,
+        protocol: &Protocol,
+        create_result: crate::wallet::interfaces::CreateActionResult,
+        spend_target: Option<(&str, u64, &LockingScript)>,
+    ) -> Result<Vec<u8>, ServicesError> {
+        if let Some(signable) = create_result.signable_transaction {
+            let reference = signable.reference.clone();
+            let sign_outcome: Result<HashMap<u32, SignActionSpend>, ServicesError> = async {
+                let mut spends = HashMap::new();
+                if let Some((expected_outpoint, source_satoshis, source_script)) = spend_target {
+                    let beef = Beef::from_binary_strict(&signable.tx).map_err(|e| {
+                        ServicesError::Registry(format!("Invalid signable registry BEEF: {e}"))
+                    })?;
+                    let tx = beef.into_transaction().map_err(|e| {
+                        ServicesError::Registry(format!(
+                            "Failed to extract signable registry transaction: {e}"
+                        ))
+                    })?;
+
+                    let expected_norm = expected_outpoint.to_ascii_lowercase();
+                    let pushdrop = PushDrop::new(self.wallet.as_ref(), self.originator.clone());
+                    let scope = PushDrop::<W>::default_sighash_type() as u32;
+
+                    for (idx, input) in tx.inputs.iter().enumerate() {
+                        if tx_input_outpoint(input)? == expected_norm {
+                            let preimage = tx
+                                .sighash_preimage(idx, scope, source_satoshis, source_script)
+                                .map_err(|e| {
+                                    ServicesError::Registry(format!(
+                                        "Failed to compute registry sighash preimage: {e}"
+                                    ))
+                                })?;
+                            let unlocking_script = pushdrop
+                                .unlock(
+                                    protocol.clone(),
+                                    REGISTRANT_KEY_ID,
+                                    Self::anyone_counterparty(),
+                                )
+                                .sign(&preimage)
+                                .await
+                                .map_err(|e| {
+                                    ServicesError::Registry(format!(
+                                        "Failed to sign registry PushDrop input: {e}"
+                                    ))
+                                })?;
+                            spends.insert(
+                                idx as u32,
+                                SignActionSpend {
+                                    unlocking_script: unlocking_script.to_binary(),
+                                    sequence_number: None,
+                                },
+                            );
+                        }
+                    }
+
+                    if spends.len() != 1 {
+                        return Err(ServicesError::Registry(
+                            "Signable registry transaction did not spend the exact registry outpoint once"
+                                .to_string(),
+                        ));
+                    }
+                }
+                Ok(spends)
+            }
+            .await;
+
+            let spends = match sign_outcome {
+                Ok(spends) => spends,
+                Err(err) => {
+                    let _ = self
+                        .wallet
+                        .abort_action(AbortActionArgs { reference }, self.originator.as_deref())
+                        .await;
+                    return Err(err);
+                }
+            };
+
+            let signed = self
+                .wallet
+                .sign_action(
+                    SignActionArgs {
+                        reference,
+                        spends,
+                        options: None,
+                    },
+                    self.originator.as_deref(),
+                )
+                .await
+                .map_err(|e| {
+                    ServicesError::Registry(format!("Failed to sign registry action: {e}"))
+                })?;
+
+            return signed.tx.ok_or_else(|| {
+                ServicesError::Registry(
+                    "Wallet sign_action did not return registry transaction bytes".to_string(),
+                )
+            });
+        }
+
+        create_result.tx.ok_or_else(|| {
+            ServicesError::Registry(
+                "Wallet create_action returned neither tx nor signable_transaction".to_string(),
+            )
+        })
+    }
+
     /// Register a new on-chain definition.
     ///
     /// Creates a PushDrop token encoding the definition data, creates a
@@ -120,40 +373,53 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
         let def_type = data.definition_type();
         let basket_name = definition_type_to_basket(&def_type).to_string();
         let topic = definition_type_to_topic(&def_type).to_string();
+        let protocol = definition_type_to_protocol(&def_type);
 
-        // Build PushDrop fields from definition data.
+        // Build PushDrop locking script with definition fields + operator identity key.
         let fields = self.build_push_drop_fields(data, &identity_key);
-        let _protocol = definition_type_to_protocol(&def_type);
+        let locking_script = PushDrop::new(self.wallet.as_ref(), self.originator.clone())
+            .lock(
+                fields,
+                protocol.clone(),
+                REGISTRANT_KEY_ID,
+                Self::anyone_counterparty(),
+                true,
+                true,
+                LockPosition::Before,
+            )
+            .await
+            .map_err(|e| {
+                ServicesError::Registry(format!("Failed to lock registry PushDrop token: {e}"))
+            })?;
 
-        // Encode fields as a JSON payload for the locking script.
-        // In a full implementation, this would use PushDrop.lock() to create
-        // the actual locking script. Here we serialize the fields for the
-        // createAction output.
-        let fields_json =
-            serde_json::to_vec(&fields).map_err(|e| ServicesError::Serialization(e.to_string()))?;
-
-        let _create_result = self
+        let create_result = self
             .wallet
             .create_action(
                 CreateActionArgs {
                     description: format!("Register a new {} item", def_type_str(&def_type)),
                     input_beef: None,
-                    inputs: Some(vec![]),
+                    inputs: None,
                     outputs: Some(vec![CreateActionOutput {
                         satoshis: REGISTRANT_TOKEN_AMOUNT,
-                        locking_script: Some(fields_json),
+                        locking_script: Some(locking_script.to_binary()),
                         output_description: format!(
                             "New {} registration token",
                             def_type_str(&def_type)
                         ),
                         basket: Some(basket_name),
-                        tags: Some(vec![]),
+                        tags: None,
                         custom_instructions: None,
                     }]),
                     lock_time: None,
                     version: None,
-                    labels: Some(vec![]),
-                    options: None,
+                    labels: None,
+                    options: Some(CreateActionOptions {
+                        accept_delayed_broadcast: BooleanDefaultTrue(Some(
+                            self.options.accept_delayed_broadcast,
+                        )),
+                        randomize_outputs: BooleanDefaultTrue(Some(false)),
+                        ..Default::default()
+                    }),
                     reference: None,
                 },
                 self.originator.as_deref(),
@@ -161,36 +427,11 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
             .await
             .map_err(|e| ServicesError::Registry(format!("Failed to create action: {}", e)))?;
 
-        // Build and broadcast via TopicBroadcaster.
-        let network = self.get_network().await?;
-        let overlay_network = match network.as_str() {
-            "testnet" => OverlayNetwork::Testnet,
-            _ => OverlayNetwork::Mainnet,
-        };
+        let tx_bytes = self
+            .complete_registry_action(&protocol, create_result, None)
+            .await?;
 
-        let resolver = LookupResolver::new(LookupResolverConfig {
-            network: overlay_network.clone(),
-            ..Default::default()
-        });
-        let broadcaster = TopicBroadcaster::new(
-            vec![topic],
-            TopicBroadcasterConfig {
-                network: overlay_network,
-                ..Default::default()
-            },
-            resolver,
-        )
-        .map_err(|e| ServicesError::Registry(format!("Failed to create broadcaster: {}", e)))?;
-
-        // In a full implementation, we would broadcast the actual transaction.
-        // For now, return a placeholder success response.
-        let _ = broadcaster;
-        Ok(BroadcastResponse {
-            status: "success".to_string(),
-            txid: "pending".to_string(),
-            message: format!("Registered {} definition", def_type_str(&def_type)),
-            ..Default::default()
-        })
+        self.broadcast_to_topic(topic, tx_bytes).await
     }
 
     /// Resolve registry definitions of a given type using overlay lookup.
@@ -255,28 +496,46 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
             .await
             .map_err(|e| ServicesError::Registry(format!("Failed to list outputs: {}", e)))?;
 
+        let parsed_beef = result
+            .beef
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .and_then(|b| Beef::from_binary_strict(b).ok());
+
         let mut records = Vec::new();
         for output in &result.outputs {
             if !output.spendable {
                 continue;
             }
 
-            let parts: Vec<&str> = output.outpoint.split('.').collect();
-            if parts.len() != 2 {
+            let Some((txid_raw, vout_str)) = output.outpoint.split_once('.') else {
                 continue;
-            }
-            let txid = parts[0].to_string();
-            let output_index = parts[1].parse::<u32>().unwrap_or(0);
+            };
+            let Ok(output_index) = vout_str.parse::<u32>() else {
+                continue;
+            };
+            let txid = txid_raw.to_ascii_lowercase();
 
-            if let Some(ref locking_script) = output.locking_script {
-                if let Ok(def) = self.parse_locking_script_bytes(definition_type, locking_script) {
+            // Resolve locking script from BEEF (preferred for EntireTransactions) or listed locking_script.
+            let script_bytes_opt: Option<Vec<u8>> = if let Some(ref beef) = parsed_beef {
+                beef.find_txid(&txid)
+                    .and_then(|btx| btx.tx.as_ref())
+                    .and_then(|tx| tx.outputs.get(output_index as usize))
+                    .map(|out| out.locking_script.to_binary())
+                    .or_else(|| output.locking_script.clone())
+            } else {
+                output.locking_script.clone()
+            };
+
+            if let Some(script_bytes) = script_bytes_opt {
+                if let Ok(def) = self.parse_locking_script_bytes(definition_type, &script_bytes) {
                     records.push(RegistryRecord {
                         data: def,
                         token: Some(TokenData {
                             txid,
                             output_index,
                             satoshis: output.satoshis,
-                            locking_script: hex_encode(locking_script),
+                            locking_script: hex_encode(&script_bytes),
                             beef: result.beef.clone().unwrap_or_default(),
                         }),
                     });
@@ -317,17 +576,31 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
             }
         }
 
+        let (source_script, source_satoshis) = Self::resolve_source_output(token)?;
         let basket_name = definition_type_to_basket(&def_type).to_string();
         let topic = definition_type_to_topic(&def_type).to_string();
+        let protocol = definition_type_to_protocol(&def_type);
 
-        // Build new PushDrop fields.
+        // Build new PushDrop locking script with updated definition data.
         let new_fields = self.build_push_drop_fields(updated_data, &identity_key);
-        let new_fields_json = serde_json::to_vec(&new_fields)
-            .map_err(|e| ServicesError::Serialization(e.to_string()))?;
+        let new_locking_script = PushDrop::new(self.wallet.as_ref(), self.originator.clone())
+            .lock(
+                new_fields,
+                protocol.clone(),
+                REGISTRANT_KEY_ID,
+                Self::anyone_counterparty(),
+                true,
+                true,
+                LockPosition::Before,
+            )
+            .await
+            .map_err(|e| {
+                ServicesError::Registry(format!("Failed to lock updated registry token: {e}"))
+            })?;
 
         let outpoint = format!("{}.{}", token.txid, token.output_index);
 
-        let _create_result = self
+        let create_result = self
             .wallet
             .create_action(
                 CreateActionArgs {
@@ -338,7 +611,7 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
                     ),
                     input_beef: Some(token.beef.clone()),
                     inputs: Some(vec![CreateActionInput {
-                        outpoint,
+                        outpoint: outpoint.clone(),
                         unlocking_script_length: Some(74),
                         input_description: format!("Updating {} token", def_type_str(&def_type)),
                         sequence_number: None,
@@ -346,19 +619,25 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
                     }]),
                     outputs: Some(vec![CreateActionOutput {
                         satoshis: REGISTRANT_TOKEN_AMOUNT,
-                        locking_script: Some(new_fields_json),
+                        locking_script: Some(new_locking_script.to_binary()),
                         output_description: format!(
                             "Updated {} registration token",
                             def_type_str(&def_type)
                         ),
                         basket: Some(basket_name),
-                        tags: Some(vec![]),
+                        tags: None,
                         custom_instructions: None,
                     }]),
                     lock_time: None,
                     version: None,
-                    labels: Some(vec![]),
-                    options: None,
+                    labels: None,
+                    options: Some(CreateActionOptions {
+                        accept_delayed_broadcast: BooleanDefaultTrue(Some(
+                            self.options.accept_delayed_broadcast,
+                        )),
+                        randomize_outputs: BooleanDefaultTrue(Some(false)),
+                        ..Default::default()
+                    }),
                     reference: None,
                 },
                 self.originator.as_deref(),
@@ -366,16 +645,15 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
             .await
             .map_err(|e| ServicesError::Registry(format!("Failed to create action: {}", e)))?;
 
-        // In a full implementation, sign the transaction and broadcast.
-        let network = self.get_network().await?;
-        let _ = (topic, network);
+        let tx_bytes = self
+            .complete_registry_action(
+                &protocol,
+                create_result,
+                Some((&outpoint, source_satoshis, &source_script)),
+            )
+            .await?;
 
-        Ok(BroadcastResponse {
-            status: "success".to_string(),
-            txid: "pending".to_string(),
-            message: format!("Updated {} definition", def_type_str(&def_type)),
-            ..Default::default()
-        })
+        self.broadcast_to_topic(topic, tx_bytes).await
     }
 
     /// Remove a registry definition by spending its UTXO without creating
@@ -398,11 +676,13 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
             }
         }
 
+        let (source_script, source_satoshis) = Self::resolve_source_output(token)?;
         let def_type = record.data.definition_type();
         let topic = definition_type_to_topic(&def_type).to_string();
+        let protocol = definition_type_to_protocol(&def_type);
         let outpoint = format!("{}.{}", token.txid, token.output_index);
 
-        let _create_result = self
+        let create_result = self
             .wallet
             .create_action(
                 CreateActionArgs {
@@ -413,7 +693,7 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
                     ),
                     input_beef: Some(token.beef.clone()),
                     inputs: Some(vec![CreateActionInput {
-                        outpoint,
+                        outpoint: outpoint.clone(),
                         unlocking_script_length: Some(74),
                         input_description: format!("Removing {} token", def_type_str(&def_type)),
                         sequence_number: None,
@@ -422,8 +702,14 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
                     outputs: Some(vec![]), // No outputs = deletion.
                     lock_time: None,
                     version: None,
-                    labels: Some(vec![]),
-                    options: None,
+                    labels: None,
+                    options: Some(CreateActionOptions {
+                        accept_delayed_broadcast: BooleanDefaultTrue(Some(
+                            self.options.accept_delayed_broadcast,
+                        )),
+                        randomize_outputs: BooleanDefaultTrue(Some(false)),
+                        ..Default::default()
+                    }),
                     reference: None,
                 },
                 self.originator.as_deref(),
@@ -431,16 +717,15 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
             .await
             .map_err(|e| ServicesError::Registry(format!("Failed to create action: {}", e)))?;
 
-        // In a full implementation, sign and broadcast the spend transaction.
-        let network = self.get_network().await?;
-        let _ = (topic, network);
+        let tx_bytes = self
+            .complete_registry_action(
+                &protocol,
+                create_result,
+                Some((&outpoint, source_satoshis, &source_script)),
+            )
+            .await?;
 
-        Ok(BroadcastResponse {
-            status: "success".to_string(),
-            txid: "pending".to_string(),
-            message: format!("Removed {} definition", def_type_str(&def_type)),
-            ..Default::default()
-        })
+        self.broadcast_to_topic(topic, tx_bytes).await
     }
 
     // -----------------------------------------------------------------------
@@ -487,31 +772,113 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
     /// Parse a BEEF output into a DefinitionData.
     fn parse_output_to_definition(
         &self,
-        _definition_type: &DefinitionType,
-        _beef: &[u8],
-        _output_index: usize,
+        definition_type: &DefinitionType,
+        beef_bytes: &[u8],
+        output_index: usize,
     ) -> Result<DefinitionData, ServicesError> {
-        // In a full implementation, this would:
-        // 1. Parse the BEEF into a Transaction
-        // 2. Extract the locking script at output_index
-        // 3. Decode the PushDrop fields
-        // 4. Map fields back to DefinitionData
-        Err(ServicesError::Registry(
-            "BEEF parsing requires Transaction integration".to_string(),
-        ))
+        let beef = Beef::from_binary_strict(beef_bytes)
+            .map_err(|e| ServicesError::Registry(format!("Failed to parse registry BEEF: {e}")))?;
+        let tx = beef.into_transaction().map_err(|e| {
+            ServicesError::Registry(format!("Failed to extract registry transaction: {e}"))
+        })?;
+        let output = tx.outputs.get(output_index).ok_or_else(|| {
+            ServicesError::Registry(format!(
+                "Registry output index {output_index} out of bounds"
+            ))
+        })?;
+        self.parse_locking_script(definition_type, &output.locking_script)
     }
 
     /// Parse locking script bytes into a DefinitionData.
     fn parse_locking_script_bytes(
         &self,
-        _definition_type: &DefinitionType,
-        _script: &[u8],
+        definition_type: &DefinitionType,
+        script: &[u8],
     ) -> Result<DefinitionData, ServicesError> {
-        // In a full implementation, this would decode PushDrop fields
-        // from the locking script and map them to DefinitionData.
-        Err(ServicesError::Registry(
-            "Locking script parsing requires PushDrop decode".to_string(),
-        ))
+        let locking_script = LockingScript::from_binary(script);
+        self.parse_locking_script(definition_type, &locking_script)
+    }
+
+    /// Decode PushDrop fields from a locking script into typed `DefinitionData`.
+    fn parse_locking_script(
+        &self,
+        definition_type: &DefinitionType,
+        locking_script: &LockingScript,
+    ) -> Result<DefinitionData, ServicesError> {
+        let decoded = push_drop::decode(locking_script)
+            .or_else(|_| push_drop::decode_with_position(locking_script, LockPosition::After))
+            .map_err(|e| {
+                ServicesError::Registry(format!("Failed to decode registry PushDrop script: {e}"))
+            })?;
+
+        let read_utf8 = |idx: usize, label: &str| -> Result<String, ServicesError> {
+            let bytes = decoded.fields.get(idx).ok_or_else(|| {
+                ServicesError::Registry(format!("Registry token missing {label} field"))
+            })?;
+            String::from_utf8(bytes.clone())
+                .map_err(|e| ServicesError::Registry(format!("Invalid UTF-8 in {label}: {e}")))
+        };
+
+        match definition_type {
+            DefinitionType::Basket => {
+                if decoded.fields.len() != 6 && decoded.fields.len() != 7 {
+                    return Err(ServicesError::Registry(format!(
+                        "Basket registry token expected 6-7 fields, got {}",
+                        decoded.fields.len()
+                    )));
+                }
+                Ok(DefinitionData::Basket(BasketDefinitionData {
+                    basket_id: read_utf8(0, "basketID")?,
+                    name: read_utf8(1, "name")?,
+                    icon_url: read_utf8(2, "iconURL")?,
+                    description: read_utf8(3, "description")?,
+                    documentation_url: read_utf8(4, "documentationURL")?,
+                    registry_operator: Some(read_utf8(5, "registryOperator")?),
+                }))
+            }
+            DefinitionType::Protocol => {
+                if decoded.fields.len() != 6 && decoded.fields.len() != 7 {
+                    return Err(ServicesError::Registry(format!(
+                        "Protocol registry token expected 6-7 fields, got {}",
+                        decoded.fields.len()
+                    )));
+                }
+                let protocol_json = read_utf8(0, "protocolID")?;
+                let protocol_id: Protocol = serde_json::from_str(&protocol_json).map_err(|e| {
+                    ServicesError::Registry(format!("Invalid protocolID JSON: {e}"))
+                })?;
+                Ok(DefinitionData::Protocol(ProtocolDefinitionData {
+                    protocol_id,
+                    name: read_utf8(1, "name")?,
+                    icon_url: read_utf8(2, "iconURL")?,
+                    description: read_utf8(3, "description")?,
+                    documentation_url: read_utf8(4, "documentationURL")?,
+                    registry_operator: Some(read_utf8(5, "registryOperator")?),
+                }))
+            }
+            DefinitionType::Certificate => {
+                if decoded.fields.len() != 7 && decoded.fields.len() != 8 {
+                    return Err(ServicesError::Registry(format!(
+                        "Certificate registry token expected 7-8 fields, got {}",
+                        decoded.fields.len()
+                    )));
+                }
+                let fields_json = read_utf8(5, "fields")?;
+                let fields: HashMap<String, CertificateFieldDescriptor> =
+                    serde_json::from_str(&fields_json).map_err(|e| {
+                        ServicesError::Registry(format!("Invalid certificate fields JSON: {e}"))
+                    })?;
+                Ok(DefinitionData::Certificate(CertificateDefinitionData {
+                    cert_type: read_utf8(0, "type")?,
+                    name: read_utf8(1, "name")?,
+                    icon_url: read_utf8(2, "iconURL")?,
+                    description: read_utf8(3, "description")?,
+                    documentation_url: read_utf8(4, "documentationURL")?,
+                    fields,
+                    registry_operator: Some(read_utf8(6, "registryOperator")?),
+                }))
+            }
+        }
     }
 }
 
@@ -526,7 +893,7 @@ fn def_type_str(dt: &DefinitionType) -> &'static str {
 
 /// Hex-encode bytes.
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 #[cfg(test)]

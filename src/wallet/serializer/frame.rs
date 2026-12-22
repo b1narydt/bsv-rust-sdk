@@ -1,7 +1,10 @@
 //! Request and result frame protocol for wallet wire communication.
 
-use super::read_varint;
+use super::{read_exact_bounded, read_varint};
 use crate::wallet::error::WalletError;
+
+/// Maximum originator byte length per BRC-100 (`OriginatorDomainNameStringUnder250Bytes`).
+pub const MAX_ORIGINATOR_BYTES: usize = 250;
 
 /// A wallet wire protocol request frame.
 pub struct RequestFrame {
@@ -10,15 +13,27 @@ pub struct RequestFrame {
     pub params: Vec<u8>,
 }
 
-/// Serialize a request frame: `[call_byte][originator_len_byte][originator_bytes][params_bytes]`.
-pub fn write_request_frame(frame: &RequestFrame) -> Vec<u8> {
+/// Serialize a request frame with originator length validation (`<= 250` bytes).
+pub fn try_write_request_frame(frame: &RequestFrame) -> Result<Vec<u8>, WalletError> {
     let originator_bytes = frame.originator.as_bytes();
+    if originator_bytes.len() > MAX_ORIGINATOR_BYTES {
+        return Err(WalletError::InvalidParameter(format!(
+            "originator must be at most {MAX_ORIGINATOR_BYTES} UTF-8 bytes"
+        )));
+    }
     let mut buf = Vec::with_capacity(1 + 1 + originator_bytes.len() + frame.params.len());
     buf.push(frame.call);
     buf.push(originator_bytes.len() as u8);
     buf.extend_from_slice(originator_bytes);
     buf.extend_from_slice(&frame.params);
-    buf
+    Ok(buf)
+}
+
+/// Serialize a request frame: `[call_byte][originator_len_byte][originator_bytes][params_bytes]`.
+///
+/// Panics if `frame.originator.len() > 250`. Prefer [`try_write_request_frame`] for fallible encoding.
+pub fn write_request_frame(frame: &RequestFrame) -> Vec<u8> {
+    try_write_request_frame(frame).expect("originator exceeds 250 bytes")
 }
 
 /// Parse a request frame from raw bytes.
@@ -28,6 +43,11 @@ pub fn read_request_frame(data: &[u8]) -> Result<RequestFrame, WalletError> {
     }
     let call = data[0];
     let originator_len = data[1] as usize;
+    if originator_len > MAX_ORIGINATOR_BYTES {
+        return Err(WalletError::InvalidParameter(format!(
+            "originator must be at most {MAX_ORIGINATOR_BYTES} UTF-8 bytes"
+        )));
+    }
     if data.len() < 2 + originator_len {
         return Err(WalletError::Internal(
             "request frame originator truncated".to_string(),
@@ -89,15 +109,11 @@ pub fn read_result_frame(data: &[u8]) -> Result<Vec<u8>, WalletError> {
     // Error frame
     let mut cursor = std::io::Cursor::new(&data[1..]);
     let msg_len = read_varint(&mut cursor)?;
-    let mut msg_buf = vec![0u8; msg_len as usize];
-    std::io::Read::read_exact(&mut cursor, &mut msg_buf)
-        .map_err(|e| WalletError::Internal(e.to_string()))?;
+    let msg_buf = read_exact_bounded(&mut cursor, msg_len)?;
     let message = String::from_utf8(msg_buf).map_err(|e| WalletError::Internal(e.to_string()))?;
 
     let stack_len = read_varint(&mut cursor)?;
-    let mut stack_buf = vec![0u8; stack_len as usize];
-    std::io::Read::read_exact(&mut cursor, &mut stack_buf)
-        .map_err(|e| WalletError::Internal(e.to_string()))?;
+    let _stack_buf = read_exact_bounded(&mut cursor, stack_len)?;
 
     Err(WalletError::Protocol {
         code: error_byte,

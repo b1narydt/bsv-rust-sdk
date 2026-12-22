@@ -44,9 +44,21 @@ impl OverlayAdminTokenTemplate {
         })
     }
 
-    /// The BRC-43 protocol ID an advertisement is signed under, per TS
-    /// `OverlayAdminTokenTemplate.lock`.
+    /// The canonical BRC-43 protocol ID an advertisement is signed under, per TS
+    /// `OverlayAdminTokenTemplate.ts`.
     fn advertisement_protocol(protocol: &str) -> Protocol {
+        Protocol {
+            security_level: 2,
+            protocol: if protocol == "SHIP" {
+                "service host interconnect".to_string()
+            } else {
+                "service lookup availability".to_string()
+            },
+        }
+    }
+
+    /// Legacy title-case protocol ID used by older SHIP/SLAP advertisements.
+    fn legacy_advertisement_protocol(protocol: &str) -> Protocol {
         Protocol {
             security_level: 2,
             protocol: if protocol == "SHIP" {
@@ -57,20 +69,11 @@ impl OverlayAdminTokenTemplate {
         }
     }
 
-    /// Mint a SHIP/SLAP advertisement locking script.
+    /// Mint a SHIP/SLAP advertisement locking script compatible with legacy
+    /// `@bsv/sdk 2.0.13` (`CounterpartyType::Self_`, title-case protocol).
     ///
-    /// Port of TS `OverlayAdminTokenTemplate.lock`. The identity key is the
-    /// wallet's own (`getPublicKey({ identityKey: true })`), and the token is
-    /// PushDrop-locked under protocol `[2, "Service Host Interconnect" |
-    /// "Service Lookup Availability"]`, keyID `"1"`, counterparty `self`, with
-    /// `include_signature` — so the advertisement carries FIVE fields, the fifth
-    /// being the signature, exactly as overlays publish them.
-    ///
-    /// Rust previously had no `lock()` at all: it could decode advertisements but
-    /// never mint one, so a Rust overlay node could not advertise itself. (The old
-    /// doc here pointed callers at `PushDrop::new(fields, key)`, which locked to a
-    /// RAW key and appended no signature — an advertisement no overlay would
-    /// accept.)
+    /// For publicly verifiable canonical advertisements matching latest TS
+    /// `OverlayAdminTokenTemplate.lock()`, prefer [`Self::lock_canonical`].
     pub async fn lock<W: WalletInterface + ?Sized>(
         wallet: &W,
         originator: Option<String>,
@@ -101,9 +104,6 @@ impl OverlayAdminTokenTemplate {
             .await
             .map_err(|e| ServicesError::Overlay(format!("getPublicKey(identityKey): {e}")))?;
 
-        // Build the payload fields through `encode_fields`, so the advertisement
-        // layout has exactly ONE definition. (Constructing them inline here would
-        // duplicate the layout that `decode` reads back, and the two could drift.)
         let fields = OverlayAdminTokenTemplate {
             protocol: protocol.to_string(),
             identity_key: hex_encode(&identity.public_key.to_der()),
@@ -115,7 +115,7 @@ impl OverlayAdminTokenTemplate {
         PushDrop::new(wallet, originator)
             .lock(
                 fields,
-                Self::advertisement_protocol(protocol),
+                Self::legacy_advertisement_protocol(protocol),
                 "1",
                 Counterparty {
                     counterparty_type: CounterpartyType::Self_,
@@ -129,6 +129,73 @@ impl OverlayAdminTokenTemplate {
             .map_err(|e| ServicesError::Overlay(format!("PushDrop lock failed: {e}")))
     }
 
+    /// Mint a canonical, publicly verifiable SHIP/SLAP advertisement locking script.
+    ///
+    /// Port of latest TS `OverlayAdminTokenTemplate.lock`: locks under lowercase
+    /// protocol `[2, "service host interconnect" | "service lookup availability"]`,
+    /// keyID `"1"`, counterparty `anyone`, `for_self = true`, `include_signature = true`,
+    /// so anyone can authenticate authorship against the advertised `identity_key`
+    /// via [`Self::decode_and_verify`].
+    pub async fn lock_canonical<W: WalletInterface + ?Sized>(
+        wallet: &W,
+        originator: Option<String>,
+        protocol: &str,
+        domain: &str,
+        topic_or_service: &str,
+        allow_http: bool,
+    ) -> Result<LockingScript, ServicesError> {
+        if protocol != "SHIP" && protocol != "SLAP" {
+            return Err(ServicesError::Overlay(format!(
+                "Invalid protocol: {protocol} (expected SHIP or SLAP)"
+            )));
+        }
+        validate_overlay_host_url(domain, allow_http)?;
+
+        let identity = wallet
+            .get_public_key(
+                GetPublicKeyArgs {
+                    identity_key: true,
+                    protocol_id: None,
+                    key_id: None,
+                    counterparty: None,
+                    privileged: false,
+                    privileged_reason: None,
+                    for_self: None,
+                    seek_permission: None,
+                },
+                originator.as_deref(),
+            )
+            .await
+            .map_err(|e| ServicesError::Overlay(format!("getPublicKey(identityKey): {e}")))?;
+
+        let fields = OverlayAdminTokenTemplate {
+            protocol: protocol.to_string(),
+            identity_key: hex_encode(&identity.public_key.to_der()),
+            domain: domain.to_string(),
+            topic_or_service: topic_or_service.to_string(),
+        }
+        .encode_fields();
+
+        let script = PushDrop::new(wallet, originator)
+            .lock(
+                fields,
+                Self::advertisement_protocol(protocol),
+                "1",
+                Counterparty {
+                    counterparty_type: CounterpartyType::Anyone,
+                    public_key: None,
+                },
+                true,
+                true,
+                LockPosition::Before,
+            )
+            .await
+            .map_err(|e| ServicesError::Overlay(format!("PushDrop lock failed: {e}")))?;
+
+        Self::decode_and_verify(&script, Some(protocol), allow_http)?;
+        Ok(script)
+    }
+
     /// Encode this template's four payload fields (protocol, identityKey, domain,
     /// topicOrService). The signature field is appended by [`Self::lock`].
     pub fn encode_fields(&self) -> Vec<Vec<u8>> {
@@ -140,12 +207,103 @@ impl OverlayAdminTokenTemplate {
         ]
     }
 
-    /// Decode a SHIP or SLAP advertisement from a locking script.
+    /// Decode a SHIP or SLAP advertisement from a locking script (structural decode).
     ///
     /// Uses the SDK's PushDrop::decode with "before" lock position (matching
     /// the TS SDK default). The PushDrop fields are [protocol, identityKey,
     /// domain, topicOrService, signature?].
+    ///
+    /// Note: For security-sensitive overlay discovery, prefer [`Self::decode_and_verify`]
+    /// which verifies the PushDrop signature against `identity_key` and validates
+    /// the advertised host URL origin.
     pub fn decode(script: &LockingScript) -> Result<Self, ServicesError> {
+        let (template, _, _) = Self::decode_raw(script)?;
+        Ok(template)
+    }
+
+    /// Decode AND cryptographically authenticate a SHIP/SLAP advertisement.
+    ///
+    /// Verifies:
+    /// 1. Structural validity and 5-field PushDrop layout (4 payload fields + DER signature).
+    /// 2. Optional protocol match (`expected_protocol`).
+    /// 3. Host URL origin validation (credential-free HTTPS, rejecting loopback/private
+    ///    hosts unless `allow_http` is true for `Network::Local`).
+    /// 4. ECDSA signature over the concatenated 4 payload fields verified against the
+    ///    BRC-42 child public key derived from `identity_key` (with counterparty `anyone`,
+    ///    trying canonical lowercase and legacy title-case protocol names), AND that the
+    ///    derived key matches the PushDrop locking public key.
+    pub fn decode_and_verify(
+        script: &LockingScript,
+        expected_protocol: Option<&str>,
+        allow_http: bool,
+    ) -> Result<Self, ServicesError> {
+        let (template, locking_public_key, fields) = Self::decode_raw(script)?;
+
+        if let Some(expected) = expected_protocol {
+            if template.protocol != expected {
+                return Err(ServicesError::Overlay(format!(
+                    "Discovery advertisement protocol mismatch: expected {expected}, got {}",
+                    template.protocol
+                )));
+            }
+        }
+
+        validate_overlay_host_url(&template.domain, allow_http)?;
+
+        if fields.len() < 5 {
+            return Err(ServicesError::Overlay(
+                "Invalid SHIP/SLAP advertisement: missing signature field".to_string(),
+            ));
+        }
+
+        let sig_bytes = &fields[4];
+        if sig_bytes.len() < 8 || sig_bytes.len() > 80 {
+            return Err(ServicesError::Overlay(
+                "Discovery advertisement signature length is invalid".to_string(),
+            ));
+        }
+        let signature =
+            crate::primitives::signature::Signature::from_der(sig_bytes).map_err(|e| {
+                ServicesError::Overlay(format!("Invalid advertisement DER signature: {e}"))
+            })?;
+
+        let identity_pubkey = crate::primitives::public_key::PublicKey::from_string(
+            &template.identity_key,
+        )
+        .map_err(|e| ServicesError::Overlay(format!("Invalid advertisement identity key: {e}")))?;
+
+        let payload: Vec<u8> = fields[..4].concat();
+        let anyone_priv = crate::primitives::private_key::PrivateKey::from_hex("1")
+            .map_err(|e| ServicesError::Overlay(format!("Failed to construct anyone key: {e}")))?;
+
+        let canonical_proto = Self::advertisement_protocol(&template.protocol);
+        let legacy_proto = Self::legacy_advertisement_protocol(&template.protocol);
+
+        let mut verified = false;
+        for proto in [&canonical_proto, &legacy_proto] {
+            let invoice = format!("{}-{}-1", proto.security_level, proto.protocol);
+            if let Ok(derived_key) = identity_pubkey.derive_child(&anyone_priv, &invoice) {
+                if derived_key.to_der() == locking_public_key.to_der()
+                    && derived_key.verify(&payload, &signature).unwrap_or(false)
+                {
+                    verified = true;
+                    break;
+                }
+            }
+        }
+
+        if !verified {
+            return Err(ServicesError::Overlay(
+                "Discovery advertisement signature or locking key verification failed".to_string(),
+            ));
+        }
+
+        Ok(template)
+    }
+
+    fn decode_raw(
+        script: &LockingScript,
+    ) -> Result<(Self, crate::primitives::public_key::PublicKey, Vec<Vec<u8>>), ServicesError> {
         let pd = crate::script::templates::push_drop::decode(script)
             .map_err(|e| ServicesError::Overlay(format!("PushDrop decode failed: {e}")))?;
         let fields = pd.fields;
@@ -174,12 +332,16 @@ impl OverlayAdminTokenTemplate {
             ServicesError::Overlay("Invalid topicOrService field UTF-8".to_string())
         })?;
 
-        Ok(OverlayAdminTokenTemplate {
-            protocol,
-            identity_key,
-            domain,
-            topic_or_service,
-        })
+        Ok((
+            OverlayAdminTokenTemplate {
+                protocol,
+                identity_key,
+                domain,
+                topic_or_service,
+            },
+            pd.locking_public_key,
+            fields,
+        ))
     }
 
     /// Decode from BEEF-encoded transaction bytes and a specific output index.
@@ -191,46 +353,105 @@ impl OverlayAdminTokenTemplate {
     /// Falls back to raw binary parsing if BEEF parsing fails, for backward
     /// compatibility with callers that pass raw transaction bytes.
     pub fn decode_from_beef(tx_bytes: &[u8], output_index: usize) -> Result<Self, ServicesError> {
-        // Primary path: parse as BEEF (hex-encoded bytes → from_beef).
-        let beef_hex: String = tx_bytes.iter().map(|b| format!("{:02x}", b)).collect();
-        let tx = crate::transaction::Transaction::from_beef(&beef_hex)
-            .or_else(|_| {
-                // Fallback: try raw binary in case caller passed non-BEEF bytes.
-                crate::transaction::Transaction::from_binary(&mut &tx_bytes[..])
-            })
-            .map_err(|e| ServicesError::Overlay(format!("Failed to parse transaction: {}", e)))?;
-
-        let output = tx.outputs.get(output_index).ok_or_else(|| {
-            ServicesError::Overlay(format!(
-                "Output index {} out of range (tx has {} outputs)",
-                output_index,
-                tx.outputs.len()
-            ))
-        })?;
-
+        let output = extract_output_from_beef(tx_bytes, output_index)?;
         Self::decode(&output.locking_script)
     }
+
+    /// Decode and cryptographically verify an overlay advertisement from BEEF bytes.
+    pub fn decode_from_beef_verified(
+        tx_bytes: &[u8],
+        output_index: usize,
+        expected_protocol: Option<&str>,
+        allow_http: bool,
+    ) -> Result<Self, ServicesError> {
+        let output = extract_output_from_beef(tx_bytes, output_index)?;
+        Self::decode_and_verify(&output.locking_script, expected_protocol, allow_http)
+    }
+}
+
+fn extract_output_from_beef(
+    tx_bytes: &[u8],
+    output_index: usize,
+) -> Result<crate::transaction::TransactionOutput, ServicesError> {
+    let tx = crate::transaction::Transaction::from_beef_bytes(tx_bytes)
+        .or_else(|_| crate::transaction::Transaction::from_binary(&mut &tx_bytes[..]))
+        .map_err(|e| ServicesError::Overlay(format!("Failed to parse transaction: {}", e)))?;
+
+    tx.outputs.get(output_index).cloned().ok_or_else(|| {
+        ServicesError::Overlay(format!(
+            "Output index {} out of range (tx has {} outputs)",
+            output_index,
+            tx.outputs.len()
+        ))
+    })
+}
+
+/// Validate an overlay host URL origin.
+///
+/// Enforces credential-free HTTPS URLs without query/fragment/non-root path
+/// and rejects loopback/private/link-local hosts unless `allow_http` is true
+/// (for `Network::Local`).
+pub(crate) fn validate_overlay_host_url(
+    raw: &str,
+    allow_http: bool,
+) -> Result<String, ServicesError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(ServicesError::Http(format!(
+            "Invalid overlay host URL: {raw}"
+        )));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| ServicesError::Http(format!("Invalid overlay host URL '{raw}': {e}")))?;
+
+    let scheme = parsed.scheme();
+    if scheme != "https" && !(allow_http && scheme == "http") {
+        return Err(ServicesError::Http(format!(
+            "HTTPS required but host URL is: {raw}"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ServicesError::Http(format!(
+            "Overlay host URL must not contain credentials: {raw}"
+        )));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ServicesError::Http(format!(
+            "Overlay host URL must not contain query or fragment: {raw}"
+        )));
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err(ServicesError::Http(format!(
+            "Overlay host URL must not contain a non-root path: {raw}"
+        )));
+    }
+    if !allow_http {
+        let host = parsed.host_str().ok_or_else(|| {
+            ServicesError::Http(format!("Overlay host URL missing hostname: {raw}"))
+        })?;
+        if is_disallowed_public_host(host) {
+            return Err(ServicesError::Http(format!(
+                "Overlay host URL targets disallowed local/private host: {raw}"
+            )));
+        }
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Returns true if a hostname or IP literal targets localhost, loopback,
+/// private RFC1918/ULA, link-local, or unspecified addresses.
+pub(crate) fn is_disallowed_public_host(host: &str) -> bool {
+    crate::http_client::is_disallowed_public_host(host)
 }
 
 /// Hex-encode bytes.
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 /// Hex-decode a string to bytes.
 fn hex_decode(hex: &str) -> Result<Vec<u8>, ServicesError> {
-    if !hex.len().is_multiple_of(2) {
-        return Err(ServicesError::Serialization(
-            "hex string has odd length".to_string(),
-        ));
-    }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&hex[i..i + 2], 16)
-                .map_err(|_| ServicesError::Serialization("invalid hex character".to_string()))
-        })
-        .collect()
+    crate::primitives::utils::from_hex(hex).map_err(|e| ServicesError::Serialization(e.to_string()))
 }
 
 #[cfg(test)]

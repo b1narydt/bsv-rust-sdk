@@ -14,6 +14,8 @@ pub enum Network {
     Mainnet,
     /// BSV testnet with testnet SLAP trackers.
     Testnet,
+    /// BSV TerraTestNet with canonical staging SLAP tracker.
+    TeraTestnet,
     /// Local development (localhost:8080).
     Local,
     /// Custom tracker URLs.
@@ -31,6 +33,7 @@ impl Network {
                 "https://users.bapp.dev".into(),
             ],
             Network::Testnet => vec!["https://testnet-users.bapp.dev".into()],
+            Network::TeraTestnet => vec!["https://staging-overlay.babbage.systems".into()],
             Network::Local => vec!["http://localhost:8080".into()],
             Network::Custom(trackers) => trackers.clone(),
         }
@@ -69,6 +72,26 @@ pub enum LookupAnswer {
     /// A freeform result from the lookup service.
     #[serde(rename = "freeform")]
     FreeformResult { result: serde_json::Value },
+}
+
+/// Per-host diagnostic record returned by [`super::LookupResolver::query_detailed`].
+#[derive(Debug, Clone)]
+pub struct HostLookupResult {
+    /// Overlay host URL queried.
+    pub host: String,
+    /// Elapsed latency in milliseconds.
+    pub latency_ms: u64,
+    /// Host answer if the query succeeded, or error message if it failed.
+    pub result: Result<LookupAnswer, String>,
+}
+
+/// Aggregated lookup answer together with per-host diagnostic records.
+#[derive(Debug, Clone)]
+pub struct DetailedLookupResult {
+    /// Aggregated deduplicated lookup answer across responding hosts.
+    pub answer: LookupAnswer,
+    /// Per-host outcomes in execution completion order.
+    pub host_results: Vec<HostLookupResult>,
 }
 
 /// Tagged BEEF structure for broadcasting to overlay topics.

@@ -3,16 +3,38 @@
 //! Used exclusively for RFC 6979 deterministic ECDSA nonce generation.
 //! This is NOT a general-purpose CSPRNG and MUST NOT be used as one.
 
+use zeroize::Zeroize;
+
 use super::hash::sha256_hmac;
 
 /// HMAC-DRBG for deterministic random number generation (RFC 6979).
 ///
 /// Implements the HMAC_DRBG construction using HMAC-SHA256 as the
 /// underlying primitive. State consists of key K and value V, both
-/// 32 bytes (matching SHA-256 output size).
+/// 32 bytes (matching SHA-256 output size). Internal state is zeroized
+/// on drop.
 pub struct Drbg {
     k: [u8; 32],
     v: [u8; 32],
+}
+
+impl Zeroize for Drbg {
+    fn zeroize(&mut self) {
+        self.k.zeroize();
+        self.v.zeroize();
+    }
+}
+
+impl Drop for Drbg {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Drbg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Drbg([REDACTED])")
+    }
 }
 
 impl Drbg {
@@ -21,6 +43,7 @@ impl Drbg {
     /// Both entropy and nonce must be exactly 32 bytes (256 bits),
     /// matching the secp256k1 private key and message hash sizes
     /// used in RFC 6979 ECDSA nonce generation.
+    #[must_use]
     pub fn new(entropy: &[u8; 32], nonce: &[u8; 32]) -> Self {
         let mut drbg = Drbg {
             k: [0x00; 32],
@@ -28,11 +51,12 @@ impl Drbg {
         };
 
         // Concatenate entropy || nonce as seed material
-        let mut seed = Vec::with_capacity(64);
-        seed.extend_from_slice(entropy);
-        seed.extend_from_slice(nonce);
+        let mut seed = [0u8; 64];
+        seed[..32].copy_from_slice(entropy);
+        seed[32..].copy_from_slice(nonce);
 
         drbg.update(Some(&seed));
+        seed.zeroize();
         drbg
     }
 
@@ -53,6 +77,7 @@ impl Drbg {
             data.extend_from_slice(s);
         }
         self.k = sha256_hmac(&self.k, &data);
+        data.zeroize();
 
         // Step 2: V = HMAC(K, V)
         self.v = sha256_hmac(&self.k, &self.v);
@@ -69,6 +94,7 @@ impl Drbg {
         data.push(0x01);
         data.extend_from_slice(seed);
         self.k = sha256_hmac(&self.k, &data);
+        data.zeroize();
 
         // Step 4: V = HMAC(K, V)
         self.v = sha256_hmac(&self.k, &self.v);

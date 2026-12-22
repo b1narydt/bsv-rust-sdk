@@ -163,6 +163,70 @@ fn varint_bytes(value: u64) -> Vec<u8> {
 // Byte helpers
 // ---------------------------------------------------------------------------
 
+/// Maximum size in bytes of a single wire-decoded byte array or string (64 MiB).
+pub const MAX_WIRE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum initial capacity pre-allocated for decoded collections to prevent
+/// allocation-bomb DoS from forged varint counts on truncated frames.
+const MAX_INITIAL_CAPACITY: usize = 1024;
+
+/// Chunk size for incremental reads in [`read_exact_bounded`].
+const READ_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Read a Bitcoin-style varint and verify it fits in `u32`.
+pub fn read_varint_u32(reader: &mut impl Read) -> Result<u32, WalletError> {
+    let val = read_varint(reader)?;
+    u32::try_from(val)
+        .map_err(|_| WalletError::Internal(format!("varint value {val} exceeds u32::MAX")))
+}
+
+/// Validate a decoded collection count and return a safe initial pre-allocation capacity.
+pub fn bounded_capacity(count: u64) -> Result<usize, WalletError> {
+    if count > MAX_WIRE_BYTES {
+        return Err(WalletError::Internal(format!(
+            "wire element count {count} exceeds maximum {MAX_WIRE_BYTES}"
+        )));
+    }
+    let n = usize::try_from(count)
+        .map_err(|_| WalletError::Internal(format!("wire count {count} overflows usize")))?;
+    Ok(n.min(MAX_INITIAL_CAPACITY))
+}
+
+/// Read exactly `len` bytes from `reader` without pre-allocating an unbounded buffer.
+///
+/// Rejects `len > MAX_WIRE_BYTES` immediately and reads incrementally in chunks of
+/// at most 64 KiB so a truncated frame with a forged large length header fails with
+/// an EOF error rather than attempting a multi-gigabyte allocation.
+pub fn read_exact_bounded(reader: &mut impl Read, len: u64) -> Result<Vec<u8>, WalletError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if len > MAX_WIRE_BYTES {
+        return Err(WalletError::Internal(format!(
+            "wire byte length {len} exceeds maximum {MAX_WIRE_BYTES}"
+        )));
+    }
+    let target = usize::try_from(len)
+        .map_err(|_| WalletError::Internal(format!("wire byte length {len} overflows usize")))?;
+    let mut buf = Vec::with_capacity(target.min(READ_CHUNK_SIZE));
+    let mut chunk = [0u8; 8192];
+    while buf.len() < target {
+        let remaining = target - buf.len();
+        let to_read = remaining.min(chunk.len());
+        let n = reader
+            .read(&mut chunk[..to_read])
+            .map_err(|e| WalletError::Internal(e.to_string()))?;
+        if n == 0 {
+            return Err(WalletError::Internal(format!(
+                "unexpected EOF: expected {target} bytes, got {}",
+                buf.len()
+            )));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
 /// Write a single byte.
 pub fn write_byte(writer: &mut impl Write, b: u8) -> Result<(), WalletError> {
     writer
@@ -190,14 +254,7 @@ pub fn write_bytes(writer: &mut impl Write, data: &[u8]) -> Result<(), WalletErr
 /// Read varint-length-prefixed bytes.
 pub fn read_bytes(reader: &mut impl Read) -> Result<Vec<u8>, WalletError> {
     let len = read_varint(reader)?;
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let mut buf = vec![0u8; len as usize];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| WalletError::Internal(e.to_string()))?;
-    Ok(buf)
+    read_exact_bounded(reader, len)
 }
 
 /// Write raw bytes without length prefix.
@@ -209,11 +266,7 @@ pub fn write_raw_bytes(writer: &mut impl Write, data: &[u8]) -> Result<(), Walle
 
 /// Read exactly n raw bytes.
 pub fn read_raw_bytes(reader: &mut impl Read, n: usize) -> Result<Vec<u8>, WalletError> {
-    let mut buf = vec![0u8; n];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| WalletError::Internal(e.to_string()))?;
-    Ok(buf)
+    read_exact_bounded(reader, n as u64)
 }
 
 /// Read n raw bytes and reverse them (for txid display order).
@@ -249,21 +302,19 @@ pub fn read_string(reader: &mut impl Read) -> Result<String, WalletError> {
     if len == NEGATIVE_ONE || len == 0 {
         return Ok(String::new());
     }
-    let mut buf = vec![0u8; len as usize];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| WalletError::Internal(e.to_string()))?;
+    let buf = read_exact_bounded(reader, len)?;
     String::from_utf8(buf).map_err(|e| WalletError::Internal(e.to_string()))
 }
 
-/// Write an optional string. None writes the full varint NegativeOne sentinel.
+/// Write an optional string. `None` writes the full varint `NEGATIVE_ONE` sentinel;
+/// `Some("")` writes length `0` (`0x00`) to preserve presence distinction across the wire.
 pub fn write_optional_string(
     writer: &mut impl Write,
     s: &Option<String>,
 ) -> Result<(), WalletError> {
     match s {
-        Some(ref val) if !val.is_empty() => write_string(writer, val),
-        _ => write_varint(writer, NEGATIVE_ONE),
+        Some(ref val) => write_string(writer, val),
+        None => write_varint(writer, NEGATIVE_ONE),
     }
 }
 
@@ -276,10 +327,7 @@ pub fn read_optional_string(reader: &mut impl Read) -> Result<Option<String>, Wa
     if len == 0 {
         return Ok(Some(String::new()));
     }
-    let mut buf = vec![0u8; len as usize];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| WalletError::Internal(e.to_string()))?;
+    let buf = read_exact_bounded(reader, len)?;
     let s = String::from_utf8(buf).map_err(|e| WalletError::Internal(e.to_string()))?;
     Ok(Some(s))
 }
@@ -300,10 +348,7 @@ pub fn read_string_optional(reader: &mut impl Read) -> Result<String, WalletErro
     if len == NEGATIVE_ONE || len == 0 {
         return Ok(String::new());
     }
-    let mut buf = vec![0u8; len as usize];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| WalletError::Internal(e.to_string()))?;
+    let buf = read_exact_bounded(reader, len)?;
     String::from_utf8(buf).map_err(|e| WalletError::Internal(e.to_string()))
 }
 
@@ -377,7 +422,10 @@ pub fn read_optional_uint32(reader: &mut impl Read) -> Result<Option<u32>, Walle
     if val == NEGATIVE_ONE {
         Ok(None)
     } else {
-        Ok(Some(val as u32))
+        let v = u32::try_from(val).map_err(|_| {
+            WalletError::Internal(format!("optional u32 value {val} exceeds u32::MAX"))
+        })?;
+        Ok(Some(v))
     }
 }
 
@@ -547,10 +595,7 @@ pub fn read_privileged_params(
     if len == 0 {
         return Ok((privileged, String::new()));
     }
-    let mut buf = vec![0u8; len as usize];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| WalletError::Internal(e.to_string()))?;
+    let buf = read_exact_bounded(reader, len)?;
     let reason = String::from_utf8(buf).map_err(|e| WalletError::Internal(e.to_string()))?;
     Ok((privileged, reason))
 }
@@ -582,7 +627,7 @@ pub fn read_string_slice(reader: &mut impl Read) -> Result<Option<Vec<String>>, 
     if count == NEGATIVE_ONE {
         return Ok(None);
     }
-    let mut result = Vec::with_capacity(count as usize);
+    let mut result = Vec::with_capacity(bounded_capacity(count)?);
     for _ in 0..count {
         result.push(read_string_optional(reader)?);
     }
@@ -609,7 +654,7 @@ pub fn write_string_map(
 /// Read a string map.
 pub fn read_string_map(reader: &mut impl Read) -> Result<IndexMap<String, String>, WalletError> {
     let count = read_varint(reader)?;
-    let mut map = IndexMap::with_capacity(count as usize);
+    let mut map = IndexMap::with_capacity(bounded_capacity(count)?);
     for _ in 0..count {
         let key = read_string(reader)?;
         let value = read_string(reader)?;
@@ -693,10 +738,7 @@ pub fn read_optional_bytes_varint(reader: &mut impl Read) -> Result<Option<Vec<u
     if len == NEGATIVE_ONE || len == 0 {
         return Ok(None);
     }
-    let mut buf = vec![0u8; len as usize];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| WalletError::Internal(e.to_string()))?;
+    let buf = read_exact_bounded(reader, len)?;
     Ok(Some(buf))
 }
 
@@ -733,7 +775,7 @@ pub fn write_outpoint(writer: &mut impl Write, outpoint: &str) -> Result<(), Wal
 /// Read an outpoint (txid in display hex order + varint index) and return as "txid.index".
 pub fn read_outpoint(reader: &mut impl Read) -> Result<String, WalletError> {
     let txid_bytes = read_raw_bytes(reader, 32)?;
-    let index = read_varint(reader)? as u32;
+    let index = read_varint_u32(reader)?;
     Ok(format!("{}.{}", hex_encode(&txid_bytes), index))
 }
 
@@ -784,11 +826,7 @@ fn hex_nibble(c: char) -> Result<u8, WalletError> {
 
 /// Encode bytes to lowercase hex string.
 pub fn hex_encode(data: &[u8]) -> String {
-    let mut s = String::with_capacity(data.len() * 2);
-    for b in data {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    crate::primitives::utils::to_hex(data)
 }
 
 // ---------------------------------------------------------------------------

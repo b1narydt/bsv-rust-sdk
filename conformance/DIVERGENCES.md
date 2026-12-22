@@ -18,11 +18,24 @@ API cannot represent. All other verdicts are `RUST_DEFECT`.
 | Vector | Rust evidence | TypeScript 2.4.1 evidence | Verdict |
 |---|---|---|---|
 
-## Governed skip (not a divergence)
+## Governed skips (not divergences)
 
-`sdk.crypto.ecies.17` is marked `skip: true` upstream with this reason:
-the TypeScript dispatcher’s decrypt-only shape does not check throws; the
-wrong-key error is instead covered by `sdk.crypto.ecies.16`. The upstream
-runner registers it as a governed Jest skip before dispatch. Rust does the
-same, accounts for it as the one unasserted vendored vector, and does not list
-it as an implementation disagreement.
+Each Rust runner pins its governed skips in `GOVERNED_SKIPS` and mirrors them in
+[`RUST_RUNNERS.json`](RUST_RUNNERS.json) so no vector can silently drop out:
+
+- `sdk.crypto.ecies.17` (`skip: true` upstream): the TypeScript dispatcher's
+  decrypt-only shape does not check throws; wrong-key rejection is covered by
+  `sdk.crypto.ecies.16`.
+- `messaging.brc31.authrite-signature.{1..4}` (`skip: true` upstream): deprecated
+  pre-RFC6979 Authrite signatures superseded by vectors `.5`, `.6`, `.8`, `.9`.
+- `script-023`, `script-027` (`skip: true` upstream): omit explicit
+  `verifyFlags` while testing pre-Genesis flag-specific semantics (covered by
+  the `node-script` vectors with `flags_csv`).
+- `node.tx-invalid.shared.{0031,0034,0037,0039,0040}` (`parity_class: "intended"`
+  with upstream `skip_reason`): require full-transaction consensus checks
+  (duplicate outpoints, coinbase scriptSig bounds, non-coinbase null prevout)
+  outside standalone script evaluation.
+- Express middleware (`auth.brc31-handshake.{3..10,14,16}`) and AuthSocket
+  server-middleware (`messaging.authsocket.{1..3,5..7,9,10}`) vectors owned by
+  separate server packages outside `bsv-sdk`.
+

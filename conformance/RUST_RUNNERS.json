@@ -1,6 +1,7 @@
 {
-  "vectors/auth/brc31-handshake.json": { "runner": "tests/conformance_auth.rs", "skipped_ids": ["auth.brc31-handshake.2", "auth.brc31-handshake.3", "auth.brc31-handshake.4", "auth.brc31-handshake.5", "auth.brc31-handshake.6", "auth.brc31-handshake.7", "auth.brc31-handshake.8", "auth.brc31-handshake.9", "auth.brc31-handshake.10", "auth.brc31-handshake.11", "auth.brc31-handshake.14", "auth.brc31-handshake.16"] },
+  "vectors/auth/brc31-handshake.json": { "runner": "tests/conformance_auth.rs", "skipped_ids": ["auth.brc31-handshake.3", "auth.brc31-handshake.4", "auth.brc31-handshake.5", "auth.brc31-handshake.6", "auth.brc31-handshake.7", "auth.brc31-handshake.8", "auth.brc31-handshake.9", "auth.brc31-handshake.10", "auth.brc31-handshake.14", "auth.brc31-handshake.16"] },
   "vectors/messaging/authsocket.json": { "runner": "tests/conformance_auth.rs", "skipped_ids": ["messaging.authsocket.1", "messaging.authsocket.2", "messaging.authsocket.3", "messaging.authsocket.5", "messaging.authsocket.6", "messaging.authsocket.7", "messaging.authsocket.9", "messaging.authsocket.10"] },
+  "vectors/messaging/brc31/authrite-signature.json": { "runner": "tests/conformance_auth.rs", "skipped_ids": ["messaging.brc31.authrite-signature.1", "messaging.brc31.authrite-signature.2", "messaging.brc31.authrite-signature.3", "messaging.brc31.authrite-signature.4"] },
   "vectors/regressions/beef-isvalid-hydration.json": { "runner": "tests/conformance_regressions.rs", "skipped_ids": [] },
   "vectors/regressions/beef-v2-txid-panic.json": { "runner": "tests/conformance_regressions.rs", "skipped_ids": [] },
   "vectors/regressions/bip276-hex-decode.json": { "runner": "tests/conformance_regressions.rs", "skipped_ids": [] },
@@ -25,6 +26,8 @@
   "vectors/sdk/keys/key-derivation.json": { "runner": "tests/conformance_keys.rs", "skipped_ids": [] },
   "vectors/sdk/keys/private-key.json": { "runner": "tests/conformance_keys.rs", "skipped_ids": [] },
   "vectors/sdk/keys/public-key.json": { "runner": "tests/conformance_keys.rs", "skipped_ids": [] },
+  "vectors/sdk/scripts/evaluation.json": { "runner": "tests/conformance_scripts.rs", "skipped_ids": ["script-023", "script-027", "node.tx-invalid.shared.0031", "node.tx-invalid.shared.0034", "node.tx-invalid.shared.0037", "node.tx-invalid.shared.0039", "node.tx-invalid.shared.0040"] },
+  "vectors/sdk/transactions/atomic-beef.json": { "runner": "tests/conformance_transactions.rs", "skipped_ids": [] },
   "vectors/sdk/transactions/merkle-path.json": { "runner": "tests/conformance_transactions.rs", "skipped_ids": [] },
   "vectors/sdk/transactions/serialization.json": { "runner": "tests/conformance_transactions.rs", "skipped_ids": [] }
 }

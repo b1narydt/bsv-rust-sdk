@@ -5,7 +5,10 @@
 //!
 //! The ciphertext format is: ciphertext || auth_tag (16 bytes appended).
 
+use zeroize::Zeroize;
+
 use crate::primitives::aes::{aes_encrypt_block, aes_key_expansion};
+use crate::primitives::utils::constant_time_eq;
 use crate::primitives::PrimitivesError;
 
 // R constant for GHASH: 0xe1 followed by 15 zero bytes (in the GF(2^128) representation)
@@ -13,16 +16,18 @@ const R_BLOCK: [u8; 16] = [
     0xe1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// Shift a 16-byte block right by one bit.
+/// NIST SP 800-38D Section 5.2.1.1 maximum plaintext length: `(2^32 - 2) * 16` bytes.
+/// Exceeding this wraps the 32-bit block counter back into `J0`, causing catastrophic keystream reuse.
+const MAX_GCM_PLAINTEXT_LEN: u64 = ((1u64 << 32) - 2) * 16;
+
+/// Shift a 16-byte block right by one bit without secret-dependent branches.
+#[inline]
 fn right_shift(block: &mut [u8; 16]) {
     let mut carry = 0u8;
     for byte in block.iter_mut() {
         let old_carry = carry;
         carry = *byte & 0x01;
-        *byte >>= 1;
-        if old_carry != 0 {
-            *byte |= 0x80;
-        }
+        *byte = (*byte >> 1) | (old_carry << 7);
     }
 }
 
@@ -54,93 +59,80 @@ fn gf128_multiply(block0: &[u8; 16], block1: &[u8; 16]) -> [u8; 16] {
     z
 }
 
-/// Compute GHASH over input data using the hash sub-key H.
-/// Input is processed in 16-byte blocks. If input is not a multiple of 16,
-/// the last block is zero-padded.
-fn ghash(h: &[u8; 16], input: &[u8]) -> [u8; 16] {
-    let mut result = [0u8; 16];
+/// Incremental, zero-allocation GHASH state.
+struct GhashState {
+    h: [u8; 16],
+    acc: [u8; 16],
+}
 
-    for i in (0..input.len()).step_by(16) {
-        let mut block = result;
-        let remaining = std::cmp::min(16, input.len() - i);
-        for j in 0..16 {
-            if j < remaining {
-                block[j] ^= input[i + j];
-            }
-        }
-        result = gf128_multiply(&block, h);
+impl GhashState {
+    fn new(h: [u8; 16]) -> Self {
+        Self { h, acc: [0u8; 16] }
     }
 
-    result
+    #[inline]
+    fn update_block(&mut self, block: &[u8; 16]) {
+        for (acc_b, &blk_b) in self.acc.iter_mut().zip(block.iter()) {
+            *acc_b ^= blk_b;
+        }
+        self.acc = gf128_multiply(&self.acc, &self.h);
+    }
+
+    fn update_padded(&mut self, data: &[u8]) {
+        let mut chunks = data.chunks_exact(16);
+        for chunk in &mut chunks {
+            let mut block = [0u8; 16];
+            block.copy_from_slice(chunk);
+            self.update_block(&block);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut block = [0u8; 16];
+            block[..rem.len()].copy_from_slice(rem);
+            self.update_block(&block);
+        }
+    }
+
+    fn finish(mut self) -> [u8; 16] {
+        let out = self.acc;
+        self.h.zeroize();
+        self.acc.zeroize();
+        out
+    }
 }
 
-/// Build the GHASH auth input per NIST SP 800-38D (standard).
-/// Format: AAD || pad(AAD) || ciphertext || pad(CT) || len(AAD)*8 || len(CT)*8
-/// where each length is encoded as a 64-bit big-endian integer.
-fn build_auth_input_standard(aad: &[u8], ciphertext: &[u8]) -> Vec<u8> {
-    let aad_pad = if aad.is_empty() || aad.len().is_multiple_of(16) {
-        0
-    } else {
-        16 - (aad.len() % 16)
-    };
-
-    let ct_pad = if ciphertext.is_empty() || ciphertext.len().is_multiple_of(16) {
-        0
-    } else {
-        16 - (ciphertext.len() % 16)
-    };
-
-    let total = aad.len() + aad_pad + ciphertext.len() + ct_pad + 16;
-    let mut out = Vec::with_capacity(total);
-
-    // AAD + padding
-    out.extend_from_slice(aad);
-    out.extend(std::iter::repeat_n(0u8, aad_pad));
-
-    // Ciphertext + padding
-    out.extend_from_slice(ciphertext);
-    out.extend(std::iter::repeat_n(0u8, ct_pad));
-
-    // Length block: len(AAD) in bits (64-bit BE) || len(CT) in bits (64-bit BE)
-    let aad_bits = (aad.len() as u64) * 8;
-    let ct_bits = (ciphertext.len() as u64) * 8;
-    out.extend_from_slice(&aad_bits.to_be_bytes());
-    out.extend_from_slice(&ct_bits.to_be_bytes());
-
-    out
+/// Compute GHASH incrementally per NIST SP 800-38D with zero heap allocation.
+fn ghash_standard(h: &[u8; 16], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    let mut state = GhashState::new(*h);
+    state.update_padded(aad);
+    state.update_padded(ciphertext);
+    let mut len_block = [0u8; 16];
+    let aad_bits = (aad.len() as u64).wrapping_mul(8);
+    let ct_bits = (ciphertext.len() as u64).wrapping_mul(8);
+    len_block[..8].copy_from_slice(&aad_bits.to_be_bytes());
+    len_block[8..].copy_from_slice(&ct_bits.to_be_bytes());
+    state.update_block(&len_block);
+    state.finish()
 }
 
-/// Build the GHASH auth input per TS SDK convention (non-standard).
-/// The TS SDK always has AAD=empty in its buildAuthInput, prepends a 16-byte
-/// zero block for AAD, and adds an extra zero-pad block when ciphertext length
-/// is zero or already aligned to 16 bytes.
-fn build_auth_input_ts_compat(ciphertext: &[u8]) -> Vec<u8> {
-    let pad_len = if ciphertext.is_empty() {
-        16
-    } else if ciphertext.len().is_multiple_of(16) {
-        0
-    } else {
-        16 - (ciphertext.len() % 16)
-    };
-
-    // Total: 16 (empty AAD block) + ciphertext + pad + 16 (lengths)
-    let total = 16 + ciphertext.len() + pad_len + 16;
-    let mut out = Vec::with_capacity(total);
-
+/// Compute GHASH incrementally per the TS SDK non-standard convention with zero heap allocation.
+///
+/// The TS SDK always has AAD=empty in its `buildAuthInput`, prepends a 16-byte
+/// zero block for AAD, and adds a 16-byte zero-pad block when ciphertext is empty.
+fn ghash_ts_compat(h: &[u8; 16], ciphertext: &[u8]) -> [u8; 16] {
+    let mut state = GhashState::new(*h);
     // 16 zero bytes for empty AAD
-    out.extend_from_slice(&[0u8; 16]);
-
-    // Ciphertext + padding
-    out.extend_from_slice(ciphertext);
-    out.extend(std::iter::repeat_n(0u8, pad_len));
-
-    // Length block: aad_len_bits = 0, ct_len_bits = ciphertext.len() * 8
-    let aad_bits: u64 = 0;
-    let ct_bits = (ciphertext.len() as u64) * 8;
-    out.extend_from_slice(&aad_bits.to_be_bytes());
-    out.extend_from_slice(&ct_bits.to_be_bytes());
-
-    out
+    state.update_block(&[0u8; 16]);
+    if ciphertext.is_empty() {
+        state.update_block(&[0u8; 16]);
+    } else {
+        state.update_padded(ciphertext);
+    }
+    let mut len_block = [0u8; 16];
+    let ct_bits = (ciphertext.len() as u64).wrapping_mul(8);
+    len_block[8..].copy_from_slice(&ct_bits.to_be_bytes());
+    state.update_block(&len_block);
+    state.finish()
 }
 
 /// Increment the least significant 32 bits of a 16-byte counter block.
@@ -181,9 +173,9 @@ fn gctr(input: &[u8], initial_counter: &[u8; 16], round_keys: &[u32]) -> Vec<u8>
     output
 }
 
-/// Derive the initial counter block J0 from the IV.
-/// - If IV is 12 bytes: J0 = IV || 0x00000001
-/// - Otherwise: J0 = GHASH(H, IV || pad || len(IV)*8)
+/// Derive the initial counter block J0 from the IV with zero heap allocation.
+/// - If IV is 12 bytes: `J0 = IV || 0x00000001`
+/// - Otherwise: `J0 = GHASH(H, IV || pad || len(IV)*8)`
 fn derive_j0(h: &[u8; 16], iv: &[u8]) -> [u8; 16] {
     if iv.len() == 12 {
         let mut j0 = [0u8; 16];
@@ -191,19 +183,13 @@ fn derive_j0(h: &[u8; 16], iv: &[u8]) -> [u8; 16] {
         j0[15] = 0x01;
         j0
     } else {
-        // Pad IV to multiple of 16 bytes
-        let mut padded = Vec::from(iv);
-        let pad_len = if iv.len().is_multiple_of(16) {
-            0
-        } else {
-            16 - (iv.len() % 16)
-        };
-        padded.extend(std::iter::repeat_n(0u8, pad_len));
-        // Append 8 zero bytes then 8-byte big-endian length in bits
-        padded.extend_from_slice(&[0u8; 8]);
-        let iv_bits = (iv.len() as u64) * 8;
-        padded.extend_from_slice(&iv_bits.to_be_bytes());
-        ghash(h, &padded)
+        let mut state = GhashState::new(*h);
+        state.update_padded(iv);
+        let mut len_block = [0u8; 16];
+        let iv_bits = (iv.len() as u64).wrapping_mul(8);
+        len_block[8..].copy_from_slice(&iv_bits.to_be_bytes());
+        state.update_block(&len_block);
+        state.finish()
     }
 }
 
@@ -212,7 +198,7 @@ fn derive_j0(h: &[u8; 16], iv: &[u8]) -> [u8; 16] {
 /// # Arguments
 /// * `key` - AES key (16, 24, or 32 bytes)
 /// * `iv` - Initialization vector (typically 12 bytes; 32 bytes for TS SDK compat)
-/// * `plaintext` - Data to encrypt
+/// * `plaintext` - Data to encrypt (at most `(2^32 - 2) * 16` bytes per NIST SP 800-38D)
 /// * `aad` - Additional authenticated data (authenticated but not encrypted)
 ///
 /// # Returns
@@ -234,29 +220,35 @@ pub fn aes_gcm_encrypt(
             "IV must not be empty".to_string(),
         ));
     }
+    if (plaintext.len() as u64) > MAX_GCM_PLAINTEXT_LEN {
+        return Err(PrimitivesError::InvalidLength(
+            "AES-GCM plaintext exceeds NIST SP 800-38D maximum length".to_string(),
+        ));
+    }
 
-    let round_keys = aes_key_expansion(key)?;
+    let mut round_keys = aes_key_expansion(key)?;
 
     // H = AES(K, 0^128)
-    let h = aes_encrypt_block(&[0u8; 16], &round_keys);
+    let mut h = aes_encrypt_block(&[0u8; 16], &round_keys);
 
     // Derive J0
-    let j0 = derive_j0(&h, iv);
+    let mut j0 = derive_j0(&h, iv);
 
     // CTR encryption starting from inc(J0)
-    let ctr_start = increment_counter(&j0);
-    let ciphertext = gctr(plaintext, &ctr_start, &round_keys);
+    let mut ctr_start = increment_counter(&j0);
+    let mut result = gctr(plaintext, &ctr_start, &round_keys);
 
-    // Compute auth tag
-    let auth_input = build_auth_input_standard(aad, &ciphertext);
-    let s = ghash(&h, &auth_input);
-    let tag_bytes = gctr(&s, &j0, &round_keys);
-    let mut tag = [0u8; 16];
-    tag.copy_from_slice(&tag_bytes);
+    // Compute auth tag incrementally without copying ciphertext
+    let mut s = ghash_standard(&h, aad, &result);
+    let mut tag_bytes = gctr(&s, &j0, &round_keys);
+    result.extend_from_slice(&tag_bytes);
 
-    // Output: ciphertext || tag
-    let mut result = ciphertext;
-    result.extend_from_slice(&tag);
+    round_keys.zeroize();
+    h.zeroize();
+    j0.zeroize();
+    ctr_start.zeroize();
+    s.zeroize();
+    tag_bytes.zeroize();
     Ok(result)
 }
 
@@ -292,35 +284,45 @@ pub fn aes_gcm_decrypt(
     }
 
     let ct_len = ciphertext_with_tag.len() - 16;
+    if (ct_len as u64) > MAX_GCM_PLAINTEXT_LEN {
+        return Err(PrimitivesError::InvalidLength(
+            "AES-GCM ciphertext exceeds NIST SP 800-38D maximum length".to_string(),
+        ));
+    }
     let ciphertext = &ciphertext_with_tag[..ct_len];
     let provided_tag = &ciphertext_with_tag[ct_len..];
 
-    let round_keys = aes_key_expansion(key)?;
+    let mut round_keys = aes_key_expansion(key)?;
 
     // H = AES(K, 0^128)
-    let h = aes_encrypt_block(&[0u8; 16], &round_keys);
+    let mut h = aes_encrypt_block(&[0u8; 16], &round_keys);
 
     // Derive J0
-    let j0 = derive_j0(&h, iv);
+    let mut j0 = derive_j0(&h, iv);
 
-    // Recompute auth tag
-    let auth_input = build_auth_input_standard(aad, ciphertext);
-    let s = ghash(&h, &auth_input);
-    let computed_tag_bytes = gctr(&s, &j0, &round_keys);
+    // Recompute auth tag incrementally
+    let mut s = ghash_standard(&h, aad, ciphertext);
+    let mut computed_tag_bytes = gctr(&s, &j0, &round_keys);
 
-    // Constant-time tag comparison
-    let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= computed_tag_bytes[i] ^ provided_tag[i];
-    }
-    if diff != 0 {
+    // Constant-time tag comparison via subtle
+    let tag_ok = constant_time_eq(&computed_tag_bytes, provided_tag);
+    computed_tag_bytes.zeroize();
+    s.zeroize();
+    h.zeroize();
+
+    if !tag_ok {
+        round_keys.zeroize();
+        j0.zeroize();
         return Err(PrimitivesError::DecryptionFailed);
     }
 
     // CTR decryption
-    let ctr_start = increment_counter(&j0);
+    let mut ctr_start = increment_counter(&j0);
     let plaintext = gctr(ciphertext, &ctr_start, &round_keys);
 
+    round_keys.zeroize();
+    j0.zeroize();
+    ctr_start.zeroize();
     Ok(plaintext)
 }
 
@@ -347,22 +349,29 @@ pub fn aes_gcm_encrypt_ts_compat(
             "IV must not be empty".to_string(),
         ));
     }
+    if (plaintext.len() as u64) > MAX_GCM_PLAINTEXT_LEN {
+        return Err(PrimitivesError::InvalidLength(
+            "AES-GCM plaintext exceeds NIST SP 800-38D maximum length".to_string(),
+        ));
+    }
 
-    let round_keys = aes_key_expansion(key)?;
-    let h = aes_encrypt_block(&[0u8; 16], &round_keys);
-    let j0 = derive_j0(&h, iv);
-    let ctr_start = increment_counter(&j0);
-    let ciphertext = gctr(plaintext, &ctr_start, &round_keys);
+    let mut round_keys = aes_key_expansion(key)?;
+    let mut h = aes_encrypt_block(&[0u8; 16], &round_keys);
+    let mut j0 = derive_j0(&h, iv);
+    let mut ctr_start = increment_counter(&j0);
+    let mut result = gctr(plaintext, &ctr_start, &round_keys);
 
-    // TS SDK non-standard auth input
-    let auth_input = build_auth_input_ts_compat(&ciphertext);
-    let s = ghash(&h, &auth_input);
-    let tag_bytes = gctr(&s, &j0, &round_keys);
-    let mut tag = [0u8; 16];
-    tag.copy_from_slice(&tag_bytes);
+    // TS SDK non-standard auth input (streamed with zero heap allocation)
+    let mut s = ghash_ts_compat(&h, &result);
+    let mut tag_bytes = gctr(&s, &j0, &round_keys);
+    result.extend_from_slice(&tag_bytes);
 
-    let mut result = ciphertext;
-    result.extend_from_slice(&tag);
+    round_keys.zeroize();
+    h.zeroize();
+    j0.zeroize();
+    ctr_start.zeroize();
+    s.zeroize();
+    tag_bytes.zeroize();
     Ok(result)
 }
 
@@ -388,29 +397,39 @@ pub fn aes_gcm_decrypt_ts_compat(
     }
 
     let ct_len = ciphertext_with_tag.len() - 16;
+    if (ct_len as u64) > MAX_GCM_PLAINTEXT_LEN {
+        return Err(PrimitivesError::InvalidLength(
+            "AES-GCM ciphertext exceeds NIST SP 800-38D maximum length".to_string(),
+        ));
+    }
     let ciphertext = &ciphertext_with_tag[..ct_len];
     let provided_tag = &ciphertext_with_tag[ct_len..];
 
-    let round_keys = aes_key_expansion(key)?;
-    let h = aes_encrypt_block(&[0u8; 16], &round_keys);
-    let j0 = derive_j0(&h, iv);
+    let mut round_keys = aes_key_expansion(key)?;
+    let mut h = aes_encrypt_block(&[0u8; 16], &round_keys);
+    let mut j0 = derive_j0(&h, iv);
 
-    // TS SDK non-standard auth input
-    let auth_input = build_auth_input_ts_compat(ciphertext);
-    let s = ghash(&h, &auth_input);
-    let computed_tag_bytes = gctr(&s, &j0, &round_keys);
+    // TS SDK non-standard auth input (streamed with zero heap allocation)
+    let mut s = ghash_ts_compat(&h, ciphertext);
+    let mut computed_tag_bytes = gctr(&s, &j0, &round_keys);
 
-    let mut diff = 0u8;
-    for i in 0..16 {
-        diff |= computed_tag_bytes[i] ^ provided_tag[i];
-    }
-    if diff != 0 {
+    let tag_ok = constant_time_eq(&computed_tag_bytes, provided_tag);
+    computed_tag_bytes.zeroize();
+    s.zeroize();
+    h.zeroize();
+
+    if !tag_ok {
+        round_keys.zeroize();
+        j0.zeroize();
         return Err(PrimitivesError::DecryptionFailed);
     }
 
-    let ctr_start = increment_counter(&j0);
+    let mut ctr_start = increment_counter(&j0);
     let plaintext = gctr(ciphertext, &ctr_start, &round_keys);
 
+    round_keys.zeroize();
+    j0.zeroize();
+    ctr_start.zeroize();
     Ok(plaintext)
 }
 
@@ -685,7 +704,9 @@ mod tests {
     fn test_ghash_zero_input() {
         let h = [0u8; 16];
         let input = [0u8; 16];
-        let result = ghash(&h, &input);
+        let mut state = GhashState::new(h);
+        state.update_padded(&input);
+        let result = state.finish();
         assert_eq!(result, [0u8; 16]);
     }
 

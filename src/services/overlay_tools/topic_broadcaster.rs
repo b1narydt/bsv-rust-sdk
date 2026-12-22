@@ -6,20 +6,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
-use super::admin_token_template::OverlayAdminTokenTemplate;
+use super::admin_token_template::{validate_overlay_host_url, OverlayAdminTokenTemplate};
 use super::lookup_resolver::LookupResolver;
 use super::types::{
     AckPolicy, AckTopics, LookupAnswer, LookupQuestion, Network, TaggedBEEF,
     TopicBroadcasterConfig, STEAK,
 };
 use crate::services::ServicesError;
+use crate::transaction::beef::Beef;
 use crate::transaction::broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 use crate::transaction::broadcasters::util::{classify_reqwest_err, MAX_BODY_PREVIEW_CHARS};
 use crate::transaction::transaction::write_varint_to_vec;
@@ -29,6 +30,18 @@ use async_trait::async_trait;
 
 /// Maximum wait time for SHIP host discovery (ms).
 const MAX_SHIP_QUERY_TIMEOUT_MS: u64 = 5000;
+
+/// HTTP request timeout for SHIP `/submit` broadcasts (TS `SHIP_REQUEST_TIMEOUT_MS = 30_000`).
+const SHIP_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum STEAK response body size in bytes (TS `MAX_SHIP_RESPONSE_BYTES = 1 MiB`).
+const MAX_SHIP_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Maximum index entries per STEAK instruction array (TS `MAX_SHIP_INSTRUCTION_INDEXES = 4096`).
+const MAX_SHIP_INSTRUCTION_INDEXES: usize = 4096;
+
+/// Maximum topic entries in a STEAK response (TS `MAX_SHIP_TOPICS = 64`).
+const MAX_SHIP_TOPICS: usize = 64;
 
 /// Capacity of the in-flight broadcast channel. The channel only needs to
 /// fan one message out to N concurrent followers; a small bound is fine.
@@ -41,6 +54,15 @@ const IN_FLIGHT_CHANNEL_CAPACITY: usize = 16;
 /// service capacity, so tying the limit to cores would make the same client
 /// either too conservative or too aggressive depending on its host machine.
 const MAX_CONCURRENT_HOST_BROADCASTS: usize = 16;
+
+/// Facilitates transaction broadcasts to overlay hosts that return a STEAK.
+///
+/// Mirrors TS `OverlayBroadcastFacilitator` (`SHIPBroadcaster.ts:89-91`).
+#[async_trait]
+pub trait OverlayBroadcastFacilitator: Send + Sync {
+    /// Submit `tagged_beef` to `host` and return the host's STEAK acknowledgment.
+    async fn send(&self, host: &str, tagged_beef: &TaggedBEEF) -> Result<STEAK, ServicesError>;
+}
 
 async fn indexed<Fut>(index: usize, future: Fut) -> (usize, Fut::Output)
 where
@@ -98,10 +120,11 @@ type DiscoveryResult = Result<HashMap<String, HashSet<String>>, String>;
 
 struct InterestedHostsCache {
     cached: Option<InterestedHostsCacheEntry>,
-    /// Sender side of an in-flight SHIP query. While present, concurrent
-    /// callers subscribe and await the leader's broadcast rather than
-    /// firing duplicate queries (`SHIPBroadcaster.ts:478-489`).
-    in_flight: Option<broadcast::Sender<DiscoveryResult>>,
+    /// Sender side of an in-flight SHIP query paired with a monotonic leader ID.
+    /// While present, concurrent callers subscribe and await the leader's
+    /// broadcast rather than firing duplicate queries (`SHIPBroadcaster.ts:478-489`).
+    in_flight: Option<(u64, broadcast::Sender<DiscoveryResult>)>,
+    next_leader_id: u64,
 }
 
 impl InterestedHostsCache {
@@ -109,6 +132,42 @@ impl InterestedHostsCache {
         Self {
             cached: None,
             in_flight: None,
+            next_leader_id: 0,
+        }
+    }
+}
+
+/// RAII guard ensuring `InterestedHostsCache.in_flight` is always cleared if the
+/// leader future is cancelled or panics while awaiting SHIP discovery (F-04).
+struct InFlightLeaderGuard<'a> {
+    cache: &'a StdMutex<InterestedHostsCache>,
+    leader_id: u64,
+    armed: bool,
+}
+
+impl InFlightLeaderGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .in_flight
+            .as_ref()
+            .is_some_and(|(id, _)| *id == self.leader_id)
+        {
+            if let Some((_, tx)) = guard.in_flight.take() {
+                let _ = tx.send(Err("SHIP host discovery leader was cancelled".to_string()));
+            }
         }
     }
 }
@@ -122,6 +181,8 @@ pub struct TopicBroadcaster {
     topics: Vec<String>,
     /// HTTP client (reused).
     client: reqwest::Client,
+    /// Optional custom broadcast facilitator (for testing or custom transports).
+    facilitator: Option<Arc<dyn OverlayBroadcastFacilitator>>,
     /// Lookup resolver for SHIP host discovery.
     resolver: LookupResolver,
     /// Compound acknowledgment policy (matches TS three-field shape).
@@ -130,9 +191,10 @@ pub struct TopicBroadcaster {
     network: Network,
     /// Whether to allow plain HTTP.
     allow_http: bool,
-    /// 5-min host-discovery cache + in-flight dedup. Wrapped in `Arc<Mutex>`
-    /// so concurrent broadcasts on the same broadcaster instance share state.
-    cache: Arc<Mutex<InterestedHostsCache>>,
+    /// 5-min host-discovery cache + in-flight dedup. Wrapped in `Arc<StdMutex>`
+    /// (never held across `.await`) so concurrent broadcasts share state and
+    /// `InFlightLeaderGuard::drop` can clear `in_flight` synchronously on cancellation.
+    cache: Arc<StdMutex<InterestedHostsCache>>,
     /// TTL applied to a successful SHIP query result (TS `5 * 60 * 1000` ms).
     interested_hosts_ttl: Duration,
     /// When set, short-circuits SHIP discovery and broadcasts directly to
@@ -161,17 +223,31 @@ impl TopicBroadcaster {
             ));
         }
         let allow_http = config.network == Network::Local;
+        let timeout = Duration::from_secs(SHIP_REQUEST_TIMEOUT_SECS);
+        let client = if allow_http {
+            crate::http_client::build_http_client(timeout)
+        } else {
+            crate::http_client::build_public_http_client(timeout)
+        };
+
         Ok(TopicBroadcaster {
             topics,
-            client: reqwest::Client::new(),
+            client,
+            facilitator: None,
             resolver,
             ack_policy: config.ack_policy,
             network: config.network,
             allow_http,
-            cache: Arc::new(Mutex::new(InterestedHostsCache::new())),
+            cache: Arc::new(StdMutex::new(InterestedHostsCache::new())),
             interested_hosts_ttl: Duration::from_millis(config.interested_hosts_ttl_ms),
             manual_hosts: None,
         })
+    }
+
+    /// Attach a custom [`OverlayBroadcastFacilitator`] to handle `/submit` calls.
+    pub fn with_facilitator(mut self, facilitator: Arc<dyn OverlayBroadcastFacilitator>) -> Self {
+        self.facilitator = Some(facilitator);
+        self
     }
 
     /// Find hosts interested in the configured topics via SHIP lookup.
@@ -212,8 +288,12 @@ impl TopicBroadcaster {
         // Decide our role: cache hit (return immediately), follower (await
         // leader's broadcast), or leader (fetch + publish).
         let mut follower_rx: Option<broadcast::Receiver<DiscoveryResult>> = None;
+        let mut leader_id: Option<u64> = None;
         {
-            let mut guard = self.cache.lock().await;
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
             if let Some(entry) = &guard.cached {
                 if entry.expires_at > Instant::now() {
@@ -221,24 +301,21 @@ impl TopicBroadcaster {
                 }
             }
 
-            if let Some(tx) = &guard.in_flight {
+            if let Some((_, tx)) = &guard.in_flight {
                 follower_rx = Some(tx.subscribe());
             } else {
                 // We are the leader: install the in-flight slot, drop the
                 // lock (so followers can subscribe), then fetch.
                 let (tx, _initial_rx) = broadcast::channel(IN_FLIGHT_CHANNEL_CAPACITY);
-                guard.in_flight = Some(tx);
+                guard.next_leader_id = guard.next_leader_id.wrapping_add(1);
+                let id = guard.next_leader_id;
+                guard.in_flight = Some((id, tx));
+                leader_id = Some(id);
             }
         }
 
         if let Some(mut rx) = follower_rx {
             // Follower path: await the leader's published Result.
-            //
-            // F32-20 (Quaakee): the channel now carries `Result<_, String>`
-            // so the leader's actual error (timeout / lookup-server 5xx /
-            // BEEF decode failure) propagates rather than collapsing to
-            // `RecvError::Closed`. `Err(RecvError)` itself only fires if
-            // the leader panicked before sending (channel dropped).
             return match rx.recv().await {
                 Ok(Ok(hosts)) => Ok((hosts, 0)),
                 Ok(Err(msg)) => Err(ServicesError::Overlay(format!(
@@ -250,6 +327,14 @@ impl TopicBroadcaster {
             };
         }
 
+        // Arm the cancellation/panic guard immediately before any `.await` so
+        // dropping the leader future clears `in_flight` and wakes followers.
+        let mut leader_guard = InFlightLeaderGuard {
+            cache: &self.cache,
+            leader_id: leader_id.expect("leader path always assigns leader_id"),
+            armed: true,
+        };
+
         // Leader path: do the SHIP query OUTSIDE the cache lock so followers
         // can subscribe in the meantime.
         let result = self.fetch_interested_hosts().await;
@@ -257,27 +342,36 @@ impl TopicBroadcaster {
         // Re-acquire and publish: write the cache on success, clear the
         // in-flight slot in either case (matches TS finally-block at
         // SHIPBroadcaster.ts:487-488).
-        let mut guard = self.cache.lock().await;
-        let tx_opt = guard.in_flight.take();
-        match &result {
-            Ok((hosts, _decode_failures)) => {
-                guard.cached = Some(InterestedHostsCacheEntry {
-                    hosts: hosts.clone(),
-                    expires_at: Instant::now() + self.interested_hosts_ttl,
-                });
-                if let Some(tx) = &tx_opt {
-                    let _ = tx.send(Ok(hosts.clone()));
+        let tx_opt = {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            leader_guard.disarm();
+            let tx_opt = guard.in_flight.take().map(|(_, tx)| tx);
+            match &result {
+                Ok((hosts, _decode_failures)) => {
+                    if let Some(expires_at) = Instant::now().checked_add(self.interested_hosts_ttl)
+                    {
+                        guard.cached = Some(InterestedHostsCacheEntry {
+                            hosts: hosts.clone(),
+                            expires_at,
+                        });
+                    }
+                    if let Some(tx) = &tx_opt {
+                        let _ = tx.send(Ok(hosts.clone()));
+                    }
+                }
+                Err(e) => {
+                    // Send the error string so followers don't await forever
+                    // and don't silently retry past a sustained outage.
+                    if let Some(tx) = &tx_opt {
+                        let _ = tx.send(Err(e.to_string()));
+                    }
                 }
             }
-            Err(e) => {
-                // Send the error string so followers don't await forever
-                // and don't silently retry past a sustained outage.
-                if let Some(tx) = &tx_opt {
-                    let _ = tx.send(Err(e.to_string()));
-                }
-            }
-        }
-        drop(guard);
+            tx_opt
+        };
         drop(tx_opt);
 
         result
@@ -286,13 +380,8 @@ impl TopicBroadcaster {
     /// Inner SHIP-query implementation, factored out so
     /// [`Self::find_interested_hosts`] can wrap it in cache + dedup logic.
     ///
-    /// **Panic-safety invariant:** this function must not panic. A panic
-    /// would unwind past [`Self::find_interested_hosts`]'s post-await
-    /// `lock().await`, leaking the `in_flight = Some(tx)` slot — followers
-    /// blocked on `rx.recv()` would receive `Closed` only when the channel
-    /// is dropped, but new callers would still see the stale leader marker
-    /// and subscribe forever. Today the body uses only `?` propagation and
-    /// `saturating_add`; preserve this discipline if you add new operations.
+    /// Cancellation and panic cleanup of `in_flight` is enforced by
+    /// [`InFlightLeaderGuard`] in [`Self::find_interested_hosts`].
     async fn fetch_interested_hosts(
         &self,
     ) -> Result<(HashMap<String, HashSet<String>>, usize), ServicesError> {
@@ -312,9 +401,11 @@ impl TopicBroadcaster {
 
         if let LookupAnswer::OutputList { outputs } = answer {
             for output in &outputs {
-                match OverlayAdminTokenTemplate::decode_from_beef(
+                match OverlayAdminTokenTemplate::decode_from_beef_verified(
                     &output.beef,
                     output.output_index as usize,
+                    Some("SHIP"),
+                    self.allow_http,
                 ) {
                     Ok(parsed) => {
                         if parsed.protocol == "SHIP"
@@ -342,48 +433,71 @@ impl TopicBroadcaster {
         Ok((results, decode_failures))
     }
 
-    /// Send tagged BEEF to a host and return the STEAK acknowledgment.
+    /// Send tagged BEEF to a host and return the validated STEAK acknowledgment.
     ///
     /// When `tagged_beef.off_chain_values` is `Some`, the request body is
     /// `varint(beef.len()) || beef || off_chain_values` and the
     /// `x-includes-off-chain-values: true` header is added (matches TS
-    /// `HTTPSOverlayBroadcastFacilitator` at `SHIPBroadcaster.ts:100-110`).
+    /// `HTTPSOverlayBroadcastFacilitator` at `SHIPBroadcaster.ts:445-451`).
     /// Otherwise the body is the raw BEEF and no extra header is set.
+    #[cfg(test)]
     async fn send_to_host(
         &self,
         host: &str,
         tagged_beef: &TaggedBEEF,
     ) -> Result<STEAK, ServicesError> {
-        if !self.allow_http && !host.starts_with("https:") {
-            return Err(ServicesError::Http(format!(
-                "HTTPS required but host URL is: {host}"
-            )));
+        self.send_to_host_parts(
+            host,
+            &tagged_beef.beef,
+            &tagged_beef.topics,
+            tagged_beef.off_chain_values.as_deref(),
+        )
+        .await
+    }
+
+    async fn send_to_host_parts(
+        &self,
+        host: &str,
+        beef: &[u8],
+        topics: &[String],
+        off_chain_values: Option<&[u8]>,
+    ) -> Result<STEAK, ServicesError> {
+        if let Some(ref facilitator) = self.facilitator {
+            let tagged_beef = TaggedBEEF {
+                beef: beef.to_vec(),
+                topics: topics.to_vec(),
+                off_chain_values: off_chain_values.map(|v| v.to_vec()),
+            };
+            let steak = facilitator.send(host, &tagged_beef).await?;
+            validate_steak(&steak, topics)?;
+            return Ok(steak);
         }
 
-        let url = format!("{host}/submit");
-        let topics_json = serde_json::to_string(&tagged_beef.topics).map_err(|e| {
-            ServicesError::Serialization(format!("failed to serialize X-Topics: {e}"))
-        })?;
+        let normalized_host = validate_overlay_host_url(host, self.allow_http)?;
+        let url = format!("{normalized_host}/submit");
+
+        // OpenAPI "simple" array encoding: comma-separated topic names (TS SHIPBroadcaster.ts:442).
+        let x_topics = topics.join(",");
 
         let mut request = self
             .client
             .post(&url)
             .header("Content-Type", "application/octet-stream")
-            .header("X-Topics", topics_json);
+            .header("X-Topics", x_topics);
 
-        let body = if let Some(off_chain) = tagged_beef.off_chain_values.as_deref() {
+        let body = if let Some(off_chain) = off_chain_values {
             // varint(beef.len()) || beef || off_chain. The off-chain blob
             // has no internal length prefix; the receiver consumes BEEF up
             // to the varint-declared length and treats the remainder of
             // the body as the off-chain payload.
             request = request.header("x-includes-off-chain-values", "true");
-            let mut framed = Vec::with_capacity(9 + tagged_beef.beef.len() + off_chain.len());
-            write_varint_to_vec(&mut framed, tagged_beef.beef.len() as u64);
-            framed.extend_from_slice(&tagged_beef.beef);
+            let mut framed = Vec::with_capacity(9 + beef.len() + off_chain.len());
+            write_varint_to_vec(&mut framed, beef.len() as u64);
+            framed.extend_from_slice(beef);
             framed.extend_from_slice(off_chain);
             framed
         } else {
-            tagged_beef.beef.clone()
+            beef.to_vec()
         };
 
         let response = request.body(body).send().await.map_err(|e| {
@@ -395,17 +509,32 @@ impl TopicBroadcaster {
         })?;
 
         if response.status().is_success() {
-            response
-                .json::<STEAK>()
+            let raw = crate::http_client::read_bounded_bytes(response, MAX_SHIP_RESPONSE_BYTES)
                 .await
-                .map_err(|e| ServicesError::Serialization(e.to_string()))
+                .map_err(|e| {
+                    if e.contains("exceeds maximum allowed") {
+                        ServicesError::Http(
+                            "SHIP response exceeds maximum permitted size".to_string(),
+                        )
+                    } else {
+                        ServicesError::Http(e)
+                    }
+                })?;
+            let steak: STEAK = serde_json::from_slice(&raw)
+                .map_err(|e| ServicesError::Serialization(e.to_string()))?;
+            validate_steak(&steak, topics)?;
+            Ok(steak)
         } else {
             // F32-14 (Quaakee): read non-2xx body for diagnostic. Overlay
             // hosts emit `{"error": ..., "code": ...}` on failure;
             // previously the body was dropped. Bounded preview keeps memory
             // safe and parity-preserves TS at the diagnostic level.
             let status = response.status();
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = crate::http_client::read_bounded_error_preview(
+                response,
+                MAX_BODY_PREVIEW_CHARS.saturating_mul(4),
+            )
+            .await;
             let preview: String = body_text.chars().take(MAX_BODY_PREVIEW_CHARS).collect();
             Err(ServicesError::Http(format!(
                 "Broadcast failed: HTTP {status}: {preview}"
@@ -519,21 +648,22 @@ enum AckMode {
 }
 
 impl TopicBroadcaster {
-    /// Broadcast pre-built BEEF bytes to overlay services via SHIP.
+    /// Broadcast pre-built BEEF (or AtomicBEEF) bytes to overlay services via SHIP.
     ///
-    /// Use this when you already have valid BEEF bytes (e.g. from `create_action`
-    /// or `sign_action`) and want to avoid the `Transaction → to_beef()` round-trip.
-    /// The `txid` parameter is used in the success response.
+    /// Accepts either standard BRC-62 BEEF (`BEEF_V1`/`BEEF_V2`) or BRC-95
+    /// AtomicBEEF (e.g. `create_action`/`sign_action` `result.tx`). Any
+    /// AtomicBEEF prefix (`0x01010101 || txid`) is stripped and re-serialized
+    /// as plain BRC-62 BEEF before submission to SHIP `/submit` (fixing Issue #16).
     pub async fn broadcast_beef(
         &self,
         beef: Vec<u8>,
     ) -> Result<BroadcastResponse, BroadcastFailure> {
-        let txid = parse_beef_for_txid(&beef)?;
-        self.broadcast_beef_inner(beef, None, txid).await
+        let (txid, normalized_beef) = normalize_beef_for_ship(&beef)?;
+        self.broadcast_beef_inner(normalized_beef, None, txid).await
     }
 
     /// Like [`Self::broadcast_beef`] but also forwards an off-chain payload
-    /// alongside the BEEF body. Mirrors TS
+    /// alongside the normalized BEEF body. Mirrors TS
     /// `SHIPBroadcaster.ts:177` (`tx.metadata.get('OffChainValues')`) — the
     /// Rust SDK has no `Transaction` metadata facility, so callers pass
     /// the off-chain blob explicitly.
@@ -546,8 +676,8 @@ impl TopicBroadcaster {
         beef: Vec<u8>,
         off_chain_values: Vec<u8>,
     ) -> Result<BroadcastResponse, BroadcastFailure> {
-        let txid = parse_beef_for_txid(&beef)?;
-        self.broadcast_beef_inner(beef, Some(off_chain_values), txid)
+        let (txid, normalized_beef) = normalize_beef_for_ship(&beef)?;
+        self.broadcast_beef_inner(normalized_beef, Some(off_chain_values), txid)
             .await
     }
 
@@ -594,21 +724,22 @@ impl TopicBroadcaster {
         // Keep host submissions concurrent, but cap the remote-controlled
         // fan-out. Every result is awaited and collected; completion never
         // short-circuits the remaining hosts.
+        let beef_slice = beef.as_slice();
+        let off_chain_slice = off_chain_values.as_deref();
         let host_results =
             collect_bounded_host_fanout(interested_hosts.iter(), |(host, topics)| {
-                let tagged_beef = TaggedBEEF {
-                    beef: beef.clone(),
-                    topics: topics.iter().cloned().collect(),
-                    off_chain_values: off_chain_values.clone(),
-                };
+                let topics_vec: Vec<String> = topics.iter().cloned().collect();
                 async move {
-                    let result = self.send_to_host(host, &tagged_beef).await;
+                    let result = self
+                        .send_to_host_parts(host, beef_slice, &topics_vec, off_chain_slice)
+                        .await;
                     (host.clone(), result)
                 }
             })
             .await;
 
-        let mut host_acks: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut host_acks: HashMap<String, HashSet<String>> =
+            HashMap::with_capacity(interested_hosts.len());
         let mut success_count = 0u32;
         let mut host_errors: Vec<(String, String)> = Vec::new();
 
@@ -632,6 +763,10 @@ impl TopicBroadcaster {
                     success_count += 1;
                 }
                 Err(e) => {
+                    // Record every interested host (including failed/timed-out hosts)
+                    // with an empty ack set so `require_from_all_hosts` cannot be
+                    // silently bypassed (TS SHIPBroadcaster.ts:615-616).
+                    host_acks.insert(host.clone(), HashSet::new());
                     host_errors.push((host, e.to_string()));
                 }
             }
@@ -727,25 +862,93 @@ impl Broadcaster for TopicBroadcaster {
     }
 }
 
-/// Parse BEEF bytes into a [`Transaction`] just to extract the txid for the
-/// success response. Returns the same `ERR_BEEF_PARSE`/`ERR_TXID_COMPUTE`
-/// failure codes that `broadcast_beef`/`broadcast_beef_with_off_chain`
-/// surface to callers.
+/// Validate a STEAK acknowledgment returned by a SHIP overlay host (TS `#1529`).
+///
+/// Rejects:
+/// - empty `{}` STEAK responses
+/// - STEAKs with too many topic keys (`> MAX_SHIP_TOPICS`)
+/// - STEAKs acknowledging topics not included in the submission
+/// - instruction arrays exceeding `MAX_SHIP_INSTRUCTION_INDEXES` or containing duplicate indices
+pub fn validate_steak(steak: &STEAK, submitted_topics: &[String]) -> Result<(), ServicesError> {
+    if steak.is_empty() {
+        return Err(ServicesError::Overlay(
+            "SHIP response returned an empty STEAK object".to_string(),
+        ));
+    }
+    if steak.len() > MAX_SHIP_TOPICS {
+        return Err(ServicesError::Overlay(
+            "SHIP response contains too many topics".to_string(),
+        ));
+    }
+    let allowed: HashSet<&str> = submitted_topics.iter().map(String::as_str).collect();
+    for (topic, instructions) in steak {
+        if !allowed.contains(topic.as_str()) {
+            return Err(ServicesError::Overlay(format!(
+                "SHIP response acknowledged unexpected topic: {topic}"
+            )));
+        }
+        validate_instruction_indices(&instructions.outputs_to_admit, "outputsToAdmit")?;
+        validate_instruction_indices(&instructions.coins_to_retain, "coinsToRetain")?;
+        if let Some(ref removed) = instructions.coins_removed {
+            validate_instruction_indices(removed, "coinsRemoved")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_instruction_indices(indices: &[u32], label: &str) -> Result<(), ServicesError> {
+    if indices.len() > MAX_SHIP_INSTRUCTION_INDEXES {
+        return Err(ServicesError::Overlay(format!(
+            "SHIP {label} exceeds maximum permitted index count"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(indices.len());
+    for &idx in indices {
+        if !seen.insert(idx) {
+            return Err(ServicesError::Overlay(format!(
+                "SHIP {label} contains duplicate index {idx}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parse BEEF or AtomicBEEF bytes, resolve the subject `txid`, and re-serialize
+/// as standard BRC-62 BEEF (`BEEF_V1`/`BEEF_V2`, without any `0x01010101 || txid`
+/// AtomicBEEF wrapper) for SHIP `/submit`.
 #[allow(clippy::result_large_err)]
-fn parse_beef_for_txid(beef: &[u8]) -> Result<String, BroadcastFailure> {
-    let beef_hex: String = beef.iter().map(|b| format!("{b:02x}")).collect();
-    let tx = Transaction::from_beef(&beef_hex).map_err(|e| BroadcastFailure {
-        status: 0,
-        code: "ERR_BEEF_PARSE".to_string(),
-        description: format!("Failed to parse BEEF: {e}"),
-        ..Default::default()
-    })?;
-    tx.id().map_err(|e| BroadcastFailure {
-        status: 0,
-        code: "ERR_TXID_COMPUTE".to_string(),
-        description: format!("Failed to compute txid from BEEF: {e}"),
-        ..Default::default()
-    })
+fn normalize_beef_for_ship(beef: &[u8]) -> Result<(String, Vec<u8>), BroadcastFailure> {
+    let parsed =
+        Beef::from_binary(&mut std::io::Cursor::new(beef)).map_err(|e| BroadcastFailure {
+            status: 0,
+            code: "ERR_BEEF_PARSE".to_string(),
+            description: format!("Failed to parse BEEF: {e}"),
+            ..Default::default()
+        })?;
+
+    let txid = parsed
+        .atomic_txid
+        .clone()
+        .or_else(|| parsed.txs.last().map(|t| t.txid.clone()))
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| BroadcastFailure {
+            status: 0,
+            code: "ERR_BEEF_PARSE".to_string(),
+            description: "BEEF contains no transactions".to_string(),
+            ..Default::default()
+        })?;
+
+    let mut normalized = Vec::new();
+    parsed
+        .to_binary(&mut normalized)
+        .map_err(|e| BroadcastFailure {
+            status: 0,
+            code: "ERR_BEEF_SERIALIZE".to_string(),
+            description: format!("Failed to serialize normalized BEEF: {e}"),
+            ..Default::default()
+        })?;
+
+    Ok((txid, normalized))
 }
 
 /// Test-only helpers that bypass `LookupResolver`-based SHIP discovery so
@@ -911,10 +1114,10 @@ mod tests {
 
     /// Wire-form parity test (low-level): asserts that the outbound HTTP
     /// request from `send_to_host` matches canonical @bsv/sdk
-    /// SHIPBroadcaster.ts (lines 96-99):
+    /// SHIPBroadcaster.ts:
     ///   POST <host>/submit
     ///   Content-Type: application/octet-stream
-    ///   X-Topics: JSON-stringified topics array (e.g. `["tm_test"]`)
+    ///   X-Topics: comma-separated topic names (OpenAPI simple array encoding, e.g. `tm_test`)
     ///   Body: binary BEEF bytes
     ///
     /// This test only covers the wire form of a single send, not the full
@@ -932,9 +1135,8 @@ mod tests {
         // BEEF magic = 0x100BEEF in little-endian: [EF, BE, 00, 01]
         let fake_beef: Vec<u8> = vec![0xEF, 0xBE, 0x00, 0x01, 0x00];
 
-        // The canonical wire format sends X-Topics as a JSON-stringified array.
-        // For topics = ["tm_test"], X-Topics must be the string: ["tm_test"]
-        let expected_x_topics = r#"["tm_test"]"#;
+        // OpenAPI simple array encoding sends comma-separated topic names (TS SHIPBroadcaster.ts:442).
+        let expected_x_topics = "tm_test";
 
         Mock::given(method("POST"))
             .and(path("/submit"))
@@ -1001,7 +1203,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/submit"))
             .and(header("Content-Type", "application/octet-stream"))
-            .and(header("X-Topics", r#"["tm_test"]"#))
+            .and(header("X-Topics", "tm_test"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "tm_test": { "outputsToAdmit": [0], "coinsToRetain": [] }
             })))
@@ -1487,7 +1689,7 @@ mod tests {
 
         // Pre-populate the cache with a known result valid for 5 minutes.
         {
-            let mut guard = broadcaster.cache.lock().await;
+            let mut guard = broadcaster.cache.lock().unwrap();
             let mut hosts = HashMap::new();
             let mut topics = HashSet::new();
             topics.insert("tm_test".to_string());
@@ -1523,7 +1725,7 @@ mod tests {
         .unwrap();
 
         {
-            let mut guard = broadcaster.cache.lock().await;
+            let mut guard = broadcaster.cache.lock().unwrap();
             let mut hosts = HashMap::new();
             let mut topics = HashSet::new();
             topics.insert("tm_test".to_string());
@@ -1577,7 +1779,7 @@ mod tests {
 
         let result = broadcaster.find_interested_hosts().await;
 
-        let guard = broadcaster.cache.lock().await;
+        let guard = broadcaster.cache.lock().unwrap();
         assert!(
             guard.in_flight.is_none(),
             "in_flight slot must be cleared after the leader runs (TS finally semantics)"
@@ -1854,5 +2056,206 @@ mod tests {
             .expect("broadcast_beef_with_off_chain should succeed");
         assert_eq!(resp.status, "success");
         mock_server.verify().await;
+    }
+
+    /// F-04 regression: cancelling the in-flight leader future during
+    /// `find_interested_hosts` must clear `in_flight` via `InFlightLeaderGuard`,
+    /// wake waiting followers, and allow subsequent calls to succeed.
+    #[cfg(feature = "network")]
+    #[tokio::test]
+    async fn test_find_interested_hosts_cancelled_leader_clears_in_flight_and_unblocks() {
+        use crate::services::overlay_tools::types::LookupResolverConfig;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+
+        // First call hangs long enough for us to attach a follower and abort the leader.
+        Mock::given(method("POST"))
+            .and(path("/lookup"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(serde_json::json!({
+                        "type": "output-list",
+                        "outputs": []
+                    })),
+            )
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+
+        // Subsequent call responds immediately.
+        Mock::given(method("POST"))
+            .and(path("/lookup"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "output-list",
+                "outputs": []
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let mut additional_hosts = HashMap::new();
+        additional_hosts.insert("ls_ship".to_string(), vec![mock_server.uri()]);
+        let resolver = LookupResolver::new(LookupResolverConfig {
+            network: Network::Local,
+            additional_hosts,
+            ..Default::default()
+        });
+        let broadcaster = Arc::new(
+            TopicBroadcaster::new(
+                vec!["tm_test".to_string()],
+                TopicBroadcasterConfig {
+                    network: Network::Testnet,
+                    ack_policy: AckPolicy::fire_and_forget(),
+                    ..Default::default()
+                },
+                resolver,
+            )
+            .unwrap(),
+        );
+
+        let b_leader = Arc::clone(&broadcaster);
+        let leader_handle = tokio::spawn(async move { b_leader.find_interested_hosts().await });
+
+        // Wait until the leader has registered `in_flight`.
+        let mut entered = false;
+        for _ in 0..100 {
+            if broadcaster.cache.lock().unwrap().in_flight.is_some() {
+                entered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entered, "leader should register in_flight slot");
+
+        // Attach a follower while the leader is in-flight.
+        let b_follower = Arc::clone(&broadcaster);
+        let follower_handle = tokio::spawn(async move { b_follower.find_interested_hosts().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Cancel the leader mid-flight.
+        leader_handle.abort();
+        let _ = leader_handle.await;
+
+        // Guard drop must clear `in_flight` immediately.
+        assert!(
+            broadcaster.cache.lock().unwrap().in_flight.is_none(),
+            "in_flight must be cleared when leader is cancelled"
+        );
+
+        // Follower must wake promptly instead of deadlocking.
+        let follower_res = tokio::time::timeout(Duration::from_millis(500), follower_handle)
+            .await
+            .expect("follower must not deadlock after leader cancellation")
+            .expect("follower task should not panic");
+        assert!(
+            follower_res.is_err(),
+            "follower should receive error when leader is cancelled"
+        );
+
+        // A fresh call must elect a new leader and succeed cleanly.
+        let recovery_res =
+            tokio::time::timeout(Duration::from_secs(2), broadcaster.find_interested_hosts())
+                .await
+                .expect("subsequent find_interested_hosts must not hang");
+        assert!(
+            recovery_res.is_ok(),
+            "subsequent call should succeed after cancelled leader: {:?}",
+            recovery_res.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_require_from_all_hosts_fails_when_one_of_two_hosts_errors() {
+        struct OneOkOneFailFacilitator {
+            ok_host: String,
+        }
+
+        #[async_trait]
+        impl OverlayBroadcastFacilitator for OneOkOneFailFacilitator {
+            async fn send(
+                &self,
+                host: &str,
+                _tagged_beef: &TaggedBEEF,
+            ) -> Result<STEAK, ServicesError> {
+                if host == self.ok_host {
+                    let mut steak = STEAK::new();
+                    steak.insert(
+                        "tm_test".to_string(),
+                        crate::services::overlay_tools::AdmittanceInstructions {
+                            outputs_to_admit: vec![0],
+                            coins_to_retain: vec![],
+                            coins_removed: None,
+                        },
+                    );
+                    Ok(steak)
+                } else {
+                    Err(ServicesError::Http("simulated HTTP 500".into()))
+                }
+            }
+        }
+
+        let mut manual_hosts = HashMap::new();
+        manual_hosts.insert(
+            "https://host-a.example".to_string(),
+            HashSet::from(["tm_test".to_string()]),
+        );
+        manual_hosts.insert(
+            "https://host-b.example".to_string(),
+            HashSet::from(["tm_test".to_string()]),
+        );
+
+        let broadcaster = TopicBroadcaster::new_with_manual_hosts(
+            vec!["tm_test".to_string()],
+            TopicBroadcasterConfig {
+                network: Network::Mainnet,
+                ack_policy: AckPolicy {
+                    require_from_all_hosts: Some(AckTopics::All),
+                    require_from_any_host: None,
+                    require_from_specific_hosts: HashMap::new(),
+                },
+                ..Default::default()
+            },
+            LookupResolver::for_network(Network::Local),
+            manual_hosts,
+        )
+        .expect("broadcaster")
+        .with_facilitator(Arc::new(OneOkOneFailFacilitator {
+            ok_host: "https://host-a.example".to_string(),
+        }));
+
+        let mut tx = Transaction::new();
+        tx.add_input(crate::transaction::TransactionInput {
+            source_txid: Some("00".repeat(32)),
+            source_output_index: 0,
+            ..Default::default()
+        })
+        .expect("add_input");
+        tx.add_output(crate::transaction::TransactionOutput {
+            satoshis: Some(1000),
+            locking_script: crate::script::locking_script::LockingScript::from_binary(&[0x51]),
+            ..Default::default()
+        })
+        .expect("add_output");
+        let txid = tx.id().expect("txid");
+        let leaf = crate::transaction::merkle_path::MerklePathLeaf {
+            offset: 0,
+            hash: Some(txid),
+            txid: true,
+            duplicate: false,
+        };
+        tx.merkle_path = Some(
+            crate::transaction::merkle_path::MerklePath::new(100, vec![vec![leaf]])
+                .expect("merkle path"),
+        );
+        let beef = tx.to_beef().expect("valid beef");
+        let err = broadcaster
+            .broadcast_beef(beef)
+            .await
+            .expect_err("must fail when 1 of 2 hosts fails under require_from_all_hosts");
+        assert_eq!(err.code, "ERR_REQUIRE_ACK_FROM_ALL_HOSTS_FAILED");
     }
 }

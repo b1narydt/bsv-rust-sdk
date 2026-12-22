@@ -12,37 +12,32 @@ pub fn serialize_prove_certificate_args(
 ) -> Result<Vec<u8>, WalletError> {
     serialize_to_vec(|w| {
         // Certificate type (32 bytes)
-        write_raw_bytes(
-            w,
-            args.certificate
-                .cert_type
-                .as_ref()
-                .expect("cert_type required")
-                .bytes(),
-        )?;
+        let cert_type = args
+            .certificate
+            .cert_type
+            .as_ref()
+            .ok_or_else(|| WalletError::InvalidParameter("cert_type required".to_string()))?;
+        write_raw_bytes(w, cert_type.bytes())?;
         // Subject (33 bytes)
-        write_public_key(
-            w,
-            args.certificate.subject.as_ref().expect("subject required"),
-        )?;
+        let subject = args
+            .certificate
+            .subject
+            .as_ref()
+            .ok_or_else(|| WalletError::InvalidParameter("subject required".to_string()))?;
+        write_public_key(w, subject)?;
         // Serial number (32 bytes)
-        write_raw_bytes(
-            w,
-            &args
-                .certificate
-                .serial_number
-                .as_ref()
-                .expect("serial_number required")
-                .0,
-        )?;
+        let serial_number =
+            args.certificate.serial_number.as_ref().ok_or_else(|| {
+                WalletError::InvalidParameter("serial_number required".to_string())
+            })?;
+        write_raw_bytes(w, &serial_number.0)?;
         // Certifier (33 bytes)
-        write_public_key(
-            w,
-            args.certificate
-                .certifier
-                .as_ref()
-                .expect("certifier required"),
-        )?;
+        let certifier = args
+            .certificate
+            .certifier
+            .as_ref()
+            .ok_or_else(|| WalletError::InvalidParameter("certifier required".to_string()))?;
+        write_public_key(w, certifier)?;
         // Revocation outpoint
         if let Some(ref outpoint) = args.certificate.revocation_outpoint {
             write_outpoint(w, outpoint)?;
@@ -108,7 +103,7 @@ pub fn deserialize_prove_certificate_args(
     };
     // Fields
     let fields_len = read_varint(&mut r)?;
-    let mut fields = IndexMap::with_capacity(fields_len as usize);
+    let mut fields = IndexMap::with_capacity(bounded_capacity(fields_len)?);
     for _ in 0..fields_len {
         let key = String::from_utf8(read_bytes(&mut r)?)
             .map_err(|e| WalletError::Internal(e.to_string()))?;
@@ -118,7 +113,7 @@ pub fn deserialize_prove_certificate_args(
     }
     // Fields to reveal
     let reveal_len = read_varint(&mut r)?;
-    let mut fields_to_reveal = Vec::with_capacity(reveal_len as usize);
+    let mut fields_to_reveal = Vec::with_capacity(bounded_capacity(reveal_len)?);
     for _ in 0..reveal_len {
         let field = String::from_utf8(read_bytes(&mut r)?)
             .map_err(|e| WalletError::Internal(e.to_string()))?;
@@ -173,7 +168,7 @@ pub fn deserialize_prove_certificate_result(
 ) -> Result<ProveCertificateResult, WalletError> {
     let mut r = std::io::Cursor::new(data);
     let keyring_len = read_varint(&mut r)?;
-    let mut keyring_for_verifier = IndexMap::with_capacity(keyring_len as usize);
+    let mut keyring_for_verifier = IndexMap::with_capacity(bounded_capacity(keyring_len)?);
     for _ in 0..keyring_len {
         let key = String::from_utf8(read_bytes(&mut r)?)
             .map_err(|e| WalletError::Internal(e.to_string()))?;

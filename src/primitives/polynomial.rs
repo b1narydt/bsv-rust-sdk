@@ -4,6 +4,8 @@
 //! is the secp256k1 field prime, and Lagrange interpolation for secret recovery.
 //! Follows the TS SDK Polynomial.ts implementation exactly.
 
+use zeroize::Zeroize;
+
 use crate::primitives::big_number::{BigNumber, Endian};
 use crate::primitives::curve::Curve;
 use crate::primitives::error::PrimitivesError;
@@ -13,10 +15,34 @@ use crate::primitives::utils::{base58_decode, base58_encode};
 ///
 /// All arithmetic is performed mod p (the secp256k1 field prime).
 /// This matches the TS SDK's PointInFiniteField class.
-#[derive(Clone, Debug)]
+///
+/// # Security
+///
+/// Coordinates are zeroized on drop and redacted in [`std::fmt::Debug`] so
+/// Shamir share coordinates do not leak via logs.
+#[derive(Clone)]
 pub struct PointInFiniteField {
     pub x: BigNumber,
     pub y: BigNumber,
+}
+
+impl Zeroize for PointInFiniteField {
+    fn zeroize(&mut self) {
+        self.x.zeroize();
+        self.y.zeroize();
+    }
+}
+
+impl Drop for PointInFiniteField {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for PointInFiniteField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PointInFiniteField([REDACTED])")
+    }
 }
 
 impl PointInFiniteField {
@@ -28,25 +54,30 @@ impl PointInFiniteField {
         PointInFiniteField { x: x_mod, y: y_mod }
     }
 
-    /// Serialize this point as "base58(x).base58(y)".
+    /// Serialize this point as `"base58(x).base58(y)"`.
     pub fn to_string_repr(&self) -> String {
-        let x_bytes = self.x.to_array(Endian::Big, None);
-        let y_bytes = self.y.to_array(Endian::Big, None);
-        format!("{}.{}", base58_encode(&x_bytes), base58_encode(&y_bytes))
+        let mut x_bytes = self.x.to_array(Endian::Big, None);
+        let mut y_bytes = self.y.to_array(Endian::Big, None);
+        let out = format!("{}.{}", base58_encode(&x_bytes), base58_encode(&y_bytes));
+        x_bytes.zeroize();
+        y_bytes.zeroize();
+        out
     }
 
-    /// Parse a point from "base58(x).base58(y)" format.
+    /// Parse a point from `"base58(x).base58(y)"` format.
     pub fn from_string_repr(s: &str) -> Result<Self, PrimitivesError> {
         let parts: Vec<&str> = s.split('.').collect();
         if parts.len() != 2 {
-            return Err(PrimitivesError::InvalidFormat(format!(
-                "Expected 'x.y' format, got: {s}"
-            )));
+            return Err(PrimitivesError::InvalidFormat(
+                "Expected 'x.y' format".to_string(),
+            ));
         }
-        let x_bytes = base58_decode(parts[0])?;
-        let y_bytes = base58_decode(parts[1])?;
+        let mut x_bytes = base58_decode(parts[0])?;
+        let mut y_bytes = base58_decode(parts[1])?;
         let x = BigNumber::from_bytes(&x_bytes, Endian::Big);
         let y = BigNumber::from_bytes(&y_bytes, Endian::Big);
+        x_bytes.zeroize();
+        y_bytes.zeroize();
         Ok(PointInFiniteField::new(x, y))
     }
 }
@@ -59,6 +90,22 @@ impl PointInFiniteField {
 pub struct Polynomial {
     pub points: Vec<PointInFiniteField>,
     pub threshold: usize,
+}
+
+impl Zeroize for Polynomial {
+    fn zeroize(&mut self) {
+        for pt in &mut self.points {
+            pt.zeroize();
+        }
+        self.points.clear();
+        self.threshold.zeroize();
+    }
+}
+
+impl Drop for Polynomial {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl Polynomial {

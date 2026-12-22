@@ -138,7 +138,7 @@ pub fn serialize_list_actions_result(result: &ListActionsResult) -> Result<Vec<u
                     }
                     write_optional_bool(w, Some(output.spendable))?;
                     write_string(w, &output.output_description)?;
-                    write_string(w, output.basket.as_deref().unwrap_or(""))?;
+                    write_optional_string(w, &output.basket)?;
                     write_string_slice(
                         w,
                         &if output.tags.is_empty() {
@@ -147,7 +147,7 @@ pub fn serialize_list_actions_result(result: &ListActionsResult) -> Result<Vec<u
                             Some(output.tags.clone())
                         },
                     )?;
-                    write_string_optional(w, output.custom_instructions.as_deref().unwrap_or(""))?;
+                    write_optional_string(w, &output.custom_instructions)?;
                 }
             } else {
                 write_varint(w, NEGATIVE_ONE)?;
@@ -159,8 +159,8 @@ pub fn serialize_list_actions_result(result: &ListActionsResult) -> Result<Vec<u
 
 pub fn deserialize_list_actions_result(data: &[u8]) -> Result<ListActionsResult, WalletError> {
     let mut r = std::io::Cursor::new(data);
-    let total_actions = read_varint(&mut r)? as u32;
-    let mut actions = Vec::with_capacity(total_actions as usize);
+    let total_actions = read_varint_u32(&mut r)?;
+    let mut actions = Vec::with_capacity(bounded_capacity(total_actions as u64)?);
     for _ in 0..total_actions {
         let txid_bytes = read_raw_bytes(&mut r, 32)?;
         let txid = hex_encode(&txid_bytes);
@@ -184,21 +184,21 @@ pub fn deserialize_list_actions_result(data: &[u8]) -> Result<ListActionsResult,
         let is_outgoing = read_byte(&mut r)? == 1;
         let description = read_string(&mut r)?;
         let labels = read_string_slice(&mut r)?;
-        let version = read_varint(&mut r)? as u32;
-        let lock_time = read_varint(&mut r)? as u32;
+        let version = read_varint_u32(&mut r)?;
+        let lock_time = read_varint_u32(&mut r)?;
         // Inputs
         let input_count = read_varint(&mut r)?;
         let inputs = if input_count == NEGATIVE_ONE {
             None
         } else {
-            let mut inputs = Vec::with_capacity(input_count as usize);
+            let mut inputs = Vec::with_capacity(bounded_capacity(input_count)?);
             for _ in 0..input_count {
                 let source_outpoint = read_outpoint(&mut r)?;
                 let source_satoshis = read_varint(&mut r)?;
                 let source_locking_script = read_optional_bytes_varint(&mut r)?;
                 let unlocking_script = read_optional_bytes_varint(&mut r)?;
                 let input_description = read_string(&mut r)?;
-                let sequence_number = read_varint(&mut r)? as u32;
+                let sequence_number = read_varint_u32(&mut r)?;
                 inputs.push(ActionInput {
                     source_outpoint,
                     source_satoshis,
@@ -215,26 +215,16 @@ pub fn deserialize_list_actions_result(data: &[u8]) -> Result<ListActionsResult,
         let outputs = if output_count == NEGATIVE_ONE {
             None
         } else {
-            let mut outputs = Vec::with_capacity(output_count as usize);
+            let mut outputs = Vec::with_capacity(bounded_capacity(output_count)?);
             for _ in 0..output_count {
-                let output_index = read_varint(&mut r)? as u32;
+                let output_index = read_varint_u32(&mut r)?;
                 let satoshis = read_varint(&mut r)?;
                 let locking_script = read_optional_bytes_varint(&mut r)?;
                 let spendable = read_byte(&mut r)? == 1;
                 let output_description = read_string(&mut r)?;
-                let basket_str = read_string(&mut r)?;
-                let basket = if basket_str.is_empty() {
-                    None
-                } else {
-                    Some(basket_str)
-                };
+                let basket = read_optional_string(&mut r)?;
                 let tags = read_string_slice(&mut r)?.unwrap_or_default();
-                let custom_str = read_string(&mut r)?;
-                let custom_instructions = if custom_str.is_empty() {
-                    None
-                } else {
-                    Some(custom_str)
-                };
+                let custom_instructions = read_optional_string(&mut r)?;
                 outputs.push(ActionOutput {
                     satoshis,
                     locking_script,
