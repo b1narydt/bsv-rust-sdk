@@ -3,13 +3,26 @@
 //! Provides compact Merkle proof verification for transaction inclusion in a block.
 //! Used by BEEF format and the Wallet layer for SPV verification.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 
 use super::error::TransactionError;
 use super::{read_varint, write_varint};
 use crate::primitives::hash::hash256;
 use crate::primitives::utils::{from_hex, to_hex};
+
+/// Maximum Merkle tree height permitted for 64-bit leaf offsets.
+///
+/// Heights >= 64 would overflow `u64` bit shifts (`offset >> height`, `offset << 1`)
+/// and correspond to blocks with at least `2^64` transactions.
+pub const MAX_MERKLE_TREE_HEIGHT: usize = 63;
+
+/// Compact internal representation of a resolved Merkle tree node in LE wire order.
+#[derive(Clone, Copy)]
+enum NodeValue {
+    Hash([u8; 32]),
+    Duplicate,
+}
 
 /// A single leaf/node in the Merkle path at a given tree level.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,14 +66,20 @@ impl MerklePath {
         path: Vec<Vec<MerklePathLeaf>>,
         legal_offsets_only: bool,
     ) -> Result<Self, TransactionError> {
-        // Validate: at least one level, no empty level 0, no duplicate
-        // offsets at any level, and legal offsets at levels > 0. A BUMP
+        // Validate: at least one level, bounded height (<= 63), no empty level 0,
+        // no duplicate offsets at any level, and legal offsets at levels > 0. A BUMP
         // with tree height 0 (the wire carries the height as a byte) has no
         // level to prove anything from; TS throws from its constructor.
         if path.is_empty() {
             return Err(TransactionError::InvalidFormat(
                 "Empty merkle path: tree height must be at least 1".to_string(),
             ));
+        }
+        if path.len() > MAX_MERKLE_TREE_HEIGHT {
+            return Err(TransactionError::InvalidFormat(format!(
+                "Invalid merkle path: tree height {} exceeds maximum ({MAX_MERKLE_TREE_HEIGHT})",
+                path.len()
+            )));
         }
         let mut legal_offsets: Vec<HashSet<u64>> =
             (0..path.len()).map(|_| HashSet::new()).collect();
@@ -89,7 +108,12 @@ impl MerklePath {
                             .take(path.len())
                             .skip(1)
                         {
-                            legal_offset.insert((leaf.offset >> h) ^ 1);
+                            let shifted = leaf.offset.checked_shr(h as u32).ok_or_else(|| {
+                                TransactionError::InvalidFormat(format!(
+                                    "Invalid merkle path: height {h} exceeds offset bit width"
+                                ))
+                            })?;
+                            legal_offset.insert(shifted ^ 1);
                         }
                     }
                 } else if legal_offsets_only && !legal_offsets[height].contains(&leaf.offset) {
@@ -116,10 +140,14 @@ impl MerklePath {
 
         let mp = MerklePath { block_height, path };
 
-        // Verify all leaves at level 0 compute to the same root.
+        // Verify all leaves at level 0 compute to the same root, sharing a single
+        // memoization table across all leaves so compound BUMPs validate in O(N).
+        let level_sorted = mp.level_sorted_flags();
+        let mut memo: HashMap<(usize, u64), Option<NodeValue>> = HashMap::new();
         let mut root: Option<String> = None;
         for leaf in &mp.path[0] {
-            let computed = mp.compute_root(leaf.hash.as_deref())?;
+            let computed =
+                mp.compute_root_with_memo(leaf.hash.as_deref(), &level_sorted, &mut memo)?;
             if let Some(ref r) = root {
                 if *r != computed {
                     return Err(TransactionError::InvalidFormat(
@@ -161,6 +189,16 @@ impl MerklePath {
             .read_exact(&mut tree_height_buf)
             .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
         let tree_height = tree_height_buf[0] as usize;
+        if tree_height == 0 {
+            return Err(TransactionError::InvalidFormat(
+                "Empty merkle path: tree height must be at least 1".to_string(),
+            ));
+        }
+        if tree_height > MAX_MERKLE_TREE_HEIGHT {
+            return Err(TransactionError::InvalidFormat(format!(
+                "Invalid merkle path: tree height {tree_height} exceeds maximum ({MAX_MERKLE_TREE_HEIGHT})"
+            )));
+        }
 
         let mut path: Vec<Vec<MerklePathLeaf>> = Vec::with_capacity(tree_height);
         for _ in 0..tree_height {
@@ -277,83 +315,140 @@ impl MerklePath {
         Ok(to_hex(&buf))
     }
 
-    /// Hash two concatenated hex-encoded hashes using the Bitcoin double-reversal pattern.
-    ///
-    /// Converts hex to bytes, reverses to LE, hash256, reverses result back to BE, hex-encodes.
-    fn merkle_hash(hex_data: &str) -> Result<String, TransactionError> {
-        let bytes =
-            from_hex(hex_data).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
-        let mut le_bytes = bytes;
-        le_bytes.reverse();
-        let hash_result = hash256(&le_bytes);
-        let mut be_result = hash_result.to_vec();
-        be_result.reverse();
-        Ok(to_hex(&be_result))
+    /// Decode a big-endian display hex hash into its 32-byte internal LE form.
+    fn decode_hash_le(hex: &str) -> Result<[u8; 32], TransactionError> {
+        let bytes = from_hex(hex).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+        if bytes.len() != 32 {
+            return Err(TransactionError::InvalidFormat(format!(
+                "merkle leaf hash must be 32 bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let mut le = [0u8; 32];
+        le.copy_from_slice(&bytes);
+        le.reverse();
+        Ok(le)
+    }
+
+    /// Encode a 32-byte internal LE hash into big-endian display hex.
+    fn encode_hash_be(le: &[u8; 32]) -> String {
+        let mut be = *le;
+        be.reverse();
+        to_hex(&be)
+    }
+
+    /// Compute Bitcoin Merkle parent hash directly on stack-allocated LE `[u8; 32]` arrays.
+    #[inline]
+    fn merkle_hash_le(left_le: &[u8; 32], right_le: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 64];
+        buf[..32].copy_from_slice(left_le);
+        buf[32..].copy_from_slice(right_le);
+        hash256(&buf)
+    }
+
+    /// Check whether each level in `self.path` is sorted by `offset` so lookups
+    /// can use O(log N) binary search while remaining correct if a caller mutated
+    /// `self.path` directly into an unsorted order.
+    fn level_sorted_flags(&self) -> Vec<bool> {
+        self.path
+            .iter()
+            .map(|level| level.windows(2).all(|w| w[0].offset <= w[1].offset))
+            .collect()
     }
 
     /// Find the leaf at a given level with the specified offset.
-    fn find_leaf(&self, height: usize, offset: u64) -> Option<&MerklePathLeaf> {
-        self.path
-            .get(height)
-            .and_then(|level| level.iter().find(|l| l.offset == offset))
+    fn find_leaf(
+        &self,
+        height: usize,
+        offset: u64,
+        level_sorted: &[bool],
+    ) -> Option<&MerklePathLeaf> {
+        let level = self.path.get(height)?;
+        if level_sorted.get(height).copied().unwrap_or(false) {
+            level
+                .binary_search_by_key(&offset, |l| l.offset)
+                .ok()
+                .map(|idx| &level[idx])
+        } else {
+            level.iter().find(|l| l.offset == offset)
+        }
     }
 
-    /// Find a leaf at `height`/`offset`, or compute it recursively from lower levels.
+    /// Find a node at `height`/`offset`, or compute it recursively from lower levels
+    /// using stack-allocated LE hashes and memoization to prevent exponential recomputation.
     ///
     /// A single-level compound path can omit every intermediate node. In that form,
     /// `max_offset` identifies an odd right edge whose missing peer must be duplicated.
-    fn find_or_compute_leaf(
+    fn find_or_compute_node(
         &self,
         height: usize,
         offset: u64,
         max_offset: u64,
-    ) -> Result<Option<MerklePathLeaf>, TransactionError> {
-        // Check if leaf exists at this level
-        if let Some(leaf) = self.find_leaf(height, offset) {
-            return Ok(Some(leaf.clone()));
+        level_sorted: &[bool],
+        memo: &mut HashMap<(usize, u64), Option<NodeValue>>,
+    ) -> Result<Option<NodeValue>, TransactionError> {
+        if let Some(&cached) = memo.get(&(height, offset)) {
+            return Ok(cached);
         }
 
-        // Cannot compute level 0 leaves
+        // Check if leaf exists explicitly at this level.
+        if let Some(leaf) = self.find_leaf(height, offset, level_sorted) {
+            let val = if leaf.duplicate {
+                Some(NodeValue::Duplicate)
+            } else if let Some(ref h) = leaf.hash {
+                if h.is_empty() {
+                    None
+                } else {
+                    Some(NodeValue::Hash(Self::decode_hash_le(h)?))
+                }
+            } else {
+                None
+            };
+            memo.insert((height, offset), val);
+            return Ok(val);
+        }
+
+        // Cannot compute level 0 leaves.
         if height == 0 {
+            memo.insert((height, offset), None);
             return Ok(None);
         }
 
-        // Try to compute from the level below
+        // Compute from the level below using checked shift/add to prevent u64 overflow.
         let h = height - 1;
-        let l = offset << 1;
-
-        let leaf0 = self.find_or_compute_leaf(h, l, max_offset)?;
-        let leaf0 = match leaf0 {
-            Some(ref leaf) if matches!(leaf.hash.as_deref(), Some(h) if !h.is_empty()) => leaf,
-            _ => return Ok(None),
+        let Some(l) = offset.checked_shl(1) else {
+            memo.insert((height, offset), None);
+            return Ok(None);
+        };
+        let Some(r) = l.checked_add(1) else {
+            memo.insert((height, offset), None);
+            return Ok(None);
         };
 
-        // SAFETY: leaf0.hash confirmed to be Some with non-empty content by match above
-        let leaf0_hash = leaf0.hash.as_deref().unwrap_or("");
-        let leaf1 = self.find_or_compute_leaf(h, l + 1, max_offset)?;
-
-        let working_hash = match leaf1 {
-            Some(leaf) if leaf.duplicate => {
-                let combined = format!("{leaf0_hash}{leaf0_hash}");
-                Self::merkle_hash(&combined)?
+        let left_le = match self.find_or_compute_node(h, l, max_offset, level_sorted, memo)? {
+            Some(NodeValue::Hash(hash)) => hash,
+            _ => {
+                memo.insert((height, offset), None);
+                return Ok(None);
             }
-            Some(leaf) if leaf.hash.is_some() => {
-                let combined = format!("{}{}", leaf.hash.as_deref().unwrap_or(""), leaf0_hash);
-                Self::merkle_hash(&combined)?
-            }
-            None if self.path.len() == 1 && l == (max_offset >> h) => {
-                let combined = format!("{leaf0_hash}{leaf0_hash}");
-                Self::merkle_hash(&combined)?
-            }
-            _ => return Ok(None),
         };
 
-        Ok(Some(MerklePathLeaf {
-            offset,
-            hash: Some(working_hash),
-            txid: false,
-            duplicate: false,
-        }))
+        let right_node = self.find_or_compute_node(h, r, max_offset, level_sorted, memo)?;
+        let parent_le = match right_node {
+            Some(NodeValue::Duplicate) => Self::merkle_hash_le(&left_le, &left_le),
+            Some(NodeValue::Hash(right_le)) => Self::merkle_hash_le(&left_le, &right_le),
+            None if self.path.len() == 1 && max_offset.checked_shr(h as u32) == Some(l) => {
+                Self::merkle_hash_le(&left_le, &left_le)
+            }
+            _ => {
+                memo.insert((height, offset), None);
+                return Ok(None);
+            }
+        };
+
+        let result = Some(NodeValue::Hash(parent_le));
+        memo.insert((height, offset), result);
+        Ok(result)
     }
 
     /// Find the offset index of a txid at level 0.
@@ -377,26 +472,45 @@ impl MerklePath {
     /// For a compound path containing only level zero, the effective tree height
     /// comes from the largest leaf offset rather than the serialized level count.
     pub fn compute_root(&self, txid: Option<&str>) -> Result<String, TransactionError> {
+        let level_sorted = self.level_sorted_flags();
+        let mut memo = HashMap::new();
+        self.compute_root_with_memo(txid, &level_sorted, &mut memo)
+    }
+
+    fn compute_root_with_memo(
+        &self,
+        txid: Option<&str>,
+        level_sorted: &[bool],
+        memo: &mut HashMap<(usize, u64), Option<NodeValue>>,
+    ) -> Result<String, TransactionError> {
+        if self.path.is_empty() {
+            return Err(TransactionError::InvalidFormat(
+                "Empty merkle path: tree height must be at least 1".to_string(),
+            ));
+        }
+        if self.path.len() > MAX_MERKLE_TREE_HEIGHT {
+            return Err(TransactionError::InvalidFormat(format!(
+                "Invalid merkle path: tree height {} exceeds maximum ({MAX_MERKLE_TREE_HEIGHT})",
+                self.path.len()
+            )));
+        }
+
         let txid = match txid {
-            Some(t) => t.to_string(),
-            None => {
-                let found = self
-                    .path
-                    .first()
-                    .into_iter()
-                    .flatten()
-                    .find(|l| l.hash.is_some())
-                    .ok_or_else(|| {
-                        TransactionError::InvalidFormat(
-                            "No valid leaf found in the Merkle Path".to_string(),
-                        )
-                    })?;
-                // SAFETY: find predicate ensures hash.is_some()
-                found.hash.clone().unwrap_or_default()
-            }
+            Some(t) => t,
+            None => self
+                .path
+                .first()
+                .into_iter()
+                .flatten()
+                .find_map(|l| l.hash.as_deref())
+                .ok_or_else(|| {
+                    TransactionError::InvalidFormat(
+                        "No valid leaf found in the Merkle Path".to_string(),
+                    )
+                })?,
         };
 
-        let index = self.index_of(&txid)?;
+        let index = self.index_of(txid)?;
 
         // Special case: single-transaction block (coinbase at offset 0 only)
         if self.path.len() == 1 && self.path[0].len() == 1 {
@@ -406,7 +520,7 @@ impl MerklePath {
                     self.path[0][0].offset
                 )));
             }
-            return Ok(txid);
+            return Ok(txid.to_string());
         }
 
         let max_offset = self.path[0]
@@ -416,39 +530,52 @@ impl MerklePath {
             .unwrap_or(0);
         let offset_height = (u64::BITS - max_offset.leading_zeros()) as usize;
         let tree_height = self.path.len().max(offset_height);
-        let mut working_hash = txid;
+        if tree_height > MAX_MERKLE_TREE_HEIGHT {
+            return Err(TransactionError::InvalidFormat(format!(
+                "Invalid merkle path: effective tree height {tree_height} exceeds maximum ({MAX_MERKLE_TREE_HEIGHT})"
+            )));
+        }
+
+        let mut working_le = Self::decode_hash_le(txid)?;
 
         for height in 0..tree_height {
-            let offset = (index >> height) ^ 1;
-            let leaf = self.find_or_compute_leaf(height, offset, max_offset)?;
+            let shifted_index = index.checked_shr(height as u32).ok_or_else(|| {
+                TransactionError::InvalidFormat(format!(
+                    "Invalid merkle path: height {height} exceeds offset bit width"
+                ))
+            })?;
+            let offset = shifted_index ^ 1;
+            let node = self.find_or_compute_node(height, offset, max_offset, level_sorted, memo)?;
 
-            if leaf.is_none() && self.path.len() == 1 && (index >> height) == (max_offset >> height)
+            if node.is_none()
+                && self.path.len() == 1
+                && max_offset.checked_shr(height as u32) == Some(shifted_index)
             {
-                let combined = format!("{working_hash}{working_hash}");
-                working_hash = Self::merkle_hash(&combined)?;
+                working_le = Self::merkle_hash_le(&working_le, &working_le);
                 continue;
             }
 
-            let leaf = leaf.ok_or_else(|| {
+            let node = node.ok_or_else(|| {
                 TransactionError::InvalidFormat(format!(
                     "Missing hash for index {index} at height {height}"
                 ))
             })?;
 
-            if leaf.duplicate {
-                let combined = format!("{working_hash}{working_hash}");
-                working_hash = Self::merkle_hash(&combined)?;
-            } else if offset % 2 != 0 {
-                // Sibling is on the right (odd offset), so sibling hash goes first
-                let combined = format!("{}{}", leaf.hash.as_deref().unwrap_or(""), working_hash);
-                working_hash = Self::merkle_hash(&combined)?;
-            } else {
-                let combined = format!("{}{}", working_hash, leaf.hash.as_deref().unwrap_or(""));
-                working_hash = Self::merkle_hash(&combined)?;
-            }
+            working_le = match node {
+                NodeValue::Duplicate => Self::merkle_hash_le(&working_le, &working_le),
+                NodeValue::Hash(sibling_le) => {
+                    if offset % 2 != 0 {
+                        // Sibling is on the right (odd offset): hash(working || sibling)
+                        Self::merkle_hash_le(&working_le, &sibling_le)
+                    } else {
+                        // Sibling is on the left (even offset): hash(sibling || working)
+                        Self::merkle_hash_le(&sibling_le, &working_le)
+                    }
+                }
+            };
         }
 
-        Ok(working_hash)
+        Ok(Self::encode_hash_be(&working_le))
     }
 
     /// Verify that `txid` is included in the block at `self.block_height` by
@@ -489,6 +616,12 @@ impl MerklePath {
                 "You cannot combine paths which do not have the same tree height: {} vs {}.",
                 self.path.len(),
                 other.path.len()
+            )));
+        }
+        if self.path.len() > MAX_MERKLE_TREE_HEIGHT {
+            return Err(TransactionError::InvalidFormat(format!(
+                "Invalid merkle path: tree height {} exceeds maximum ({MAX_MERKLE_TREE_HEIGHT})",
+                self.path.len()
             )));
         }
         let root1 = self.compute_root(None)?;
@@ -550,29 +683,43 @@ impl MerklePath {
             .map(|l| l.offset)
             .max()
             .unwrap_or(0);
+        let level_sorted = vec![true; candidate.path.len()];
+        let mut memo = HashMap::new();
         for h in 1..candidate.path.len() {
             for parent in &candidate.path[h] {
                 let Some(ref parent_hash) = parent.hash else {
                     continue;
                 };
-                let left_off = parent.offset << 1;
-                let left = candidate.find_or_compute_leaf(h - 1, left_off, max_offset)?;
-                let right = candidate.find_or_compute_leaf(h - 1, left_off + 1, max_offset)?;
-                if let (Some(l0), Some(l1)) = (left, right) {
-                    if let Some(ref h0) = l0.hash {
-                        let expected = if l1.duplicate {
-                            Self::merkle_hash(&format!("{h0}{h0}"))?
-                        } else if let Some(ref h1) = l1.hash {
-                            Self::merkle_hash(&format!("{h1}{h0}"))?
-                        } else {
-                            continue;
-                        };
-                        if expected != *parent_hash {
-                            return Err(TransactionError::InvalidFormat(format!(
-                                "Inconsistent interior node at height {h}, offset {} when combining MerklePaths",
-                                parent.offset
-                            )));
-                        }
+                let Some(left_off) = parent.offset.checked_shl(1) else {
+                    continue;
+                };
+                let Some(right_off) = left_off.checked_add(1) else {
+                    continue;
+                };
+                let left = candidate.find_or_compute_node(
+                    h - 1,
+                    left_off,
+                    max_offset,
+                    &level_sorted,
+                    &mut memo,
+                )?;
+                let right = candidate.find_or_compute_node(
+                    h - 1,
+                    right_off,
+                    max_offset,
+                    &level_sorted,
+                    &mut memo,
+                )?;
+                if let (Some(NodeValue::Hash(left_le)), Some(right_node)) = (left, right) {
+                    let expected_le = match right_node {
+                        NodeValue::Duplicate => Self::merkle_hash_le(&left_le, &left_le),
+                        NodeValue::Hash(right_le) => Self::merkle_hash_le(&left_le, &right_le),
+                    };
+                    if Self::encode_hash_be(&expected_le) != *parent_hash {
+                        return Err(TransactionError::InvalidFormat(format!(
+                            "Inconsistent interior node at height {h}, offset {} when combining MerklePaths",
+                            parent.offset
+                        )));
                     }
                 }
             }
@@ -581,9 +728,11 @@ impl MerklePath {
         candidate.trim();
 
         // Post-merge & post-trim: verify every level-0 leaf with a hash computes the same root.
+        let mut post_memo = HashMap::new();
         for leaf in &candidate.path[0] {
             if let Some(ref h) = leaf.hash {
-                let computed = candidate.compute_root(Some(h))?;
+                let computed =
+                    candidate.compute_root_with_memo(Some(h), &level_sorted, &mut post_memo)?;
                 if computed != root1 {
                     return Err(TransactionError::InvalidFormat(
                         "Combined MerklePath root mismatch after merge".to_string(),
@@ -940,5 +1089,85 @@ mod tests {
         let mp = MerklePath::from_hex(hex).unwrap();
         let root = mp.compute_root(Some(txid)).unwrap();
         assert_eq!(root, txid, "Single-tx block: root should equal txid");
+    }
+
+    #[test]
+    fn test_rejects_tree_height_64_and_255_without_panic() {
+        // C-2 regression: wire BUMP with tree_height = 64 or 255 must fail cleanly,
+        // never triggering a u64 shift overflow panic or wrap-around.
+        for bad_height in [64u8, 128u8, 255u8] {
+            let bytes = vec![0x01, bad_height]; // block_height=1, tree_height=bad_height
+            let err = MerklePath::from_binary(&mut Cursor::new(&bytes))
+                .expect_err("tree_height >= 64 must be rejected");
+            assert!(
+                err.to_string().contains("exceeds maximum"),
+                "unexpected error for height {bad_height}: {err}"
+            );
+        }
+
+        // Direct MerklePath::new with 64 levels must also be rejected cleanly.
+        let mut levels = vec![vec![MerklePathLeaf {
+            offset: 0,
+            hash: Some("aa".repeat(32)),
+            txid: true,
+            duplicate: false,
+        }]];
+        levels.extend((1..64).map(|_| Vec::new()));
+        let err = MerklePath::new(1, levels).expect_err("64-level path must be rejected");
+        assert!(err.to_string().contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn test_rejects_u64_max_offset_without_shift_overflow() {
+        let mp = MerklePath {
+            block_height: 1,
+            path: vec![vec![
+                MerklePathLeaf {
+                    offset: 0,
+                    hash: Some("aa".repeat(32)),
+                    txid: true,
+                    duplicate: false,
+                },
+                MerklePathLeaf {
+                    offset: u64::MAX,
+                    hash: Some("bb".repeat(32)),
+                    txid: false,
+                    duplicate: false,
+                },
+            ]],
+        };
+        let err = mp
+            .compute_root(Some(&"aa".repeat(32)))
+            .expect_err("offset with bit 63 set must be rejected");
+        assert!(
+            err.to_string().contains("exceeds maximum"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_sparse_deep_bump_does_not_hang() {
+        // C-2 regression: 63-level sparse BUMP with only level 0 populated and
+        // empty upper levels must reject immediately (bounded by memoization).
+        let mut levels = vec![vec![
+            MerklePathLeaf {
+                offset: 0,
+                hash: Some("aa".repeat(32)),
+                txid: true,
+                duplicate: false,
+            },
+            MerklePathLeaf {
+                offset: 1,
+                hash: Some("bb".repeat(32)),
+                txid: false,
+                duplicate: false,
+            },
+        ]];
+        levels.extend((1..63).map(|_| Vec::new()));
+        let err = MerklePath::new(1, levels).expect_err("missing sibling at height 1 must error");
+        assert!(
+            err.to_string().contains("Missing hash"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -95,11 +95,15 @@ pub fn schnorr_generate_proof(
 
     // z = r + e*a mod n
     // Following TS: z = r.add(e.mul(aArg)).umod(this.curve.n)
-    let ea = e.mul(a.bn());
-    let r_plus_ea = r.bn().add(&ea);
+    use zeroize::Zeroize;
+    let mut ea = e.mul(a.bn());
+    let mut r_plus_ea = r.bn().add(&ea);
+    ea.zeroize();
     let z = r_plus_ea
         .umod(&curve.n)
         .map_err(|err| PrimitivesError::ArithmeticError(format!("mod n: {err}")))?;
+    r_plus_ea.zeroize();
+    // `r` is a PrivateKey and automatically zeroizes on drop.
 
     Ok(SchnorrProof {
         r_point,
@@ -125,6 +129,7 @@ pub fn schnorr_generate_proof(
 ///
 /// # Returns
 /// `true` if the proof is valid, `false` otherwise.
+#[must_use = "verification result must be checked"]
 pub fn schnorr_verify_proof(
     big_a: &Point,
     big_b: &Point,

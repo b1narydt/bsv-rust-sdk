@@ -116,7 +116,7 @@ impl CertificateAdmissionCommitRegistration {
         let mut state = self
             .state
             .lock()
-            .expect("certificate admission commit lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.active = false;
         state.callback.take()
     }
@@ -317,7 +317,7 @@ impl CertificateAuthorizationRegistration<'_> {
         let mut attempts = self
             .attempts
             .lock()
-            .expect("certificate authorizations lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if attempts
             .get(&self.session_nonce)
             .is_some_and(|current| Arc::ptr_eq(current, &self.attempt))
@@ -344,7 +344,7 @@ impl Drop for CertificateDeliveryWorkerGuard<'_> {
         let mut deliveries = self
             .deliveries
             .lock()
-            .expect("certificate deliveries lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         deliveries.running = false;
         for delivery in deliveries.queue.drain(..) {
             let _ = delivery
@@ -383,7 +383,7 @@ impl Drop for HandshakeWaiterRegistration {
         let mut waiters = self
             .waiters
             .lock()
-            .expect("handshake waiters lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if waiters
             .get(&self.session_nonce)
             .is_some_and(|waiter| waiter.id == self.id)
@@ -417,7 +417,7 @@ impl Drop for HandshakeCompletionRegistration {
         let mut waiters = self
             .waiters
             .lock()
-            .expect("handshake completion waiters lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         waiters.remove(&self.session_nonce);
     }
 }
@@ -483,7 +483,7 @@ impl Drop for CertificateWaiterRegistration {
         let mut waiters = self
             .waiters
             .lock()
-            .expect("certificate-validation waiters lock poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if waiters
             .get(&self.session_nonce)
             .is_some_and(|current| Arc::ptr_eq(current, &self.signal))
@@ -503,81 +503,15 @@ pub struct BackgroundError {
 }
 
 // ---------------------------------------------------------------------------
-// Base64 helpers (self-contained, matching nonce module pattern)
+// Base64 helpers (delegated to strict RFC 4648 codec in auth::utils::nonce)
 // ---------------------------------------------------------------------------
 
 fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::new();
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        result.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        result.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
+    crate::auth::utils::nonce::base64_encode(data)
 }
 
 fn base64_decode(s: &str) -> Result<Vec<u8>, AuthError> {
-    fn char_to_val(c: u8) -> Result<u8, AuthError> {
-        match c {
-            b'A'..=b'Z' => Ok(c - b'A'),
-            b'a'..=b'z' => Ok(c - b'a' + 26),
-            b'0'..=b'9' => Ok(c - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(AuthError::SerializationError(format!(
-                "invalid base64 char: {}",
-                c as char
-            ))),
-        }
-    }
-    let bytes = s.as_bytes();
-    let mut result = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'=' {
-            break;
-        }
-        let a = char_to_val(bytes[i])?;
-        let b = if i + 1 < bytes.len() && bytes[i + 1] != b'=' {
-            char_to_val(bytes[i + 1])?
-        } else {
-            0
-        };
-        let c = if i + 2 < bytes.len() && bytes[i + 2] != b'=' {
-            char_to_val(bytes[i + 2])?
-        } else {
-            0
-        };
-        let d = if i + 3 < bytes.len() && bytes[i + 3] != b'=' {
-            char_to_val(bytes[i + 3])?
-        } else {
-            0
-        };
-        let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
-        result.push(((triple >> 16) & 0xFF) as u8);
-        if i + 2 < bytes.len() && bytes[i + 2] != b'=' {
-            result.push(((triple >> 8) & 0xFF) as u8);
-        }
-        if i + 3 < bytes.len() && bytes[i + 3] != b'=' {
-            result.push((triple & 0xFF) as u8);
-        }
-        i += 4;
-    }
-    Ok(result)
+    crate::auth::utils::nonce::base64_decode_strict(s)
 }
 
 /// Extract the exact verbatim JSON byte slice of a top-level object member.
@@ -3207,15 +3141,21 @@ impl<W: WalletInterface + 'static> Peer<W> {
     /// response, sends `initialResponse` FIRST, and then notifies any registered
     /// certificate-request listeners (`rust-authsocket#6`).
     async fn handle_initial_request(&self, msg: AuthMessage) -> Result<(), AuthError> {
+        const MAX_INITIAL_NONCE_LEN: usize = 256;
+
         let peer_initial_nonce = msg.initial_nonce.as_deref().ok_or_else(|| {
             AuthError::InvalidMessage("missing initialNonce in initialRequest".to_string())
         })?;
 
-        if peer_initial_nonce.is_empty() {
+        if peer_initial_nonce.is_empty() || peer_initial_nonce.len() > MAX_INITIAL_NONCE_LEN {
             return Err(AuthError::InvalidMessage(
-                "empty initialNonce in initialRequest".to_string(),
+                "invalid initialNonce length in initialRequest".to_string(),
             ));
         }
+        // Validate strict canonical RFC 4648 base64 BEFORE claiming replay nonce
+        // or inserting a responder session so non-canonical padding variants
+        // cannot bypass replay deduplication or allocate session state.
+        let peer_nonce_bytes = base64_decode(peer_initial_nonce)?;
         let peer_pubkey = parse_public_key(&msg.identity_key)?;
         let canonical_peer_identity = peer_pubkey.to_der_hex();
 
@@ -3235,7 +3175,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let requested_certificates = self
             .certificates_to_request
             .read()
-            .expect("certificates_to_request lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let requested_certificates_on_wire =
             Some(requested_certificates.clone().unwrap_or_default());
@@ -3273,6 +3213,11 @@ impl<W: WalletInterface + 'static> Peer<W> {
             reaped.extend(evicted);
             reaped
         };
+        let mut pending_session_guard = PendingHandshakeSessionGuard {
+            session_manager: Arc::clone(&self.session_manager),
+            session_nonce: session_nonce.clone(),
+            armed: true,
+        };
         self.cleanup_reaped_sessions(&reaped).await;
 
         // If the peer requested certificates in their initialRequest:
@@ -3298,7 +3243,6 @@ impl<W: WalletInterface + 'static> Peer<W> {
 
         // Sign the response: data = decode(peer_nonce) ++ decode(our_nonce)
         // IMPORTANT: decode each nonce separately then concatenate bytes
-        let peer_nonce_bytes = base64_decode(peer_initial_nonce)?;
         let our_nonce_bytes = base64_decode(&session_nonce)?;
         let mut sign_data = peer_nonce_bytes;
         sign_data.extend_from_slice(&our_nonce_bytes);
@@ -3359,6 +3303,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         };
 
         self.transport.send(response).await?;
+        pending_session_guard.disarm();
 
         // Notify observer channel and certificate-request listeners AFTER
         // `initialResponse` has been transmitted (`rust-authsocket#6`).
@@ -5322,6 +5267,7 @@ mod tests {
         .await
         .unwrap()
         .certificate
+        .clone()
     }
 
     async fn issue_verifiable_certificate(
@@ -5353,7 +5299,7 @@ mod tests {
             )
             .await
             .unwrap();
-        VerifiableCertificate::new(master.certificate, keyring)
+        VerifiableCertificate::new(master.certificate.clone(), keyring)
     }
 
     fn requested_for_certificate(cert: &Certificate) -> RequestedCertificateSet {
@@ -9913,7 +9859,8 @@ mod tests {
                 )
                 .await
                 .unwrap()
-                .certificate,
+                .certificate
+                .clone(),
             );
         }
         let mut requested = RequestedCertificateSet::default();
@@ -10013,7 +9960,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .certificate;
+        .certificate
+        .clone();
         let mut relabel = requested;
         relabel.insert(
             cert_codec::base64_encode(&unrequested.cert_type.0),

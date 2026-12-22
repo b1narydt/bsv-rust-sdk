@@ -19,12 +19,19 @@ use crate::wallet::interfaces::{
 };
 use crate::wallet::types::{Counterparty, CounterpartyType};
 
+use zeroize::Zeroize;
+
 /// A certificate with a master keyring for managing field encryption keys.
 ///
 /// The master keyring contains field encryption keys that are encrypted for
 /// the certificate subject. The MasterCertificate can create verifier-specific
 /// keyrings by decrypting the master keys and re-encrypting them for a verifier.
-#[derive(Clone, Debug)]
+///
+/// # Security
+///
+/// - `master_keyring` values are zeroized on drop.
+/// - [`std::fmt::Debug`] redacts `master_keyring` values while still showing field names.
+#[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub struct MasterCertificate {
@@ -33,6 +40,26 @@ pub struct MasterCertificate {
     pub certificate: Certificate,
     /// Maps field names to base64-encoded master encryption keys.
     pub master_keyring: IndexMap<String, String>,
+}
+
+impl Drop for MasterCertificate {
+    fn drop(&mut self) {
+        for v in self.master_keyring.values_mut() {
+            v.zeroize();
+        }
+        self.master_keyring.clear();
+    }
+}
+
+impl std::fmt::Debug for MasterCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.master_keyring.keys().map(String::as_str).collect();
+        f.debug_struct("MasterCertificate")
+            .field("certificate", &self.certificate)
+            .field("master_keyring_fields", &keys)
+            .field("master_keyring_values", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Deref for MasterCertificate {

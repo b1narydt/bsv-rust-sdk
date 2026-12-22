@@ -373,8 +373,7 @@ fn extract_output_from_beef(
     tx_bytes: &[u8],
     output_index: usize,
 ) -> Result<crate::transaction::TransactionOutput, ServicesError> {
-    let beef_hex: String = tx_bytes.iter().map(|b| format!("{:02x}", b)).collect();
-    let tx = crate::transaction::Transaction::from_beef(&beef_hex)
+    let tx = crate::transaction::Transaction::from_beef_bytes(tx_bytes)
         .or_else(|_| crate::transaction::Transaction::from_binary(&mut &tx_bytes[..]))
         .map_err(|e| ServicesError::Overlay(format!("Failed to parse transaction: {}", e)))?;
 
@@ -421,6 +420,11 @@ pub(crate) fn validate_overlay_host_url(
             "Overlay host URL must not contain query or fragment: {raw}"
         )));
     }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err(ServicesError::Http(format!(
+            "Overlay host URL must not contain a non-root path: {raw}"
+        )));
+    }
     if !allow_http {
         let host = parsed.host_str().ok_or_else(|| {
             ServicesError::Http(format!("Overlay host URL missing hostname: {raw}"))
@@ -437,72 +441,17 @@ pub(crate) fn validate_overlay_host_url(
 /// Returns true if a hostname or IP literal targets localhost, loopback,
 /// private RFC1918/ULA, link-local, or unspecified addresses.
 pub(crate) fn is_disallowed_public_host(host: &str) -> bool {
-    let lower = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-    {
-        return true;
-    }
-    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
-        return is_non_public_ip(ip);
-    }
-    false
-}
-
-/// Returns true if an IP address is loopback, private, link-local, multicast,
-/// broadcast, unspecified, or CGNAT/documentation/benchmarking space.
-pub(crate) fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
-                || a == 0
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_non_public_ip(std::net::IpAddr::V4(v4));
-            }
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
-        }
-    }
+    crate::http_client::is_disallowed_public_host(host)
 }
 
 /// Hex-encode bytes.
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 /// Hex-decode a string to bytes.
 fn hex_decode(hex: &str) -> Result<Vec<u8>, ServicesError> {
-    if !hex.len().is_multiple_of(2) {
-        return Err(ServicesError::Serialization(
-            "hex string has odd length".to_string(),
-        ));
-    }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&hex[i..i + 2], 16)
-                .map_err(|_| ServicesError::Serialization("invalid hex character".to_string()))
-        })
-        .collect()
+    crate::primitives::utils::from_hex(hex).map_err(|e| ServicesError::Serialization(e.to_string()))
 }
 
 #[cfg(test)]

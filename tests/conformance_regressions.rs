@@ -253,7 +253,7 @@ fn tx_of_exact_size(target_size: usize) -> Result<Transaction, String> {
     let script_len = if rem <= 0xfd {
         // 1-byte varint for script_len < 0xfd
         rem - 1
-    } else if rem >= 3 + 0xfd && rem <= 3 + 0xffff {
+    } else if (3 + 0xfd..=3 + 0xffff).contains(&rem) {
         // 3-byte varint (0xfd + u16) for 0xfd..=0xffff
         rem - 3
     } else {

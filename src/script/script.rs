@@ -203,8 +203,7 @@ impl Script {
 
     /// Serialize then hex-encode.
     pub fn to_hex(&self) -> String {
-        let bytes = self.to_binary();
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        crate::primitives::utils::to_hex(&self.to_binary())
     }
 
     /// ASM string representation.

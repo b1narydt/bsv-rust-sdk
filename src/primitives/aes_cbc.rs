@@ -2,21 +2,39 @@
 //!
 //! Follows the Go SDK's clean AES-CBC implementation.
 
+use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
+
 use crate::primitives::aes::{aes_decrypt_block, aes_encrypt_block, aes_key_expansion};
 use crate::primitives::PrimitivesError;
 
-/// PKCS7 pad data to the given block size.
+/// PKCS7 pad data to the given block size (`1..=255`).
 /// Always adds at least 1 byte of padding (if data is already aligned, a full padding block is added).
-pub fn pkcs7_pad(data: &[u8], block_size: usize) -> Vec<u8> {
+///
+/// # Errors
+///
+/// Returns [`PrimitivesError::InvalidLength`] if `block_size == 0` or `block_size > 255`.
+pub fn pkcs7_pad(data: &[u8], block_size: usize) -> Result<Vec<u8>, PrimitivesError> {
+    if block_size == 0 || block_size > 255 {
+        return Err(PrimitivesError::InvalidLength(format!(
+            "PKCS7 block size must be in 1..=255, got {block_size}"
+        )));
+    }
     let padding = block_size - (data.len() % block_size);
     let mut result = Vec::with_capacity(data.len() + padding);
     result.extend_from_slice(data);
     result.extend(std::iter::repeat_n(padding as u8, padding));
-    result
+    Ok(result)
 }
 
-/// PKCS7 unpad data. Returns an error if padding is invalid.
+/// PKCS7 unpad data in constant time over the final block.
+///
+/// Returns [`PrimitivesError::InvalidPadding`] if `block_size` is outside
+/// `1..=255`, data is empty or unaligned, or any padding byte is invalid.
 pub fn pkcs7_unpad(data: &[u8], block_size: usize) -> Result<Vec<u8>, PrimitivesError> {
+    if block_size == 0 || block_size > 255 {
+        return Err(PrimitivesError::InvalidPadding);
+    }
     let length = data.len();
 
     // Data must be non-empty and aligned to block size
@@ -24,27 +42,29 @@ pub fn pkcs7_unpad(data: &[u8], block_size: usize) -> Result<Vec<u8>, Primitives
         return Err(PrimitivesError::InvalidPadding);
     }
 
-    // Get padding length from last byte
-    let padding = data[length - 1] as usize;
+    let last_block = &data[length - block_size..];
+    let pad_byte = last_block[block_size - 1];
+    let pad_usize = pad_byte as usize;
 
-    // Padding value must be between 1 and block_size
-    if padding == 0 || padding > block_size {
+    // Constant-time range check: 1 <= pad_byte <= block_size
+    let mut valid = !pad_byte.ct_eq(&0u8);
+    let range_underflow = (((block_size as u16).wrapping_sub(pad_byte as u16)) >> 8) as u8;
+    valid &= range_underflow.ct_eq(&0u8);
+
+    // Constant-time verification of every byte in the final block
+    for (i, &b) in last_block.iter().enumerate() {
+        let dist_from_end = (block_size - i) as u16;
+        let in_pad_underflow = ((pad_byte as u16).wrapping_sub(dist_from_end) >> 8) as u8;
+        let in_pad = in_pad_underflow.ct_eq(&0u8);
+        let matches_pad = b.ct_eq(&pad_byte);
+        valid &= (!in_pad) | matches_pad;
+    }
+
+    if !bool::from(valid) {
         return Err(PrimitivesError::InvalidPadding);
     }
 
-    // Check that padding doesn't exceed data length
-    if padding > length {
-        return Err(PrimitivesError::InvalidPadding);
-    }
-
-    // Verify all padding bytes are consistent
-    for &b in &data[length - padding..] {
-        if b as usize != padding {
-            return Err(PrimitivesError::InvalidPadding);
-        }
-    }
-
-    Ok(data[..length - padding].to_vec())
+    Ok(data[..length - pad_usize].to_vec())
 }
 
 /// Encrypt plaintext using AES-CBC mode with PKCS7 padding.
@@ -68,8 +88,8 @@ pub fn aes_cbc_encrypt(
         )));
     }
 
-    let round_keys = aes_key_expansion(key)?;
-    let padded = pkcs7_pad(plaintext, 16);
+    let mut round_keys = aes_key_expansion(key)?;
+    let mut padded = pkcs7_pad(plaintext, 16)?;
     let num_blocks = padded.len() / 16;
     let mut ciphertext = Vec::with_capacity(padded.len());
 
@@ -86,6 +106,8 @@ pub fn aes_cbc_encrypt(
         prev_block = encrypted;
     }
 
+    round_keys.zeroize();
+    padded.zeroize();
     Ok(ciphertext)
 }
 
@@ -114,7 +136,7 @@ pub fn aes_cbc_decrypt(
         return Err(PrimitivesError::DecryptionFailed);
     }
 
-    let round_keys = aes_key_expansion(key)?;
+    let mut round_keys = aes_key_expansion(key)?;
     let num_blocks = ciphertext.len() / 16;
     let mut plaintext = Vec::with_capacity(ciphertext.len());
 
@@ -135,7 +157,10 @@ pub fn aes_cbc_decrypt(
         prev_block = ct_block;
     }
 
-    pkcs7_unpad(&plaintext, 16)
+    round_keys.zeroize();
+    let res = pkcs7_unpad(&plaintext, 16);
+    plaintext.zeroize();
+    res
 }
 
 #[cfg(test)]
@@ -150,7 +175,7 @@ mod tests {
     }
 
     fn bytes_to_hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        crate::primitives::utils::to_hex(bytes)
     }
 
     // --- PKCS7 tests ---
@@ -159,7 +184,7 @@ mod tests {
     fn test_pkcs7_pad_16_bytes() {
         // 16 bytes input should produce 32 bytes (full padding block appended)
         let data = vec![0x01u8; 16];
-        let padded = pkcs7_pad(&data, 16);
+        let padded = pkcs7_pad(&data, 16).unwrap();
         assert_eq!(padded.len(), 32);
         // Last 16 bytes should all be 0x10 (16)
         for &b in &padded[16..] {
@@ -170,7 +195,7 @@ mod tests {
     #[test]
     fn test_pkcs7_pad_15_bytes() {
         let data = vec![0x01u8; 15];
-        let padded = pkcs7_pad(&data, 16);
+        let padded = pkcs7_pad(&data, 16).unwrap();
         assert_eq!(padded.len(), 16);
         assert_eq!(padded[15], 1); // 1 byte of padding
     }
@@ -178,7 +203,7 @@ mod tests {
     #[test]
     fn test_pkcs7_pad_1_byte() {
         let data = vec![0xaa];
-        let padded = pkcs7_pad(&data, 16);
+        let padded = pkcs7_pad(&data, 16).unwrap();
         assert_eq!(padded.len(), 16);
         for &b in &padded[1..] {
             assert_eq!(b, 15); // 15 bytes of padding
@@ -188,11 +213,19 @@ mod tests {
     #[test]
     fn test_pkcs7_pad_empty() {
         let data: Vec<u8> = vec![];
-        let padded = pkcs7_pad(&data, 16);
+        let padded = pkcs7_pad(&data, 16).unwrap();
         assert_eq!(padded.len(), 16);
         for &b in &padded {
             assert_eq!(b, 16);
         }
+    }
+
+    #[test]
+    fn test_pkcs7_rejects_invalid_block_size() {
+        assert!(pkcs7_pad(b"abc", 0).is_err());
+        assert!(pkcs7_pad(b"abc", 256).is_err());
+        assert!(pkcs7_unpad(b"abc", 0).is_err());
+        assert!(pkcs7_unpad(b"abc", 256).is_err());
     }
 
     #[test]

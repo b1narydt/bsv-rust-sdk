@@ -107,8 +107,19 @@ impl WebSocketTransport {
     /// continue working after reconnect.
     pub async fn connect(&self) -> Result<(), AuthError> {
         use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::connect_async_with_config;
+        use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
         use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+        let make_ws_config = || WebSocketConfig {
+            max_message_size: Some(MAX_WS_MESSAGE_BYTES),
+            max_frame_size: Some(MAX_WS_FRAME_BYTES),
+            ..Default::default()
+        };
 
         // Take the outgoing receiver before dialing so concurrent `connect()` calls
         // cannot spawn competing drivers.
@@ -119,14 +130,27 @@ impl WebSocketTransport {
             })?
         };
 
-        let ws_stream = match connect_async(&self.url).await {
-            Ok((ws_stream, _response)) => ws_stream,
-            Err(e) => {
+        let ws_stream = match tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            connect_async_with_config(&self.url, Some(make_ws_config()), false),
+        )
+        .await
+        {
+            Ok(Ok((ws_stream, _response))) => ws_stream,
+            Ok(Err(e)) => {
                 // Restore outgoing_rx so the caller can retry connect().
                 *self.outgoing_rx.lock().await = Some(outgoing_rx);
                 return Err(AuthError::TransportError(format!(
                     "WebSocket connect to {} failed: {}",
                     self.url, e
+                )));
+            }
+            Err(_) => {
+                *self.outgoing_rx.lock().await = Some(outgoing_rx);
+                return Err(AuthError::TransportError(format!(
+                    "WebSocket connect to {} timed out after {}s",
+                    self.url,
+                    WS_CONNECT_TIMEOUT.as_secs()
                 )));
             }
         };
@@ -182,12 +206,18 @@ impl WebSocketTransport {
                                         }
                                     }
                                 }
+                                Some(Ok(WsMessage::Ping(payload))) => {
+                                    if write_half.send(WsMessage::Pong(payload)).await.is_err() {
+                                        should_reconnect = true;
+                                        break;
+                                    }
+                                }
                                 Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
                                     should_reconnect = true;
                                     break;
                                 }
                                 Some(Ok(_)) => {
-                                    // Ignore ping/pong/binary frames
+                                    // Ignore pong/binary frames
                                 }
                             }
                         }
@@ -221,8 +251,13 @@ impl WebSocketTransport {
                         }
                     }
 
-                    match connect_async(&url).await {
-                        Ok((new_ws_stream, _)) => {
+                    match tokio::time::timeout(
+                        WS_CONNECT_TIMEOUT,
+                        connect_async_with_config(&url, Some(make_ws_config()), false),
+                    )
+                    .await
+                    {
+                        Ok(Ok((new_ws_stream, _))) => {
                             let (new_write, new_read) = new_ws_stream.split();
                             write_half = new_write;
                             read_half = new_read;
@@ -230,7 +265,7 @@ impl WebSocketTransport {
                             reconnected = true;
                             break;
                         }
-                        Err(_) => {
+                        Ok(Err(_)) | Err(_) => {
                             continue;
                         }
                     }
@@ -288,7 +323,7 @@ impl Transport for WebSocketTransport {
     fn subscribe(&self) -> mpsc::Receiver<AuthMessage> {
         self.incoming_rx
             .lock()
-            .expect("incoming_rx mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             // SAFETY: subscribe() is a take-once API -- callers must only invoke once per transport.
             .expect("subscribe() can only be called once per transport")

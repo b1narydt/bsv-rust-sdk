@@ -32,8 +32,6 @@
 //! See the bitcoin-sv/arc OpenAPI spec on GitHub
 //! (`https://github.com/bitcoin-sv/arc`) for endpoint details.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use reqwest::Client;
 
@@ -41,15 +39,8 @@ use super::util::{classify_reqwest_err, parse_broadcast_body, MAX_BODY_PREVIEW_C
 use crate::transaction::broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 use crate::transaction::Transaction;
 
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
 fn build_http_client() -> Client {
-    Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_REQUEST_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| Client::new())
+    crate::http_client::build_http_client(crate::http_client::DEFAULT_REQUEST_TIMEOUT)
 }
 
 /// Configuration for the ARC broadcaster. Mirrors canonical TS `ArcConfig`.
@@ -121,11 +112,7 @@ fn default_deployment_id() -> String {
     if getrandom::getrandom(&mut bytes).is_err() {
         return "rust-sdk-no-entropy".to_string();
     }
-    let hex = bytes.iter().fold(String::with_capacity(32), |mut acc, b| {
-        use std::fmt::Write;
-        let _ = write!(acc, "{:02x}", b);
-        acc
-    });
+    let hex = crate::primitives::utils::to_hex(&bytes);
     format!("rust-sdk-{}", hex)
 }
 

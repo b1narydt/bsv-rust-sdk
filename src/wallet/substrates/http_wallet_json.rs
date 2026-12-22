@@ -50,11 +50,8 @@ impl HttpWalletJson {
         } else {
             base_url.trim_end_matches('/').to_string()
         };
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client =
+            crate::http_client::build_http_client(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS));
         Self {
             base_url: url,
             client,

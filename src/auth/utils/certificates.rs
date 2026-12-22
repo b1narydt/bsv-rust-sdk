@@ -691,7 +691,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let certificate = VerifiableCertificate::new(master.certificate, IndexMap::new());
+        let certificate = VerifiableCertificate::new(master.certificate.clone(), IndexMap::new());
         let mut requested = RequestedCertificateSet::default();
         requested
             .certifiers
@@ -746,8 +746,10 @@ mod tests {
         let stranger = PrivateKey::from_random().unwrap().to_public_key();
         let mut wrong_issuer = requested.clone();
         wrong_issuer.certifiers = vec![stranger.to_der_hex()];
-        let mut wrong_type = RequestedCertificateSet::default();
-        wrong_type.certifiers = requested.certifiers.clone();
+        let mut wrong_type = RequestedCertificateSet {
+            certifiers: requested.certifiers.clone(),
+            ..Default::default()
+        };
         wrong_type.insert(base64_encode(&[30; 32]), Vec::new());
         let mut nonempty_request = requested.clone();
         nonempty_request.insert(base64_encode(&certificate.cert_type.0), vec!["name".into()]);
@@ -805,7 +807,8 @@ mod tests {
         )
         .await
         .expect("issue failed");
-        let verifiable = VerifiableCertificate::new(master_cert.certificate, IndexMap::new());
+        let verifiable =
+            VerifiableCertificate::new(master_cert.certificate.clone(), IndexMap::new());
         let verifier_wallet = TestWallet::new(PrivateKey::from_random().unwrap());
 
         let result =
@@ -964,7 +967,8 @@ mod tests {
         )
         .await
         .expect("issue failed");
-        let verifiable = VerifiableCertificate::new(master_cert.certificate, IndexMap::new());
+        let verifiable =
+            VerifiableCertificate::new(master_cert.certificate.clone(), IndexMap::new());
         let mut requested = RequestedCertificateSet::default();
         requested.certifiers.push(
             PrivateKey::from_random()
@@ -1104,7 +1108,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .certificate;
+        .certificate
+        .clone();
         let wallet = TestWallet::new(subject);
         wallet
             .certificates_to_list
@@ -1230,7 +1235,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let certificate = VerifiableCertificate::new(master.certificate, keyring);
+        let certificate = VerifiableCertificate::new(master.certificate.clone(), keyring);
         (
             verifier_wallet,
             probe,

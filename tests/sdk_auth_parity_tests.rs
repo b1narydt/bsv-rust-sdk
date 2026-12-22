@@ -463,7 +463,7 @@ async fn p1_6_legacy_short_symmetric_key_and_over_disclosed_field_rejection() {
 
     let valid_over_disclosed = validate_certificates(
         &verifier_wallet,
-        &[verifiable.clone()],
+        std::slice::from_ref(&verifiable),
         &subject_pub,
         Some(&requested_none),
     )
@@ -1328,12 +1328,14 @@ mod network_tests {
         s
     }
 
+    type Brc105ScriptEntry = (u16, u64, String, Vec<u8>);
+
     struct Brc105Responder {
         server_wallet: Arc<ProtoWallet>,
         server_id: String,
         server_session_nonce: String,
         client_session_nonce: Arc<StdMutex<String>>,
-        script: Arc<StdMutex<Vec<(u16, u64, String, Vec<u8>)>>>,
+        script: Arc<StdMutex<Vec<Brc105ScriptEntry>>>,
         observed_payments: Arc<StdMutex<Vec<Option<String>>>>,
     }
 

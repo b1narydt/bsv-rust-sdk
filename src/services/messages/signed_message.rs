@@ -519,7 +519,7 @@ fn to_base64(data: &[u8]) -> String {
 
 /// Hex-encode bytes.
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 #[cfg(test)]

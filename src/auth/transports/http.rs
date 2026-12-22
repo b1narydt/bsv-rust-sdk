@@ -26,9 +26,6 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum HTTP response body size for handshake / non-general responses (1 MiB).
 pub const DEFAULT_MAX_HANDSHAKE_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// Default TCP/TLS connect timeout for `SimplifiedHTTPTransport`.
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Default per-request timeout for `SimplifiedHTTPTransport`.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -72,17 +69,13 @@ pub const HEADER_MESSAGE_TYPE: &str = "x-bsv-auth-message-type";
 /// Request ID header.
 pub const HEADER_REQUEST_ID: &str = "x-bsv-auth-request-id";
 
-fn default_http_client() -> Client {
-    // P1-1: Never follow redirects automatically (prevents replaying
+pub(crate) fn default_http_client() -> Client {
+    // P1-1 / H-1: Never follow redirects automatically (prevents replaying
     // x-bsv-auth-*, authorization, x-bsv-payment, and body to a third-party
-    // origin and breaking BRC-104 path/host signatures), and enforce default
-    // connect/request timeouts against slowloris / hung sockets.
-    Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_REQUEST_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| Client::new())
+    // origin and breaking BRC-104 path/host signatures), enforce default
+    // connect/request timeouts, and never silently downgrade to unhardened
+    // `Client::new()`.
+    crate::http_client::build_http_client(DEFAULT_REQUEST_TIMEOUT)
 }
 
 fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -853,63 +846,15 @@ fn hex_nibble(b: u8) -> Result<u8, AuthError> {
 // Minimal base64 helpers (self-contained, no external crate)
 // ---------------------------------------------------------------------------
 
-const B64_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 fn base64_encode(data: &[u8]) -> String {
-    let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        result.push(B64_CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        result.push(B64_CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(B64_CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(B64_CHARS[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
+    crate::auth::utils::nonce::base64_encode(data)
 }
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, AuthError> {
-    let input = input.trim_end_matches('=');
-    let mut result = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u32 = 0;
-
-    for ch in input.bytes() {
-        let val = match ch {
-            b'A'..=b'Z' => ch - b'A',
-            b'a'..=b'z' => ch - b'a' + 26,
-            b'0'..=b'9' => ch - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => {
-                return Err(AuthError::SerializationError(format!(
-                    "invalid base64 character: {}",
-                    ch as char
-                )));
-            }
-        };
-        buf = (buf << 6) | val as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            result.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
+    if input.is_empty() {
+        return Ok(Vec::new());
     }
-
-    Ok(result)
+    crate::auth::utils::nonce::base64_decode_strict(input)
 }
 
 // ---------------------------------------------------------------------------

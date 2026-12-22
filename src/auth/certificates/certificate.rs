@@ -93,78 +93,11 @@ pub(crate) fn locale_compare_field_name(a: &str, b: &str) -> std::cmp::Ordering 
 // ---------------------------------------------------------------------------
 
 pub(crate) fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::new();
-    let chunks = data.chunks(3);
-    for chunk in chunks {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        result.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        result.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
+    crate::auth::utils::nonce::base64_encode(data)
 }
 
 pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>, AuthError> {
-    fn char_to_val(c: u8) -> Result<u8, AuthError> {
-        match c {
-            b'A'..=b'Z' => Ok(c - b'A'),
-            b'a'..=b'z' => Ok(c - b'a' + 26),
-            b'0'..=b'9' => Ok(c - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(AuthError::SerializationError(format!(
-                "invalid base64 character: {}",
-                c as char
-            ))),
-        }
-    }
-    let bytes = s.as_bytes();
-    let mut result = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'=' {
-            break;
-        }
-        let a = char_to_val(bytes[i])?;
-        let b = if i + 1 < bytes.len() && bytes[i + 1] != b'=' {
-            char_to_val(bytes[i + 1])?
-        } else {
-            0
-        };
-        let c = if i + 2 < bytes.len() && bytes[i + 2] != b'=' {
-            char_to_val(bytes[i + 2])?
-        } else {
-            0
-        };
-        let d = if i + 3 < bytes.len() && bytes[i + 3] != b'=' {
-            char_to_val(bytes[i + 3])?
-        } else {
-            0
-        };
-        let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
-        result.push(((triple >> 16) & 0xFF) as u8);
-        if i + 2 < bytes.len() && bytes[i + 2] != b'=' {
-            result.push(((triple >> 8) & 0xFF) as u8);
-        }
-        if i + 3 < bytes.len() && bytes[i + 3] != b'=' {
-            result.push((triple & 0xFF) as u8);
-        }
-        i += 4;
-    }
-    Ok(result)
+    crate::auth::utils::nonce::base64_decode_strict(s)
 }
 
 // ---------------------------------------------------------------------------

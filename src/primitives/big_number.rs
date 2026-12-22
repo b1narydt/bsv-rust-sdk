@@ -132,6 +132,28 @@ pub struct BigNumber {
     pub red: Option<Arc<ReductionContext>>,
 }
 
+impl zeroize::Zeroize for SmallLimbs {
+    fn zeroize(&mut self) {
+        match self {
+            SmallLimbs::Inline { data, len } => {
+                data.zeroize();
+                len.zeroize();
+            }
+            SmallLimbs::Heap(v) => {
+                v.zeroize();
+            }
+        }
+    }
+}
+
+impl zeroize::Zeroize for BigNumber {
+    fn zeroize(&mut self) {
+        self.limbs.zeroize();
+        self.negative.zeroize();
+        self.red = None;
+    }
+}
+
 // Forward declaration -- full ReductionContext is defined in reduction_context.rs
 // but we need a reference here for the `red` field.
 pub use crate::primitives::reduction_context::ReductionContext;

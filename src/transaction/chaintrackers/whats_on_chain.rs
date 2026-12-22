@@ -3,23 +3,16 @@
 //! Verifies Merkle roots by querying the WhatsOnChain API for block headers
 //! and comparing the `merkleroot` field.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use reqwest::Client;
 
 use crate::transaction::chain_tracker::ChainTracker;
 use crate::transaction::error::TransactionError;
 
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_WOC_TRACKER_RESPONSE_BYTES: usize = 1024 * 1024;
 
 fn build_http_client() -> Client {
-    Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_REQUEST_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| Client::new())
+    crate::http_client::build_http_client(crate::http_client::DEFAULT_REQUEST_TIMEOUT)
 }
 
 fn is_valid_hex_hash(s: &str) -> bool {
@@ -110,7 +103,12 @@ impl ChainTracker for WhatsOnChainTracker {
             )));
         }
 
-        let body: serde_json::Value = response.json().await.map_err(|e| {
+        let raw = crate::http_client::read_bounded_bytes(response, MAX_WOC_TRACKER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                TransactionError::InvalidFormat(format!("failed to read response: {e}"))
+            })?;
+        let body: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
             TransactionError::InvalidFormat(format!("failed to parse response: {}", e))
         })?;
 
@@ -140,7 +138,12 @@ impl ChainTracker for WhatsOnChainTracker {
             )));
         }
 
-        let body: serde_json::Value = response.json().await.map_err(|e| {
+        let raw = crate::http_client::read_bounded_bytes(response, MAX_WOC_TRACKER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| {
+                TransactionError::InvalidFormat(format!("failed to read response: {e}"))
+            })?;
+        let body: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
             TransactionError::InvalidFormat(format!("failed to parse response: {}", e))
         })?;
 

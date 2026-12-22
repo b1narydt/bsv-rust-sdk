@@ -353,8 +353,39 @@ pub struct RemittanceManagerConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Inner state
+// Inner state & retention bounds
 // ---------------------------------------------------------------------------
+
+/// Maximum number of remittance threads retained in memory before the oldest
+/// terminal (or least-recently-updated) threads are evicted (H-3).
+const MAX_REMITTANCE_THREADS: usize = 4096;
+
+/// Maximum per-thread state_log / protocol_log entries retained in memory (H-3).
+const MAX_THREAD_LOG_ENTRIES: usize = 512;
+
+/// Generate a 32-hex-char random identifier using OS CSPRNG via
+/// [`crate::primitives::random::try_random_bytes`], falling back without
+/// panicking if entropy is temporarily unavailable (H-6).
+fn random_id_hex() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    match crate::primitives::random::try_random_bytes(16) {
+        Ok(bytes) => crate::primitives::utils::to_hex(&bytes),
+        Err(_) => {
+            let now_nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let seq = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut seed = [0u8; 24];
+            seed[..16].copy_from_slice(&now_nanos.to_le_bytes());
+            seed[16..].copy_from_slice(&seq.to_le_bytes());
+            let digest = crate::primitives::hash::sha256(&seed);
+            crate::primitives::utils::to_hex(&digest[..16])
+        }
+    }
+}
 
 type EventListener = (usize, Arc<dyn Fn(RemittanceEvent) + Send + Sync>);
 
@@ -561,6 +592,10 @@ impl RemittanceManager {
             }
 
             let now = self.now_internal();
+            if thread.state_log.len() >= MAX_THREAD_LOG_ENTRIES {
+                let excess = thread.state_log.len() + 1 - MAX_THREAD_LOG_ENTRIES;
+                thread.state_log.drain(..excess);
+            }
             thread.state_log.push(StateLogEntry {
                 at: now,
                 from: current.clone(),
@@ -584,14 +619,18 @@ impl RemittanceManager {
         };
         self.emit_event(event).await;
 
-        // Wake any tokio::sync::Notify waiters for this thread.
+        // Wake any tokio::sync::Notify waiters for this thread and sweep idle
+        // notifier handles with no active waiters (H-3).
         let notifier = {
             let mut nmap = self.notifiers.lock().await;
-            nmap.entry(notify.clone())
-                .or_insert_with(|| Arc::new(Notify::new()))
-                .clone()
+            if nmap.len() >= 64 {
+                nmap.retain(|k, v| k == &notify || Arc::strong_count(v) > 1);
+            }
+            nmap.get(&notify).cloned()
         };
-        notifier.notify_waiters();
+        if let Some(notifier) = notifier {
+            notifier.notify_waiters();
+        }
 
         // Persist after notifying waiters so callers see the new state.
         self.persist_state().await;
@@ -605,7 +644,7 @@ impl RemittanceManager {
 
     /// Register a listener that receives every future event.
     ///
-    /// Returns a listener ID that can be passed to [`remove_event_listener`] to
+    /// Returns a listener ID that can be passed to [`Self::remove_event_listener`] to
     /// unsubscribe — mirroring the TS SDK's `onEvent` which returns an
     /// unsubscribe function.
     pub async fn on_event(&self, listener: Arc<dyn Fn(RemittanceEvent) + Send + Sync>) -> usize {
@@ -671,9 +710,39 @@ impl RemittanceManager {
     }
 
     /// Insert a thread into the inner map directly (used by invoice/create flows and tests).
+    ///
+    /// Enforces `MAX_REMITTANCE_THREADS` by evicting the oldest terminal
+    /// threads (or oldest thread if all are active) and releasing their
+    /// notifier handles (H-3).
     pub async fn insert_thread(&self, thread: Thread) {
-        let mut guard = self.inner.lock().await;
-        guard.threads.insert(thread.thread_id.clone(), thread);
+        let evicted = {
+            let mut guard = self.inner.lock().await;
+            let mut evicted = Vec::new();
+            if !guard.threads.contains_key(&thread.thread_id) {
+                while guard.threads.len() >= MAX_REMITTANCE_THREADS {
+                    let candidate = guard
+                        .threads
+                        .iter()
+                        .filter(|(_, t)| is_terminal_state(&t.state))
+                        .min_by_key(|(_, t)| t.updated_at)
+                        .or_else(|| guard.threads.iter().min_by_key(|(_, t)| t.updated_at))
+                        .map(|(id, _)| id.clone());
+                    let Some(id) = candidate else {
+                        break;
+                    };
+                    guard.threads.remove(&id);
+                    evicted.push(id);
+                }
+            }
+            guard.threads.insert(thread.thread_id.clone(), thread);
+            evicted
+        };
+        if !evicted.is_empty() {
+            let mut nmap = self.notifiers.lock().await;
+            for id in evicted {
+                nmap.remove(&id);
+            }
+        }
     }
 
     /// Update a thread in place using a mutable closure.
@@ -699,7 +768,7 @@ impl RemittanceManager {
     // Payment option helpers
     // -----------------------------------------------------------------------
 
-    /// Set the default payment option ID used when none is specified (takes Option<String>).
+    /// Set the default payment option ID used when none is specified (takes `Option<String>`).
     ///
     /// Use `preselect_payment_option_id` for the `&str` public API variant.
     pub async fn preselect_payment_option(&self, option_id: Option<String>) {
@@ -747,18 +816,12 @@ impl RemittanceManager {
         self.now_internal()
     }
 
-    /// Generates a fresh thread ID using the configured factory or getrandom.
+    /// Generates a fresh thread ID using the configured factory or OS CSPRNG.
     pub fn generate_thread_id(&self) -> ThreadId {
         if let Some(ref f) = self.config.thread_id_factory {
             return f();
         }
-        let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).expect("getrandom failed");
-        bytes.iter().fold(String::with_capacity(32), |mut acc, b| {
-            use std::fmt::Write;
-            let _ = write!(acc, "{:02x}", b);
-            acc
-        })
+        random_id_hex()
     }
 
     /// Expose the wallet reference for use by sub-flows.
@@ -787,7 +850,16 @@ impl RemittanceManager {
             Some(_) => {
                 // Wrap the config closure in an Arc so ModuleContext can clone it.
                 let cfg = Arc::clone(&self.config);
-                Arc::new(move || (cfg.now.as_ref().unwrap())())
+                Arc::new(move || {
+                    if let Some(ref f) = cfg.now {
+                        f()
+                    } else {
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64
+                    }
+                })
             }
             None => Arc::new(|| {
                 SystemTime::now()
@@ -815,14 +887,7 @@ impl RemittanceManager {
         payload: serde_json::Value,
         now: UnixMillis,
     ) -> RemittanceEnvelope {
-        // Generate a random ID for the envelope using getrandom.
-        let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).expect("getrandom failed");
-        let id = bytes.iter().fold(String::with_capacity(32), |mut acc, b| {
-            use std::fmt::Write;
-            let _ = write!(acc, "{:02x}", b);
-            acc
-        });
+        let id = random_id_hex();
         RemittanceEnvelope {
             v: 1,
             id,
@@ -869,6 +934,10 @@ impl RemittanceManager {
         {
             let mut guard = self.inner.lock().await;
             if let Some(thread) = guard.threads.get_mut(&env.thread_id) {
+                if thread.protocol_log.len() >= MAX_THREAD_LOG_ENTRIES {
+                    let excess = thread.protocol_log.len() + 1 - MAX_THREAD_LOG_ENTRIES;
+                    thread.protocol_log.drain(..excess);
+                }
                 thread.protocol_log.push(log_entry);
             }
         }
@@ -1043,10 +1112,7 @@ impl RemittanceManager {
             last_error: None,
         };
 
-        {
-            let mut guard = self.inner.lock().await;
-            guard.threads.insert(thread_id.clone(), thread.clone());
-        }
+        self.insert_thread(thread.clone()).await;
 
         self.emit_event(RemittanceEvent::ThreadCreated {
             thread_id: thread_id.clone(),
@@ -1545,10 +1611,7 @@ impl RemittanceManager {
             last_error: None,
         };
 
-        {
-            let mut guard = self.inner.lock().await;
-            guard.threads.insert(thread_id.to_string(), thread.clone());
-        }
+        self.insert_thread(thread.clone()).await;
 
         self.emit_event(RemittanceEvent::ThreadCreated {
             thread_id: thread_id.to_string(),

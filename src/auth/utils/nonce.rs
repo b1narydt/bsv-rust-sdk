@@ -140,7 +140,7 @@ pub async fn verify_nonce_for_counterparty<W: WalletInterface + ?Sized>(
 // Base64 helpers (strict RFC 4648 standard alphabet)
 // ---------------------------------------------------------------------------
 
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
     let mut i = 0;
@@ -176,7 +176,7 @@ fn base64_encode(data: &[u8]) -> String {
 
 /// Strictly decode standard RFC 4648 base64 (no whitespace, exact multiple of 4,
 /// valid padding only in the final quantum, zeroed unused pad bits).
-fn base64_decode_strict(s: &str) -> Result<Vec<u8>, AuthError> {
+pub(crate) fn base64_decode_strict(s: &str) -> Result<Vec<u8>, AuthError> {
     let bytes = s.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err(AuthError::SerializationError(

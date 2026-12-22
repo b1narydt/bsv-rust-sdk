@@ -3,8 +3,6 @@
 //! Broadcasts transactions to the WhatsOnChain API by POSTing the raw
 //! transaction hex to `/v1/bsv/{network}/tx/raw`.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
 use reqwest::Client;
 
@@ -12,15 +10,10 @@ use super::util::classify_reqwest_err;
 use crate::transaction::broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 use crate::transaction::Transaction;
 
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_WOC_BROADCAST_BODY_BYTES: usize = 64 * 1024;
 
 fn build_http_client() -> Client {
-    Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .timeout(DEFAULT_REQUEST_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| Client::new())
+    crate::http_client::build_http_client(crate::http_client::DEFAULT_REQUEST_TIMEOUT)
 }
 
 /// WhatsOnChain broadcaster that sends transactions via the WoC API.
@@ -99,18 +92,14 @@ async fn broadcast_to_woc_url(
         })?;
 
     let status = response.status().as_u16() as u32;
-    let body_text = response.text().await.map_err(|e| {
-        let (code, description) = classify_reqwest_err(&e);
-        BroadcastFailure {
+    let body_text = crate::http_client::read_bounded_text(response, MAX_WOC_BROADCAST_BODY_BYTES)
+        .await
+        .map_err(|e| BroadcastFailure {
             status,
-            // Body-read failures are mid-stream — usually mid-body timeout or
-            // peer reset. Carry the upstream HTTP status (we got a header) and
-            // the classified error code.
-            code: code.to_string(),
-            description: format!("failed to read WoC response body: {description}"),
+            code: "NETWORK_ERROR".to_string(),
+            description: format!("failed to read WoC response body: {e}"),
             ..Default::default()
-        }
-    })?;
+        })?;
 
     if status == 200 || status == 201 {
         // WoC returns the txid as plain text (quoted string)

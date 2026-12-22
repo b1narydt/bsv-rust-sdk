@@ -39,13 +39,31 @@ pub enum ServicesError {
 
     /// Error from the auth layer.
     #[error("auth error: {0}")]
-    Auth(#[from] crate::auth::error::AuthError),
+    Auth(Box<crate::auth::error::AuthError>),
 
     /// Error from the wallet layer.
     #[error("wallet error: {0}")]
-    Wallet(#[from] crate::wallet::WalletError),
+    Wallet(Box<crate::wallet::WalletError>),
 
     /// Error from the primitives layer.
     #[error("primitives error: {0}")]
-    Primitives(#[from] crate::primitives::PrimitivesError),
+    Primitives(Box<crate::primitives::PrimitivesError>),
+}
+
+impl From<crate::auth::error::AuthError> for ServicesError {
+    fn from(err: crate::auth::error::AuthError) -> Self {
+        ServicesError::Auth(Box::new(err))
+    }
+}
+
+impl From<crate::wallet::WalletError> for ServicesError {
+    fn from(err: crate::wallet::WalletError) -> Self {
+        ServicesError::Wallet(Box::new(err))
+    }
+}
+
+impl From<crate::primitives::PrimitivesError> for ServicesError {
+    fn from(err: crate::primitives::PrimitivesError) -> Self {
+        ServicesError::Primitives(Box::new(err))
+    }
 }

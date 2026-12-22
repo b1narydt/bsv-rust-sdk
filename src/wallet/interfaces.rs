@@ -2,7 +2,7 @@
 //!
 //! Defines the contract that all wallet implementations must satisfy.
 //! Translated from Go SDK wallet/interfaces.go and TS SDK Wallet.interfaces.ts.
-//! Uses #[async_trait] for object safety -- enables `dyn WalletInterface`.
+//! Uses `#[async_trait]` for object safety -- enables `dyn WalletInterface`.
 
 use std::collections::HashMap;
 

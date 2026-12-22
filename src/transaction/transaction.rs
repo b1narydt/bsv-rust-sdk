@@ -7,7 +7,7 @@ use crate::primitives::hash::hash256;
 use crate::primitives::transaction_signature::{
     SIGHASH_ANYONECANPAY, SIGHASH_CHRONICLE, SIGHASH_FORKID, SIGHASH_NONE, SIGHASH_SINGLE,
 };
-use crate::primitives::utils::from_hex;
+use crate::primitives::utils::{from_hex, to_hex};
 use crate::script::locking_script::LockingScript;
 use crate::script::spend::{Spend, SpendParams};
 use crate::script::templates::ScriptTemplateUnlock;
@@ -169,7 +169,7 @@ impl Transaction {
     /// Serialize a transaction to a hex string.
     pub fn to_hex(&self) -> Result<String, TransactionError> {
         let bytes = self.to_bytes()?;
-        Ok(bytes_to_hex(&bytes))
+        Ok(to_hex(&bytes))
     }
 
     /// Serialize a transaction to a byte vector.
@@ -179,22 +179,26 @@ impl Transaction {
         Ok(buf)
     }
 
-    /// Index every owned placement in this source tree by transaction id.
-    ///
-    /// A proof tree reconstructed from BEEF can contain the same transaction
-    /// more than once: one placement owns its ancestry and the others are
-    /// leaves. Consumers use this index to resolve a leaf's inputs through the
-    /// complete placement elsewhere in the tree. A placement carrying a proof
-    /// is preferred because a proven transaction terminates ancestry walks;
-    /// among unproven placements, one carrying source transactions wins over
-    /// a bare leaf.
-    pub(crate) fn source_transaction_index(
+    /// Index every owned placement in this source tree by transaction id, while
+    /// also returning a pointer-identity map (`tx as *const Transaction as usize -> txid`)
+    /// so callers like [`Transaction::verify`] never re-serialize and re-hash the same
+    /// transaction node multiple times.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn source_transaction_index_with_ids(
         &self,
-    ) -> Result<HashMap<String, &Transaction>, TransactionError> {
+    ) -> Result<(HashMap<String, &Transaction>, HashMap<usize, String>), TransactionError> {
         let mut index: HashMap<String, &Transaction> = HashMap::new();
+        let mut ptr_to_txid: HashMap<usize, String> = HashMap::new();
         let mut stack = vec![self];
         while let Some(tx) = stack.pop() {
-            let txid = tx.id()?;
+            let ptr = tx as *const Transaction as usize;
+            let txid = if let Some(cached) = ptr_to_txid.get(&ptr) {
+                cached.clone()
+            } else {
+                let computed = tx.id()?;
+                ptr_to_txid.insert(ptr, computed.clone());
+                computed
+            };
             match index.entry(txid) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(tx);
@@ -220,7 +224,22 @@ impl Transaction {
                 }
             }
         }
-        Ok(index)
+        Ok((index, ptr_to_txid))
+    }
+
+    /// Index every owned placement in this source tree by transaction id.
+    ///
+    /// A proof tree reconstructed from BEEF can contain the same transaction
+    /// more than once: one placement owns its ancestry and the others are
+    /// leaves. Consumers use this index to resolve a leaf's inputs through the
+    /// complete placement elsewhere in the tree. A placement carrying a proof
+    /// is preferred because a proven transaction terminates ancestry walks;
+    /// among unproven placements, one carrying source transactions wins over
+    /// a bare leaf.
+    pub(crate) fn source_transaction_index(
+        &self,
+    ) -> Result<HashMap<String, &Transaction>, TransactionError> {
+        Ok(self.source_transaction_index_with_ids()?.0)
     }
 
     /// Collect this transaction and its ancestor chain into a [`Beef`] container
@@ -339,7 +358,7 @@ impl Transaction {
     pub fn id(&self) -> Result<String, TransactionError> {
         let mut h = self.hash()?;
         h.reverse();
-        Ok(bytes_to_hex(&h))
+        Ok(to_hex(&h))
     }
 
     /// Add an input to the transaction.
@@ -498,7 +517,7 @@ impl Transaction {
     pub fn to_hex_ef(&self) -> Result<String, TransactionError> {
         let mut buf = Vec::new();
         self.to_ef(&mut buf)?;
-        Ok(bytes_to_hex(&buf))
+        Ok(to_hex(&buf))
     }
 
     /// Serialize a transaction to EF format raw bytes. Equivalent to
@@ -918,18 +937,31 @@ impl Transaction {
                     || (inp.source_txid.is_none() && inp.source_transaction.is_none()))
         }
 
-        let txid_index = self.source_transaction_index()?;
+        fn cached_txid(
+            tx: &Transaction,
+            ptr_to_txid: &mut HashMap<usize, String>,
+        ) -> Result<String, TransactionError> {
+            let ptr = tx as *const Transaction as usize;
+            if let Some(id) = ptr_to_txid.get(&ptr) {
+                return Ok(id.clone());
+            }
+            let id = tx.id()?;
+            ptr_to_txid.insert(ptr, id.clone());
+            Ok(id)
+        }
+
+        let (txid_index, mut ptr_to_txid) = self.source_transaction_index_with_ids()?;
         let mut queue: VecDeque<(&Transaction, bool)> = VecDeque::new();
         let mut verified_txids: HashSet<String> = HashSet::new();
         let mut queued_txids: HashSet<String> = HashSet::new();
-        let mut cached_tip: Option<Option<u32>> = None;
+        let mut cached_tip: Option<u32> = None;
 
-        let root_txid = self.id()?;
+        let root_txid = cached_txid(self, &mut ptr_to_txid)?;
         queued_txids.insert(root_txid);
         queue.push_back((self, true));
 
         while let Some((tx_ref, is_root)) = queue.pop_front() {
-            let txid = tx_ref.id()?;
+            let txid = cached_txid(tx_ref, &mut ptr_to_txid)?;
             let tx = txid_index.get(&txid).copied().unwrap_or(tx_ref);
             if verified_txids.contains(&txid) {
                 continue;
@@ -957,24 +989,40 @@ impl Transaction {
                 )));
             }
 
-            // Locktime finality check for non-final sequences
-            if tx.lock_time > 0
-                && tx.lock_time < LOCKTIME_THRESHOLD
-                && tx.inputs.iter().any(|i| i.sequence != 0xffff_ffff)
-            {
+            // Locktime finality check for non-final sequences (block-height and timestamp)
+            if tx.lock_time > 0 && tx.inputs.iter().any(|i| i.sequence != 0xffff_ffff) {
                 if let Some(ct) = chain_tracker {
-                    let tip = match cached_tip {
-                        Some(t) => t,
-                        None => {
-                            let fetched = ct.current_height().await.ok();
-                            cached_tip = Some(fetched);
-                            fetched
-                        }
-                    };
-                    if let Some(tip_height) = tip {
+                    if tx.lock_time < LOCKTIME_THRESHOLD {
+                        // Fail-closed: propagate ChainTracker::current_height() errors instead
+                        // of silently skipping the finality check.
+                        let tip_height = match cached_tip {
+                            Some(h) => h,
+                            None => {
+                                let fetched = ct.current_height().await?;
+                                cached_tip = Some(fetched);
+                                fetched
+                            }
+                        };
                         if tx.lock_time > tip_height {
                             return Err(TransactionError::InvalidFormat(format!(
                                 "verification failed: transaction {txid} is not final (lock_time {} > tip {tip_height})",
+                                tx.lock_time
+                            )));
+                        }
+                    } else {
+                        // Timestamp locktime (>= 500_000_000): compare against current UNIX time.
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .map_err(|_| {
+                                TransactionError::InvalidFormat(
+                                    "verification failed: system clock precedes UNIX epoch"
+                                        .to_string(),
+                                )
+                            })?;
+                        if u64::from(tx.lock_time) > now_secs {
+                            return Err(TransactionError::InvalidFormat(format!(
+                                "verification failed: transaction {txid} is not final (timestamp lock_time {} > now {now_secs})",
                                 tx.lock_time
                             )));
                         }
@@ -1023,7 +1071,7 @@ impl Transaction {
                     return Err(TransactionError::MissingSourceTransaction);
                 };
 
-                let computed_source_txid = raw_source.id()?;
+                let computed_source_txid = cached_txid(raw_source, &mut ptr_to_txid)?;
                 let source_tx = txid_index
                     .get(&computed_source_txid)
                     .copied()
@@ -1066,6 +1114,22 @@ impl Transaction {
                 resolved_sources.push((source_tx, effective_source_txid));
             }
 
+            // Build lightweight input descriptors once (Spend only reads source_txid,
+            // source_output_index, and sequence from other_inputs — never unlocking_script
+            // or source_transaction), avoiding O(N^2) script cloning.
+            let lightweight_inputs: Vec<TransactionInput> = tx
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(j, inp)| TransactionInput {
+                    source_transaction: None,
+                    source_txid: Some(resolved_sources[j].1.clone()),
+                    source_output_index: inp.source_output_index,
+                    unlocking_script: None,
+                    sequence: inp.sequence,
+                })
+                .collect();
+
             // Validate input values, coinbase maturity, scripts, and enqueue ancestors
             let mut input_total: u64 = 0;
             for (idx, input) in tx.inputs.iter().enumerate() {
@@ -1097,27 +1161,25 @@ impl Transaction {
                     )));
                 }
 
-                // Coinbase maturity check (100 blocks)
+                // Coinbase maturity check (100 blocks) — fail-closed on tracker error.
                 if let Some(ct) = chain_tracker {
                     if is_coinbase_tx(source_tx) {
                         if let Some(ref mp) = source_tx.merkle_path {
-                            let tip = match cached_tip {
-                                Some(t) => t,
+                            let tip_height = match cached_tip {
+                                Some(h) => h,
                                 None => {
-                                    let fetched = ct.current_height().await.ok();
+                                    let fetched = ct.current_height().await?;
                                     cached_tip = Some(fetched);
                                     fetched
                                 }
                             };
-                            if let Some(tip_height) = tip {
-                                if tip_height.saturating_add(1).saturating_sub(mp.block_height)
-                                    < COINBASE_MATURITY
-                                {
-                                    return Err(TransactionError::InvalidFormat(format!(
-                                        "verification failed: input {idx} of {txid} spends immature coinbase output from block {} at tip {tip_height}",
-                                        mp.block_height
-                                    )));
-                                }
+                            if tip_height.saturating_add(1).saturating_sub(mp.block_height)
+                                < COINBASE_MATURITY
+                            {
+                                return Err(TransactionError::InvalidFormat(format!(
+                                    "verification failed: input {idx} of {txid} spends immature coinbase output from block {} at tip {tip_height}",
+                                    mp.block_height
+                                )));
                             }
                         }
                     }
@@ -1129,19 +1191,11 @@ impl Transaction {
                     .ok_or(TransactionError::MissingUnlockingScript)?
                     .clone();
 
-                // Build lightweight other_inputs without deep-cloning ancestor trees
-                let other_inputs: Vec<TransactionInput> = tx
-                    .inputs
+                let other_inputs: Vec<TransactionInput> = lightweight_inputs
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != idx)
-                    .map(|(j, inp)| TransactionInput {
-                        source_transaction: None,
-                        source_txid: Some(resolved_sources[j].1.clone()),
-                        source_output_index: inp.source_output_index,
-                        unlocking_script: inp.unlocking_script.clone(),
-                        sequence: inp.sequence,
-                    })
+                    .map(|(_, inp)| inp.clone())
                     .collect();
 
                 let mut spend = Spend::new(SpendParams {
@@ -1163,7 +1217,7 @@ impl Transaction {
                 }
 
                 // Queue source transaction for verification (deduplicated by txid)
-                let src_id = source_tx.id()?;
+                let src_id = cached_txid(source_tx, &mut ptr_to_txid)?;
                 if !verified_txids.contains(&src_id) && queued_txids.insert(src_id) {
                     queue.push_back((source_tx, false));
                 }
@@ -1208,15 +1262,6 @@ impl Default for Transaction {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Convert a byte slice to a lowercase hex string.
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
 }
 
 /// Strip OP_CODESEPARATOR (0xab) opcodes from a raw script byte array.
@@ -1514,7 +1559,7 @@ mod tests {
         let hash = tx.hash().unwrap();
         let mut reversed_hash = hash;
         reversed_hash.reverse();
-        let reversed_hex = bytes_to_hex(&reversed_hash);
+        let reversed_hex = to_hex(&reversed_hash);
         assert_eq!(reversed_hex, tx2idhex);
     }
 
@@ -1555,7 +1600,7 @@ mod tests {
             // The expected hash is in display (BE/reversed) format
             let mut hash_bytes = hash256(&preimage);
             hash_bytes.reverse();
-            let computed_hash = bytes_to_hex(&hash_bytes);
+            let computed_hash = to_hex(&hash_bytes);
 
             if computed_hash == *expected_hash {
                 passed += 1;
@@ -1592,7 +1637,7 @@ mod tests {
         let preimage = tx
             .sighash_preimage(0, scope, source_satoshis, &source_locking_script)
             .unwrap();
-        let preimage_hex = bytes_to_hex(&preimage);
+        let preimage_hex = to_hex(&preimage);
 
         assert_eq!(
             preimage_hex, expected_preimage_hex,
@@ -1965,5 +2010,195 @@ mod tests {
             err.contains("no source transaction"),
             "error should mention missing source transaction, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_verify_fails_closed_when_chain_tracker_current_height_errors() {
+        use crate::transaction::merkle_path::{MerklePath, MerklePathLeaf};
+
+        struct FailingHeightTracker;
+
+        #[async_trait::async_trait]
+        impl ChainTracker for FailingHeightTracker {
+            async fn is_valid_root_for_height(
+                &self,
+                _root: &str,
+                _height: u32,
+            ) -> Result<bool, TransactionError> {
+                Ok(true)
+            }
+
+            async fn current_height(&self) -> Result<u32, TransactionError> {
+                Err(TransactionError::MerklePathVerificationFailed(
+                    "upstream tracker unavailable".to_string(),
+                ))
+            }
+        }
+
+        let key = PrivateKey::from_hex("123456").unwrap();
+        let p2pkh = P2PKH::from_private_key(key);
+        let lock_script = p2pkh.lock().unwrap();
+
+        // 1. Block-height locktime > 0 with non-final sequence must propagate tracker error.
+        let mut parent = Transaction::new();
+        parent
+            .add_output(TransactionOutput {
+                satoshis: Some(50_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        let parent_txid = parent.id().unwrap();
+        parent.merkle_path = Some(MerklePath {
+            block_height: 100,
+            path: vec![vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(parent_txid.clone()),
+                txid: true,
+                duplicate: false,
+            }]],
+        });
+
+        let mut locked_tx = Transaction::new();
+        locked_tx.lock_time = 900_000;
+        locked_tx
+            .add_input(TransactionInput {
+                source_transaction: Some(Box::new(parent.clone())),
+                source_txid: Some(parent_txid.clone()),
+                source_output_index: 0,
+                unlocking_script: None,
+                sequence: 0,
+            })
+            .unwrap();
+        locked_tx
+            .add_output(TransactionOutput {
+                satoshis: Some(40_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        locked_tx
+            .sign(
+                0,
+                &p2pkh,
+                SIGHASH_ALL | SIGHASH_FORKID,
+                50_000,
+                &lock_script,
+            )
+            .await
+            .unwrap();
+
+        let err = locked_tx
+            .verify(Some(&FailingHeightTracker), None)
+            .await
+            .expect_err("locktime check must fail closed on ChainTracker::current_height error");
+        assert!(matches!(
+            err,
+            TransactionError::MerklePathVerificationFailed(_)
+        ));
+
+        // 2. Future timestamp locktime (>= 500_000_000) with non-final sequence must be rejected.
+        let mut future_ts_tx = Transaction::new();
+        future_ts_tx.lock_time = u32::MAX; // Year 2106
+        future_ts_tx
+            .add_input(TransactionInput {
+                source_transaction: Some(Box::new(parent)),
+                source_txid: Some(parent_txid),
+                source_output_index: 0,
+                unlocking_script: None,
+                sequence: 0,
+            })
+            .unwrap();
+        future_ts_tx
+            .add_output(TransactionOutput {
+                satoshis: Some(40_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        future_ts_tx
+            .sign(
+                0,
+                &p2pkh,
+                SIGHASH_ALL | SIGHASH_FORKID,
+                50_000,
+                &lock_script,
+            )
+            .await
+            .unwrap();
+
+        let err = future_ts_tx
+            .verify(Some(&FailingHeightTracker), None)
+            .await
+            .expect_err("future timestamp locktime must be rejected");
+        assert!(err.to_string().contains("timestamp lock_time"));
+
+        // 3. Coinbase maturity check must fail closed when tracker errors.
+        let mut coinbase = Transaction::new();
+        coinbase
+            .add_input(TransactionInput {
+                source_transaction: None,
+                source_txid: Some("00".repeat(32)),
+                source_output_index: 0xffff_ffff,
+                unlocking_script: None,
+                sequence: 0xffff_ffff,
+            })
+            .unwrap();
+        coinbase
+            .add_output(TransactionOutput {
+                satoshis: Some(50_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        let cb_txid = coinbase.id().unwrap();
+        coinbase.merkle_path = Some(MerklePath {
+            block_height: 850_000,
+            path: vec![vec![MerklePathLeaf {
+                offset: 0,
+                hash: Some(cb_txid.clone()),
+                txid: true,
+                duplicate: false,
+            }]],
+        });
+
+        let mut spend_cb = Transaction::new();
+        spend_cb
+            .add_input(TransactionInput {
+                source_transaction: Some(Box::new(coinbase)),
+                source_txid: Some(cb_txid),
+                source_output_index: 0,
+                unlocking_script: None,
+                sequence: 0xffff_ffff,
+            })
+            .unwrap();
+        spend_cb
+            .add_output(TransactionOutput {
+                satoshis: Some(40_000),
+                locking_script: lock_script.clone(),
+                change: false,
+            })
+            .unwrap();
+        spend_cb
+            .sign(
+                0,
+                &p2pkh,
+                SIGHASH_ALL | SIGHASH_FORKID,
+                50_000,
+                &lock_script,
+            )
+            .await
+            .unwrap();
+
+        let err = spend_cb
+            .verify(Some(&FailingHeightTracker), None)
+            .await
+            .expect_err(
+                "coinbase maturity check must fail closed on ChainTracker::current_height error",
+            );
+        assert!(matches!(
+            err,
+            TransactionError::MerklePathVerificationFailed(_)
+        ));
     }
 }

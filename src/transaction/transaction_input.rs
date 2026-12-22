@@ -120,9 +120,5 @@ impl TransactionInput {
 
 /// Convert a byte slice to a lowercase hex string.
 fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    crate::primitives::utils::to_hex(bytes)
 }

@@ -12,7 +12,6 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 
 use crate::auth::clients::auth_fetch::AuthFetch;
-use crate::auth::error::AuthError;
 use crate::primitives::hash::sha256;
 use crate::services::ServicesError;
 use crate::wallet::interfaces::WalletInterface;
@@ -182,12 +181,13 @@ pub fn build_upload_headers(
     Ok(header_map)
 }
 
-fn build_uploader_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(DEFAULT_UPLOAD_TIMEOUT_SECS))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+fn build_uploader_client(allow_insecure_urls: bool) -> reqwest::Client {
+    let timeout = Duration::from_secs(DEFAULT_UPLOAD_TIMEOUT_SECS);
+    if allow_insecure_urls {
+        crate::http_client::build_http_client(timeout)
+    } else {
+        crate::http_client::build_public_http_client(timeout)
+    }
 }
 
 /// Minimal RFC-3986 percent-encoding for a query parameter value.
@@ -221,7 +221,7 @@ impl<W: WalletInterface + Clone + 'static> StorageUploader<W> {
         StorageUploader {
             auth_fetch: AuthFetch::new(wallet),
             config,
-            client: build_uploader_client(),
+            client: build_uploader_client(false),
             allow_insecure_urls: false,
         }
     }
@@ -229,6 +229,7 @@ impl<W: WalletInterface + Clone + 'static> StorageUploader<W> {
     /// Allow HTTP / localhost URLs (intended for local integration testing only).
     pub fn with_allow_insecure_urls(mut self, allow: bool) -> Self {
         self.allow_insecure_urls = allow;
+        self.client = build_uploader_client(allow);
         self
     }
 
@@ -285,7 +286,7 @@ impl<W: WalletInterface + Clone + 'static> StorageUploader<W> {
             .auth_fetch
             .fetch(&url, "POST", Some(body_bytes), Some(headers))
             .await
-            .map_err(|e: AuthError| ServicesError::Auth(e))?;
+            .map_err(ServicesError::from)?;
 
         if response.status >= 400 {
             return Err(ServicesError::Storage(format!(
@@ -430,7 +431,7 @@ impl<W: WalletInterface + Clone + 'static> StorageUploader<W> {
             .auth_fetch
             .fetch(&url, "GET", None, None)
             .await
-            .map_err(ServicesError::Auth)?;
+            .map_err(ServicesError::from)?;
 
         if response.status >= 400 {
             return Err(ServicesError::Storage(format!(
@@ -487,7 +488,7 @@ impl<W: WalletInterface + Clone + 'static> StorageUploader<W> {
             .auth_fetch
             .fetch(&url, "GET", None, None)
             .await
-            .map_err(ServicesError::Auth)?;
+            .map_err(ServicesError::from)?;
 
         if response.status >= 400 {
             return Err(ServicesError::Storage(format!(
@@ -562,7 +563,7 @@ impl<W: WalletInterface + Clone + 'static> StorageUploader<W> {
             .auth_fetch
             .fetch(&url, "POST", Some(body_bytes), Some(headers))
             .await
-            .map_err(ServicesError::Auth)?;
+            .map_err(ServicesError::from)?;
 
         if response.status >= 400 {
             return Err(ServicesError::Storage(format!(

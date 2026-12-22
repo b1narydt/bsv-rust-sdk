@@ -176,7 +176,9 @@ impl SessionManager {
         now_ms: u64,
         max_sessions: usize,
     ) -> Option<Vec<String>> {
-        assert!(max_sessions > 0, "session cap must be non-zero");
+        if max_sessions == 0 {
+            return None;
+        }
         let incoming_nonce = session.session_nonce.clone();
         let incoming_authenticated = session.is_authenticated;
         let mut evicted = Vec::new();

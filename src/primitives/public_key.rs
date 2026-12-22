@@ -132,12 +132,13 @@ impl PublicKey {
     /// Verify a message signature using this public key.
     ///
     /// The message is hashed with SHA-256 before verification.
+    #[must_use = "verification result must be checked"]
     pub fn verify(&self, message: &[u8], signature: &Signature) -> Result<bool, PrimitivesError> {
         let msg_hash = sha256(message);
         ecdsa_verify(&msg_hash, signature, &self.point)
     }
 
-    /// Compute ECDH shared secret: private_key.bn * self.point.
+    /// Compute ECDH shared secret: `private_key.bn * self.point`.
     ///
     /// Returns the resulting point on the curve.
     pub fn derive_shared_secret(&self, private_key: &PrivateKey) -> Result<Point, PrimitivesError> {
@@ -146,8 +147,8 @@ impl PublicKey {
 
     /// Derive a child public key using Type-42 key derivation (BRC-42).
     ///
-    /// Computes: child_point = self.point + G * HMAC-SHA256(shared_secret_compressed, invoice_number)
-    /// where shared_secret = private_key * self.
+    /// Computes: `child_point = self.point + G * HMAC-SHA256(shared_secret_compressed, invoice_number)`
+    /// where `shared_secret = private_key * self`.
     pub fn derive_child(
         &self,
         private_key: &PrivateKey,
@@ -165,18 +166,46 @@ impl PublicKey {
     /// messages. Note this method still performs ONE per-message point-multiply
     /// (`hmac * G`) and a point-add, which are NOT cacheable because the HMAC
     /// embeds the per-message nonce via `invoice_number`. Output is
-    /// bit-identical to [`derive_child`] for the same inputs.
+    /// bit-identical to [`Self::derive_child`] for the same inputs.
     pub fn derive_child_with_secret(
         &self,
         shared_secret: &Point,
         invoice_number: &str,
     ) -> Result<PublicKey, PrimitivesError> {
-        let shared_secret_bytes = shared_secret.to_der(true); // 33-byte compressed
-        let hmac_result = sha256_hmac(&shared_secret_bytes, invoice_number.as_bytes());
-        let hmac_bn = BigNumber::from_bytes(&hmac_result, Endian::Big);
+        if shared_secret.is_infinity() || !shared_secret.validate() {
+            return Err(PrimitivesError::InvalidPublicKey(
+                "shared secret is not a valid point on the curve".to_string(),
+            ));
+        }
+        let mut shared_secret_bytes = shared_secret.to_der(true); // 33-byte compressed
+        let res = self.derive_child_with_secret_bytes(&shared_secret_bytes, invoice_number);
+        zeroize::Zeroize::zeroize(&mut shared_secret_bytes);
+        res
+    }
+
+    /// Internal fast path taking pre-compressed 33-byte ECDH shared secret bytes.
+    pub(crate) fn derive_child_with_secret_bytes(
+        &self,
+        shared_secret_compressed: &[u8],
+        invoice_number: &str,
+    ) -> Result<PublicKey, PrimitivesError> {
+        if self.point.is_infinity() || !self.point.validate() {
+            return Err(PrimitivesError::InvalidPublicKey(
+                "public key is not on the curve".to_string(),
+            ));
+        }
+        let mut hmac_result = sha256_hmac(shared_secret_compressed, invoice_number.as_bytes());
+        let mut hmac_bn = BigNumber::from_bytes(&hmac_result, Endian::Big);
+        zeroize::Zeroize::zeroize(&mut hmac_result);
         let base_point = BasePoint::instance();
         let offset_point = base_point.mul(&hmac_bn);
+        zeroize::Zeroize::zeroize(&mut hmac_bn);
         let child_point = self.point.add(&offset_point);
+        if child_point.is_infinity() {
+            return Err(PrimitivesError::InvalidPublicKey(
+                "derived child public key is point at infinity".to_string(),
+            ));
+        }
 
         Ok(PublicKey::from_point(child_point))
     }

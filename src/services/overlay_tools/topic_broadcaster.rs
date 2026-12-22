@@ -185,11 +185,12 @@ impl TopicBroadcaster {
             ));
         }
         let allow_http = config.network == Network::Local;
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(SHIP_REQUEST_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| ServicesError::Http(format!("failed to build HTTP client: {e}")))?;
+        let timeout = Duration::from_secs(SHIP_REQUEST_TIMEOUT_SECS);
+        let client = if allow_http {
+            crate::http_client::build_http_client(timeout)
+        } else {
+            crate::http_client::build_public_http_client(timeout)
+        };
 
         Ok(TopicBroadcaster {
             topics,
@@ -465,7 +466,11 @@ impl TopicBroadcaster {
             // previously the body was dropped. Bounded preview keeps memory
             // safe and parity-preserves TS at the diagnostic level.
             let status = response.status();
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = crate::http_client::read_bounded_error_preview(
+                response,
+                MAX_BODY_PREVIEW_CHARS.saturating_mul(4),
+            )
+            .await;
             let preview: String = body_text.chars().take(MAX_BODY_PREVIEW_CHARS).collect();
             Err(ServicesError::Http(format!(
                 "Broadcast failed: HTTP {status}: {preview}"

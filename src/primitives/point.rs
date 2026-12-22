@@ -104,16 +104,12 @@ impl Point {
 
         let mut y_val = y_red.from_red();
 
-        // Adjust parity
+        // Adjust parity (p - y has opposite parity since p is odd, and (-y)^2 == y^2 mod p).
         if y_val.is_odd() != odd {
             y_val = curve.p.sub(&y_val);
         }
 
-        let point = Point::new(x.clone(), y_val);
-        if !point.validate() {
-            return Err(PrimitivesError::PointNotOnCurve);
-        }
-        Ok(point)
+        Ok(Point::new(x.clone(), y_val))
     }
 
     /// Parse a point from DER-encoded bytes (compressed or uncompressed).
@@ -328,7 +324,7 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, PrimitivesError> {
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 // ---------------------------------------------------------------------------

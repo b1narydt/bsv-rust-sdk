@@ -232,14 +232,18 @@ impl ProtoWallet {
 
     /// Test-only deterministic encryption with a caller-supplied 32-byte IV.
     ///
-    /// **Production code MUST use [`encrypt_sync`] (or the async [`encrypt`]
-    /// trait method).** Reusing an IV with the same key breaks AES-GCM
-    /// authenticity. This entry point exists so cross-impl conformance vectors
-    /// can byte-lock the canonical wire format. See MPC-Spec §06.16 / ADR-0030.
+    /// # Security
     ///
-    /// Returns IV(32) || ciphertext || auth tag(16) — identical layout to
-    /// [`encrypt_sync`]. Key derivation path is identical; only the IV source
-    /// differs.
+    /// **Production code MUST use [`Self::encrypt_sync`] (or the async
+    /// [`WalletInterface::encrypt`] trait method).** Reusing an IV with the
+    /// same key breaks AES-GCM confidentiality and authenticity. This entry
+    /// point exists only so cross-impl conformance vectors can byte-lock the
+    /// canonical wire format. See MPC-Spec §06.16 / ADR-0030.
+    ///
+    /// Returns `IV(32) || ciphertext || auth tag(16)` — identical layout to
+    /// [`Self::encrypt_sync`]. Key derivation path is identical; only the IV
+    /// source differs.
+    #[doc(hidden)]
     pub fn encrypt_with_iv_sync(
         &self,
         plaintext: &[u8],
@@ -817,16 +821,9 @@ impl WalletInterface for ProtoWallet {
     }
 }
 
-/// Constant-time byte comparison to prevent timing attacks.
+/// Constant-time byte comparison delegating to [`crate::primitives::utils::constant_time_eq`].
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    crate::primitives::utils::constant_time_eq(a, b)
 }
 
 /// Returns an RFC-3339 / ISO-8601 UTC timestamp string (`YYYY-MM-DDTHH:MM:SS.sssZ`)

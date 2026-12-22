@@ -780,7 +780,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
 
 /// Hex-encode bytes.
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 #[cfg(test)]

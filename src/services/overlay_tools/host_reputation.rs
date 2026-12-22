@@ -21,6 +21,10 @@ const MAX_BACKOFF_MS: u64 = 60_000;
 /// Number of consecutive failures before backoff begins.
 const FAILURE_BACKOFF_GRACE: u32 = 2;
 
+/// Maximum number of distinct overlay hosts tracked in memory before the
+/// oldest entry is evicted (H-3).
+const MAX_TRACKED_HOSTS: usize = 2048;
+
 /// Reputation data for a single host.
 #[derive(Debug, Clone)]
 pub struct HostReputationEntry {
@@ -93,7 +97,7 @@ impl HostReputationTracker {
             }
         });
         entry.last_latency_ms = Some(safe_latency);
-        entry.total_successes += 1;
+        entry.total_successes = entry.total_successes.saturating_add(1);
         entry.consecutive_failures = 0;
         entry.backoff_until = 0;
         entry.last_updated_at = now;
@@ -104,8 +108,8 @@ impl HostReputationTracker {
     pub fn record_failure(&mut self, host: &str, reason: Option<&str>) {
         let entry = self.get_or_create(host);
         let now = current_time_ms();
-        entry.total_failures += 1;
-        entry.consecutive_failures += 1;
+        entry.total_failures = entry.total_failures.saturating_add(1);
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
 
         // Immediate backoff for DNS/network failures.
         let is_immediate = reason
@@ -130,7 +134,7 @@ impl HostReputationTracker {
             let backoff_duration =
                 BASE_BACKOFF_MS.saturating_mul(1u64 << (penalty_level - 1).min(30));
             let backoff_duration = backoff_duration.min(MAX_BACKOFF_MS);
-            entry.backoff_until = now + backoff_duration;
+            entry.backoff_until = now.saturating_add(backoff_duration);
         }
         entry.last_updated_at = now;
         entry.last_error = reason.map(|s| s.to_string());
@@ -195,6 +199,16 @@ impl HostReputationTracker {
     }
 
     fn get_or_create(&mut self, host: &str) -> &mut HostReputationEntry {
+        if !self.stats.contains_key(host) && self.stats.len() >= MAX_TRACKED_HOSTS {
+            if let Some(oldest_key) = self
+                .stats
+                .iter()
+                .min_by_key(|(_, e)| e.last_updated_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.stats.remove(&oldest_key);
+            }
+        }
         self.stats
             .entry(host.to_string())
             .or_insert_with(|| HostReputationEntry {

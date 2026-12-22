@@ -101,7 +101,7 @@ impl ScriptChunk {
         if self.op == Op::OpReturn {
             return match &self.data {
                 Some(data) if !data.is_empty() => {
-                    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+                    let hex = crate::primitives::utils::to_hex(data);
                     format!("OP_RETURN {hex}")
                 }
                 _ => "OP_RETURN".to_string(),
@@ -112,8 +112,7 @@ impl ScriptChunk {
                 if data.is_empty() && self.op_byte <= Op::OpPushData4.to_byte() {
                     return "OP_0".to_string();
                 }
-                let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
-                hex
+                crate::primitives::utils::to_hex(data)
             }
             None => self.op.to_name().to_string(),
         }

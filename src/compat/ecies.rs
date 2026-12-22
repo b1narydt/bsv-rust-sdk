@@ -93,7 +93,7 @@ fn derive_bitcore_keys(
 impl ECIES {
     /// Encrypt plaintext using the Electrum ECIES variant (BIE1 format).
     ///
-    /// Format: "BIE1" (4 bytes) || [sender_pubkey] || ciphertext || HMAC (32 bytes)
+    /// Format: `"BIE1" (4 bytes) || [sender_pubkey] || ciphertext || HMAC (32 bytes)`
     ///
     /// If sender_priv_key is provided, it is used instead of an ephemeral key.
     /// When `no_key` is true, the sender public key is omitted and decryptors

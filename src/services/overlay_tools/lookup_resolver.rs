@@ -46,6 +46,7 @@ struct HostsCacheEntry {
 ///
 /// Discovers competent hosts via SLAP trackers, caches results,
 /// and ranks hosts by reputation for reliable queries.
+#[derive(Clone)]
 pub struct LookupResolver {
     /// HTTP client (reused across requests).
     client: reqwest::Client,
@@ -76,10 +77,13 @@ impl LookupResolver {
             .slap_trackers
             .unwrap_or_else(|| config.network.default_slap_trackers());
         let allow_http = config.network == Network::Local;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = if allow_http {
+            crate::http_client::build_http_client(crate::http_client::DEFAULT_REQUEST_TIMEOUT)
+        } else {
+            crate::http_client::build_public_http_client(
+                crate::http_client::DEFAULT_REQUEST_TIMEOUT,
+            )
+        };
 
         LookupResolver {
             client,
@@ -603,7 +607,7 @@ fn read_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64, ServicesError> {
 
 /// Hex-encode bytes.
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 /// Get current time in milliseconds.

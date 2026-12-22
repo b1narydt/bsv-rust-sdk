@@ -826,11 +826,7 @@ fn hex_nibble(c: char) -> Result<u8, WalletError> {
 
 /// Encode bytes to lowercase hex string.
 pub fn hex_encode(data: &[u8]) -> String {
-    let mut s = String::with_capacity(data.len() * 2);
-    for b in data {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    crate::primitives::utils::to_hex(data)
 }
 
 // ---------------------------------------------------------------------------

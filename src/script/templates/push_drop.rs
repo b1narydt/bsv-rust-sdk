@@ -94,7 +94,7 @@ impl<'a, W: WalletInterface + ?Sized> PushDrop<'a, W> {
     /// - When `include_signature` (the TS/Go default is **true**), a
     ///   `createSignature` over the CONCATENATED fields is appended **as an extra
     ///   field** — so it participates in the OP_2DROP/OP_DROP tail count.
-    /// - Fields are minimally encoded (see [`make_data_push`]).
+    /// - Fields are minimally encoded (via internal `make_data_push`).
     #[allow(clippy::too_many_arguments)]
     pub async fn lock(
         &self,

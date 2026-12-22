@@ -8,7 +8,6 @@
 
 use std::collections::HashSet;
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use crate::primitives::hash::sha256;
@@ -170,69 +169,6 @@ pub fn read_compact_size_strict(data: &[u8]) -> Result<u64, ServicesError> {
     Ok(value)
 }
 
-/// Returns `true` if `ip` is a publicly routable IP address (rejects loopback,
-/// private RFC-1918, link-local, CGNAT, documentation, broadcast, unspecified, multicast).
-pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
-
-fn is_public_ipv4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    if v4.is_private()
-        || v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-    {
-        return false;
-    }
-    // 0.0.0.0/8 ("this network")
-    if o[0] == 0 {
-        return false;
-    }
-    // 100.64.0.0/10 (Carrier-Grade NAT RFC 6598)
-    if o[0] == 100 && (o[1] & 0xc0) == 64 {
-        return false;
-    }
-    // 198.18.0.0/15 (Benchmarking)
-    if o[0] == 198 && (o[1] & 0xfe) == 18 {
-        return false;
-    }
-    // 240.0.0.0/4 (Reserved)
-    if o[0] >= 240 {
-        return false;
-    }
-    true
-}
-
-fn is_public_ipv6(v6: Ipv6Addr) -> bool {
-    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-        return false;
-    }
-    if let Some(mapped) = v6.to_ipv4_mapped() {
-        return is_public_ipv4(mapped);
-    }
-    let segs = v6.segments();
-    // Unique local fc00::/7
-    if (segs[0] & 0xfe00) == 0xfc00 {
-        return false;
-    }
-    // Link-local fe80::/10
-    if (segs[0] & 0xffc0) == 0xfe80 {
-        return false;
-    }
-    // Documentation 2001:db8::/32
-    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
-        return false;
-    }
-    true
-}
-
 /// Validate that a URL is a credential-free, fragment-free public HTTPS URL
 /// (rejecting `http://`, embedded credentials, control chars, `localhost`, `.local`,
 /// and private/loopback/link-local IP literals).
@@ -265,24 +201,10 @@ pub fn validate_public_https_url(url_str: &str) -> Result<reqwest::Url, Services
     let host = parsed
         .host_str()
         .ok_or_else(|| ServicesError::Storage("URL missing host".into()))?;
-    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if host_lower.is_empty()
-        || host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".local")
-        || host_lower.ends_with(".internal")
-    {
+    if crate::http_client::is_disallowed_public_host(host) {
         return Err(ServicesError::Storage(format!(
-            "URL targets forbidden local host: {host}"
+            "URL targets forbidden local or non-public host: {host}"
         )));
-    }
-    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        if !is_public_ip(ip) {
-            return Err(ServicesError::Storage(format!(
-                "URL targets private or non-public IP address: {host}"
-            )));
-        }
     }
     Ok(parsed)
 }
@@ -429,13 +351,16 @@ pub async fn decode_and_verify_uhrp_advertisement(
     })
 }
 
-/// Build the hardened default HTTP client for storage downloads (no redirects, timeout).
-fn build_download_client(timeout_ms: u64) -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(timeout_ms))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+/// Build the hardened default HTTP client for storage downloads (no redirects,
+/// connect + request timeouts, and dial-time public-IP-only DNS pinning unless
+/// `allow_insecure_urls` is enabled for local testing).
+fn build_download_client(timeout_ms: u64, allow_insecure_urls: bool) -> reqwest::Client {
+    let timeout = Duration::from_millis(timeout_ms);
+    if allow_insecure_urls {
+        crate::http_client::build_http_client(timeout)
+    } else {
+        crate::http_client::build_public_http_client(timeout)
+    }
 }
 
 /// StorageDownloader resolves UHRP URLs and downloads files with hash verification.
@@ -466,7 +391,7 @@ impl StorageDownloader {
         let timeout_ms = DEFAULT_STORAGE_DOWNLOAD_TIMEOUT_MS;
         StorageDownloader {
             resolver: LookupResolver::new(resolver_config),
-            client: build_download_client(timeout_ms),
+            client: build_download_client(timeout_ms, false),
             max_download_bytes: DEFAULT_STORAGE_DOWNLOAD_MAX_BYTES,
             timeout_ms,
             allow_insecure_urls: false,
@@ -482,7 +407,7 @@ impl StorageDownloader {
     /// Override the per-host download timeout in milliseconds (default: 30,000 ms).
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = timeout_ms.max(1);
-        self.client = build_download_client(self.timeout_ms);
+        self.client = build_download_client(self.timeout_ms, self.allow_insecure_urls);
         self
     }
 
@@ -495,6 +420,7 @@ impl StorageDownloader {
     /// Allow HTTP / localhost URLs (intended for local integration testing only).
     pub fn with_allow_insecure_urls(mut self, allow: bool) -> Self {
         self.allow_insecure_urls = allow;
+        self.client = build_download_client(self.timeout_ms, allow);
         self
     }
 

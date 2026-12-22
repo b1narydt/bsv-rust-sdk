@@ -465,10 +465,12 @@ mod tests {
 
         let mut spend_tx = Transaction::new();
         let source_txid = source_tx.id().unwrap();
-        let mut input = TransactionInput::default();
-        input.source_txid = Some(source_txid.clone());
-        input.source_output_index = 0;
-        input.source_transaction = Some(Box::new(source_tx));
+        let input = TransactionInput {
+            source_txid: Some(source_txid.clone()),
+            source_output_index: 0,
+            source_transaction: Some(Box::new(source_tx)),
+            ..Default::default()
+        };
         spend_tx.add_input(input).unwrap();
         spend_tx
             .add_output(TransactionOutput {

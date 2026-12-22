@@ -9,24 +9,30 @@ use super::hash::hash256;
 /// Base58 alphabet used by Bitcoin.
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-/// Encode bytes as a hexadecimal string.
+/// Lowercase hexadecimal lookup table.
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Encode bytes as a lowercase hexadecimal string using a single allocation.
+#[must_use]
 pub fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize]);
+        out.push(HEX_LOWER[(b & 0x0f) as usize]);
+    }
+    // All pushed bytes are ASCII hex digits ('0'..'9', 'a'..'f').
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Constant-time equality comparison for byte slices.
 ///
-/// Returns `false` immediately if lengths differ, otherwise compares all bytes
-/// without short-circuiting.
+/// Backed by [`subtle::ConstantTimeEq`] so the compiler cannot optimize the
+/// comparison into a short-circuiting early exit. Returns `false` if lengths
+/// differ.
+#[must_use = "constant-time comparison result must be checked"]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use subtle::ConstantTimeEq;
+    bool::from(a.ct_eq(b))
 }
 
 #[inline]

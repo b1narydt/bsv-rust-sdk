@@ -102,10 +102,17 @@ impl KeyLocks {
 
     /// Acquire the lock for a given key.
     ///
-    /// Returns a guard that, when dropped, releases the lock.
+    /// Returns a guard that, when dropped, releases the lock. Idle entries with
+    /// no other holders (`Arc::strong_count == 1`) are swept opportunistically
+    /// so long-lived services do not accumulate unbounded lock entries (H-3).
     pub async fn acquire(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut map = self.locks.lock().await;
+            if map.len() >= 64 {
+                map.retain(|existing_key, entry| {
+                    existing_key == key || Arc::strong_count(entry) > 1
+                });
+            }
             map.entry(key.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
@@ -155,22 +162,14 @@ impl<W: WalletInterface> GlobalKvStore<W> {
         };
         let resolver = LookupResolver::new(resolver_config);
 
-        // TopicBroadcaster takes its own LookupResolver by value.
-        let broadcaster_resolver_config = LookupResolverConfig {
-            network: network.clone(),
-            ..Default::default()
-        };
-        let broadcaster_resolver = LookupResolver::new(broadcaster_resolver_config);
-
+        // Share the same LookupResolver (and its Arc-backed HTTP client,
+        // host reputation tracker, and SLAP cache) with TopicBroadcaster (H-3).
         let broadcaster_config = TopicBroadcasterConfig {
             network,
             ..Default::default()
         };
-        let broadcaster = TopicBroadcaster::new(
-            config.topics.clone(),
-            broadcaster_config,
-            broadcaster_resolver,
-        )?;
+        let broadcaster =
+            TopicBroadcaster::new(config.topics.clone(), broadcaster_config, resolver.clone())?;
 
         Ok(Self::new_with_overlay(
             wallet,
@@ -229,6 +228,7 @@ impl<W: WalletInterface> GlobalKvStore<W> {
     }
 
     /// Merge BEEF bytes from existing tokens and extract their source locking scripts.
+    #[allow(clippy::type_complexity)]
     fn prepare_existing_spends(
         existing_tokens: &[KvStoreToken],
     ) -> Result<(Vec<u8>, Vec<CreateActionInput>, Vec<GlobalSpendSpec>), ServicesError> {

@@ -695,13 +695,16 @@ mod network_parity {
                 let vout: u32 = vout_str
                     .parse()
                     .map_err(|_| WalletError::InvalidParameter("bad vout".into()))?;
-                let mut tx_in = TransactionInput::default();
-                tx_in.source_txid = Some(src_txid.to_string());
-                tx_in.source_output_index = vout;
-                tx_in.sequence = inp.sequence_number.unwrap_or(0xffffffff);
-                if let Some(ref script) = inp.unlocking_script {
-                    tx_in.unlocking_script = Some(UnlockingScript::from_binary(script));
-                }
+                let tx_in = TransactionInput {
+                    source_txid: Some(src_txid.to_string()),
+                    source_output_index: vout,
+                    sequence: inp.sequence_number.unwrap_or(0xffffffff),
+                    unlocking_script: inp
+                        .unlocking_script
+                        .as_ref()
+                        .map(|script| UnlockingScript::from_binary(script)),
+                    ..Default::default()
+                };
                 tx.inputs.push(tx_in);
                 spent_outpoints.push(inp.outpoint.clone());
             }
@@ -1271,8 +1274,10 @@ mod network_parity {
     #[tokio::test]
     async fn p0_6_brc29_strict_mode_and_accept_validation() {
         // Brc29RemittanceModule::new_strict rejects BasketInsertion.
-        let mut cfg = Brc29RemittanceModuleConfig::default();
-        cfg.internalize_protocol = InternalizeProtocol::BasketInsertion;
+        let cfg = Brc29RemittanceModuleConfig {
+            internalize_protocol: InternalizeProtocol::BasketInsertion,
+            ..Default::default()
+        };
         assert!(
             Brc29RemittanceModule::new_strict(cfg).is_err(),
             "new_strict must reject BasketInsertion"

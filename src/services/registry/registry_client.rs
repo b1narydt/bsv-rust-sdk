@@ -53,7 +53,7 @@ fn tx_input_outpoint(
 }
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>, ServicesError> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(ServicesError::Registry(
             "Invalid hex string length".to_string(),
         ));
@@ -892,7 +892,7 @@ fn def_type_str(dt: &DefinitionType) -> &'static str {
 
 /// Hex-encode bytes.
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 #[cfg(test)]
