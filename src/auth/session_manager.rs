@@ -12,6 +12,8 @@ use indexmap::IndexSet;
 
 use super::types::PeerSession;
 
+type SessionRank = (bool, bool, u64, u64);
+
 /// Default idle TTL for a session: 15 minutes.
 ///
 /// A session untouched for longer than this is considered dead: lookups honor
@@ -188,9 +190,7 @@ impl SessionManager {
                 // Unauthenticated incoming sessions must NEVER evict authenticated sessions.
                 self.least_recently_used_nonce_filtered(false)
             };
-            let Some(lru_nonce) = candidate else {
-                return None;
-            };
+            let lru_nonce = candidate?;
             if self.remove_session(&lru_nonce).is_some() {
                 evicted.push(lru_nonce);
             }
@@ -259,7 +259,7 @@ impl SessionManager {
         }
     }
 
-    fn session_selection_rank(&self, session: &PeerSession) -> (bool, bool, u64, u64) {
+    fn session_selection_rank(&self, session: &PeerSession) -> SessionRank {
         let meta = self.session_meta.get(&session.session_nonce);
         let last_used_ms = meta.map(|m| m.last_used_ms).unwrap_or(0);
         let last_used_order = meta.map(|m| m.last_used_order).unwrap_or(0);
@@ -286,7 +286,7 @@ impl SessionManager {
 
         // Try as identity key
         let nonces = self.identity_to_nonces.get(identifier)?;
-        let mut best: Option<(&PeerSession, (bool, bool, u64, u64))> = None;
+        let mut best: Option<(&PeerSession, SessionRank)> = None;
         for nonce in nonces {
             if let Some(session) = self.nonce_to_session.get(nonce) {
                 let rank = self.session_selection_rank(session);
@@ -417,7 +417,7 @@ impl SessionManager {
         }
 
         let nonces = self.identity_to_nonces.get(identifier)?;
-        let mut best: Option<(&PeerSession, (bool, bool, u64, u64))> = None;
+        let mut best: Option<(&PeerSession, SessionRank)> = None;
         for nonce in nonces {
             if let Some(session) = self.nonce_to_session.get(nonce) {
                 if self.is_expired(&session.session_nonce, now_ms) {

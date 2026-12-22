@@ -649,12 +649,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                     Err(e) => {
                         errors.push(make_error_entry(attempt, &e.to_string()));
                         if attempt == max_attempts {
-                            return Err(build_payment_failure(
-                                url,
-                                attempt,
-                                max_attempts,
-                                &errors,
-                            ));
+                            return Err(build_payment_failure(url, attempt, max_attempts, &errors));
                         }
                         tokio::time::sleep(payment_retry_delay(attempt)).await;
                         continue;
@@ -710,7 +705,10 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                         .wallet
                         .create_action(
                             CreateActionArgs {
-                                description: format!("Broadcast payment for request to {}", base_url),
+                                description: format!(
+                                    "Broadcast payment for request to {}",
+                                    base_url
+                                ),
                                 input_beef: None,
                                 inputs: Some(Vec::new()),
                                 outputs: None,
@@ -1561,16 +1559,17 @@ fn read_checked_response_slice<'a>(
             "negative length varint for response {field}"
         )));
     }
-    let len = usize::try_from(raw_len)
-        .map_err(|_| AuthError::SerializationError(format!("length overflow for response {field}")))?;
+    let len = usize::try_from(raw_len).map_err(|_| {
+        AuthError::SerializationError(format!("length overflow for response {field}"))
+    })?;
     if len > max_len {
         return Err(AuthError::SerializationError(format!(
             "response {field} length {len} exceeds maximum allowed {max_len} bytes"
         )));
     }
-    let end = pos
-        .checked_add(len)
-        .ok_or_else(|| AuthError::SerializationError(format!("offset overflow reading response {field}")))?;
+    let end = pos.checked_add(len).ok_or_else(|| {
+        AuthError::SerializationError(format!("offset overflow reading response {field}"))
+    })?;
     if end > data.len() {
         return Err(AuthError::SerializationError(format!(
             "response {field} extends past data"

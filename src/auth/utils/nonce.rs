@@ -178,7 +178,7 @@ fn base64_encode(data: &[u8]) -> String {
 /// valid padding only in the final quantum, zeroed unused pad bits).
 fn base64_decode_strict(s: &str) -> Result<Vec<u8>, AuthError> {
     let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err(AuthError::SerializationError(
             "invalid base64 length".into(),
         ));

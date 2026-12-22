@@ -454,7 +454,10 @@ impl Drop for PendingHandshakeSessionGuard {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let mut guard = mgr.write().await;
-                    if guard.get_session(&nonce).is_some_and(|s| !s.is_authenticated) {
+                    if guard
+                        .get_session(&nonce)
+                        .is_some_and(|s| !s.is_authenticated)
+                    {
                         guard.remove_session(&nonce);
                     }
                 });

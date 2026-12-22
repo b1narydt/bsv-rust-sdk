@@ -153,15 +153,27 @@ async fn p1_3_strict_canonical_nonce_and_counterparty_binding() {
     let pub_c = PrivateKey::from_random().unwrap().to_public_key();
 
     let nonce = create_nonce(&wallet_a).await.unwrap();
-    assert_eq!(nonce.len(), 64, "48 bytes canonical RFC 4648 base64 is 64 chars");
+    assert_eq!(
+        nonce.len(),
+        64,
+        "48 bytes canonical RFC 4648 base64 is 64 chars"
+    );
     assert!(verify_nonce(&wallet_a, &nonce).await.unwrap());
 
     // Whitespace, wrong length, and non-canonical encodings must all return Ok(false)
     assert!(!verify_nonce(&wallet_a, &format!(" {nonce}")).await.unwrap());
-    assert!(!verify_nonce(&wallet_a, &format!("{nonce}\n")).await.unwrap());
-    assert!(!verify_nonce(&wallet_a, &format!("{nonce}====")).await.unwrap());
-    assert!(!verify_nonce(&wallet_a, &b64_encode(&[0u8; 47])).await.unwrap());
-    assert!(!verify_nonce(&wallet_a, &b64_encode(&[0u8; 49])).await.unwrap());
+    assert!(!verify_nonce(&wallet_a, &format!("{nonce}\n"))
+        .await
+        .unwrap());
+    assert!(!verify_nonce(&wallet_a, &format!("{nonce}===="))
+        .await
+        .unwrap());
+    assert!(!verify_nonce(&wallet_a, &b64_encode(&[0u8; 47]))
+        .await
+        .unwrap());
+    assert!(!verify_nonce(&wallet_a, &b64_encode(&[0u8; 49]))
+        .await
+        .unwrap());
     assert!(!verify_nonce(&wallet_a, "not!valid!base64").await.unwrap());
 
     // Counterparty-bound nonce
@@ -176,16 +188,12 @@ async fn p1_3_strict_canonical_nonce_and_counterparty_binding() {
     let cp_nonce = create_nonce_for_counterparty(&wallet_a, cp_b.clone())
         .await
         .unwrap();
-    assert!(
-        verify_nonce_for_counterparty(&wallet_a, &cp_nonce, cp_b)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !verify_nonce_for_counterparty(&wallet_a, &cp_nonce, cp_c)
-            .await
-            .unwrap()
-    );
+    assert!(verify_nonce_for_counterparty(&wallet_a, &cp_nonce, cp_b)
+        .await
+        .unwrap());
+    assert!(!verify_nonce_for_counterparty(&wallet_a, &cp_nonce, cp_c)
+        .await
+        .unwrap());
     assert!(!verify_nonce(&wallet_a, &cp_nonce).await.unwrap());
     assert!(!verify_nonce(&wallet_b, &nonce).await.unwrap());
 }
@@ -528,11 +536,7 @@ mod network_tests {
         }
 
         fn subscribe(&self) -> mpsc::Receiver<AuthMessage> {
-            self.rx
-                .lock()
-                .unwrap()
-                .take()
-                .expect("subscribed twice")
+            self.rx.lock().unwrap().take().expect("subscribed twice")
         }
     }
 
@@ -870,10 +874,7 @@ mod network_tests {
             .dispatch_message(initial_req.clone())
             .await
             .unwrap();
-        let replay_err = server_peer
-            .dispatch_message(initial_req)
-            .await
-            .unwrap_err();
+        let replay_err = server_peer.dispatch_message(initial_req).await.unwrap_err();
         assert!(
             matches!(replay_err, AuthError::ReplayDetected(_)),
             "expected ReplayDetected for replayed initialRequest, got {replay_err:?}"
@@ -1030,7 +1031,9 @@ mod network_tests {
             server_peer.listen_for_certificates_requested(Arc::new(move |requester_id, _req| {
                 if let Some(sp) = server_weak.upgrade() {
                     tokio::spawn(async move {
-                        let _ = sp.send_certificate_response(&requester_id, Vec::new()).await;
+                        let _ = sp
+                            .send_certificate_response(&requester_id, Vec::new())
+                            .await;
                     });
                 }
             }));
@@ -1234,19 +1237,55 @@ mod network_tests {
 
         stub_wallet_method!(sign_action, SignActionArgs, SignActionResult);
         stub_wallet_method!(list_actions, ListActionsArgs, ListActionsResult);
-        stub_wallet_method!(internalize_action, InternalizeActionArgs, InternalizeActionResult);
+        stub_wallet_method!(
+            internalize_action,
+            InternalizeActionArgs,
+            InternalizeActionResult
+        );
         stub_wallet_method!(list_outputs, ListOutputsArgs, ListOutputsResult);
-        stub_wallet_method!(relinquish_output, RelinquishOutputArgs, RelinquishOutputResult);
-        stub_wallet_method!(reveal_counterparty_key_linkage, RevealCounterpartyKeyLinkageArgs, RevealCounterpartyKeyLinkageResult);
-        stub_wallet_method!(reveal_specific_key_linkage, RevealSpecificKeyLinkageArgs, RevealSpecificKeyLinkageResult);
+        stub_wallet_method!(
+            relinquish_output,
+            RelinquishOutputArgs,
+            RelinquishOutputResult
+        );
+        stub_wallet_method!(
+            reveal_counterparty_key_linkage,
+            RevealCounterpartyKeyLinkageArgs,
+            RevealCounterpartyKeyLinkageResult
+        );
+        stub_wallet_method!(
+            reveal_specific_key_linkage,
+            RevealSpecificKeyLinkageArgs,
+            RevealSpecificKeyLinkageResult
+        );
         stub_wallet_method!(encrypt, EncryptArgs, EncryptResult);
         stub_wallet_method!(decrypt, DecryptArgs, DecryptResult);
         stub_wallet_method!(acquire_certificate, AcquireCertificateArgs, Certificate);
-        stub_wallet_method!(list_certificates, ListCertificatesArgs, ListCertificatesResult);
-        stub_wallet_method!(prove_certificate, ProveCertificateArgs, ProveCertificateResult);
-        stub_wallet_method!(relinquish_certificate, RelinquishCertificateArgs, RelinquishCertificateResult);
-        stub_wallet_method!(discover_by_identity_key, DiscoverByIdentityKeyArgs, DiscoverCertificatesResult);
-        stub_wallet_method!(discover_by_attributes, DiscoverByAttributesArgs, DiscoverCertificatesResult);
+        stub_wallet_method!(
+            list_certificates,
+            ListCertificatesArgs,
+            ListCertificatesResult
+        );
+        stub_wallet_method!(
+            prove_certificate,
+            ProveCertificateArgs,
+            ProveCertificateResult
+        );
+        stub_wallet_method!(
+            relinquish_certificate,
+            RelinquishCertificateArgs,
+            RelinquishCertificateResult
+        );
+        stub_wallet_method!(
+            discover_by_identity_key,
+            DiscoverByIdentityKeyArgs,
+            DiscoverCertificatesResult
+        );
+        stub_wallet_method!(
+            discover_by_attributes,
+            DiscoverByAttributesArgs,
+            DiscoverCertificatesResult
+        );
         stub_wallet_method!(is_authenticated, AuthenticatedResult);
         stub_wallet_method!(wait_for_authentication, AuthenticatedResult);
         stub_wallet_method!(get_height, GetHeightResult);
@@ -1575,7 +1614,10 @@ mod network_tests {
     async fn p0_5_peer_rejects_spoofed_identity_key_in_certificate_frames() {
         let wallet_a = Arc::new(ProtoWallet::new(PrivateKey::from_random().unwrap()));
         let wallet_b = Arc::new(ProtoWallet::new(PrivateKey::from_random().unwrap()));
-        let victim_pub = PrivateKey::from_random().unwrap().to_public_key().to_der_hex();
+        let victim_pub = PrivateKey::from_random()
+            .unwrap()
+            .to_public_key()
+            .to_der_hex();
         let id_b = wallet_identity(wallet_b.as_ref()).await;
 
         let (t_a, t_b) = pair_transports();

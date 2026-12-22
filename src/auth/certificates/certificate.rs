@@ -762,7 +762,10 @@ mod tests {
     fn parse_revocation_outpoint_validates_strictly() {
         let txid = "aa".repeat(32);
         assert_eq!(parse_revocation_outpoint(&txid).unwrap().1, 0);
-        assert_eq!(parse_revocation_outpoint(&format!("{txid}.0")).unwrap().1, 0);
+        assert_eq!(
+            parse_revocation_outpoint(&format!("{txid}.0")).unwrap().1,
+            0
+        );
         assert_eq!(
             parse_revocation_outpoint(&format!("{txid}.42")).unwrap().1,
             42
