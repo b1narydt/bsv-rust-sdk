@@ -2,10 +2,13 @@
 
 use std::io::{Read, Write};
 
+use crate::primitives::utils::from_hex;
 use crate::script::unlocking_script::UnlockingScript;
 use crate::transaction::error::TransactionError;
 use crate::transaction::transaction::Transaction;
-use crate::transaction::{read_u32_le, read_varint, write_u32_le, write_varint};
+use crate::transaction::{
+    read_bounded_bytes, read_u32_le, read_varint, write_u32_le, write_varint,
+};
 
 /// A single input in a Bitcoin transaction.
 #[derive(Debug, Clone)]
@@ -51,11 +54,10 @@ impl TransactionInput {
         // Read output index (4 bytes LE)
         let source_output_index = read_u32_le(reader)?;
 
-        // Read script (varint length + bytes)
-        let script_len = read_varint(reader)? as usize;
+        // Read script (varint length + bytes) incrementally to prevent OOM DoS
+        let script_len = read_varint(reader)?;
         let unlocking_script = if script_len > 0 {
-            let mut script_bytes = vec![0u8; script_len];
-            reader.read_exact(&mut script_bytes)?;
+            let script_bytes = read_bounded_bytes(reader, script_len)?;
             Some(UnlockingScript::from_binary(&script_bytes))
         } else {
             // Read zero-length script as an empty unlocking script
@@ -78,8 +80,14 @@ impl TransactionInput {
     pub fn to_binary(&self, writer: &mut impl Write) -> Result<(), TransactionError> {
         // Write TXID in reversed (internal/LE) byte order
         if let Some(ref txid) = self.source_txid {
-            let mut txid_bytes = hex_to_bytes(txid)
+            let mut txid_bytes = from_hex(txid)
                 .map_err(|e| TransactionError::InvalidFormat(format!("invalid txid hex: {e}")))?;
+            if txid_bytes.len() != 32 {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "source_txid must be 32 bytes, got {}",
+                    txid_bytes.len()
+                )));
+            }
             txid_bytes.reverse();
             writer.write_all(&txid_bytes)?;
         } else if let Some(ref source_tx) = self.source_transaction {
@@ -117,18 +125,4 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-/// Convert a hex string to bytes.
-fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
-    if !hex.len().is_multiple_of(2) {
-        return Err("odd length hex string".to_string());
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        let byte = u8::from_str_radix(&hex[i..i + 2], 16)
-            .map_err(|e| format!("invalid hex at position {i}: {e}"))?;
-        bytes.push(byte);
-    }
-    Ok(bytes)
 }

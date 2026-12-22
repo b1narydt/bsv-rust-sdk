@@ -231,6 +231,49 @@ impl Script {
         self.chunks.is_empty()
     }
 
+    /// Append binary data to the script using the appropriate push opcode.
+    ///
+    /// Empty slices emit `OP_0`; 1..=75 bytes use a direct push; larger
+    /// slices use `OP_PUSHDATA1`, `OP_PUSHDATA2`, or `OP_PUSHDATA4`.
+    /// Matches TS `Script.writeBin`.
+    pub fn write_bin(&mut self, bin: &[u8]) -> Result<&mut Self, ScriptError> {
+        self.raw_bytes = None;
+        let len = bin.len();
+        if len == 0 {
+            self.chunks.push(ScriptChunk::new_opcode(Op::Op0));
+        } else if len <= 0x4b {
+            self.chunks
+                .push(ScriptChunk::new_raw(len as u8, Some(bin.to_vec())));
+        } else if len <= u8::MAX as usize {
+            self.chunks.push(ScriptChunk::new_raw(
+                Op::OpPushData1.to_byte(),
+                Some(bin.to_vec()),
+            ));
+        } else if len <= u16::MAX as usize {
+            self.chunks.push(ScriptChunk::new_raw(
+                Op::OpPushData2.to_byte(),
+                Some(bin.to_vec()),
+            ));
+        } else if len <= u32::MAX as usize {
+            self.chunks.push(ScriptChunk::new_raw(
+                Op::OpPushData4.to_byte(),
+                Some(bin.to_vec()),
+            ));
+        } else {
+            return Err(ScriptError::InvalidScript(
+                "You can't push that much data".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Append a bare opcode to the script.
+    pub fn write_op_code(&mut self, op: Op) -> &mut Self {
+        self.raw_bytes = None;
+        self.chunks.push(ScriptChunk::new_opcode(op));
+        self
+    }
+
     /// Remove all occurrences of `target` from this script (borrowing).
     ///
     /// Matching is done by comparing the serialized bytes of each chunk
@@ -376,7 +419,7 @@ impl Script {
         let mut chunks = Vec::new();
         let length = bytes.len();
         let mut pos = 0;
-        let mut in_conditional_block: i32 = 0;
+        let mut in_conditional_block: usize = 0;
 
         while pos < length {
             let op_byte = bytes[pos];
@@ -396,21 +439,21 @@ impl Script {
                 break;
             }
 
-            // Track conditional depth
+            // Track conditional depth (clamped at 0 so unmatched OP_ENDIF cannot underflow)
             if op_byte == Op::OpIf.to_byte()
                 || op_byte == Op::OpNotIf.to_byte()
                 || op_byte == Op::OpVerIf.to_byte()
                 || op_byte == Op::OpVerNotIf.to_byte()
             {
-                in_conditional_block += 1;
+                in_conditional_block = in_conditional_block.saturating_add(1);
             } else if op_byte == Op::OpEndIf.to_byte() {
-                in_conditional_block -= 1;
+                in_conditional_block = in_conditional_block.saturating_sub(1);
             }
 
             // Direct push: opcode 0x01..=0x4b means push that many bytes
             if op_byte > 0 && op_byte < Op::OpPushData1.to_byte() {
                 let push_len = op_byte as usize;
-                let end = (pos + push_len).min(length);
+                let end = pos.saturating_add(push_len).min(length);
                 let data = bytes[pos..end].to_vec();
                 chunks.push(ScriptChunk::new_parsed_push(op_byte, data, push_len));
                 pos = end;
@@ -420,48 +463,48 @@ impl Script {
                 // A bare OP_PUSHDATA1 is malformed but must remain safe to
                 // parse.  Match the PUSHDATA2/4 branches by clamping the
                 // length-byte advance to the available input.
-                pos = (pos + 1).min(length);
-                let end = (pos + push_len).min(length);
+                pos = pos.saturating_add(1).min(length);
+                let end = pos.saturating_add(push_len).min(length);
                 let data = bytes[pos..end].to_vec();
                 let declared = if has_len { push_len } else { usize::MAX };
                 chunks.push(ScriptChunk::new_parsed_push(op_byte, data, declared));
                 pos = end;
             } else if op_byte == Op::OpPushData2.to_byte() {
                 let b0 = if pos < length { bytes[pos] as usize } else { 0 };
-                let b1 = if pos + 1 < length {
+                let b1 = if pos.saturating_add(1) < length {
                     bytes[pos + 1] as usize
                 } else {
                     0
                 };
                 let push_len = b0 | (b1 << 8);
-                let has_len = pos + 1 < length;
-                pos = (pos + 2).min(length);
-                let end = (pos + push_len).min(length);
+                let has_len = pos.saturating_add(1) < length;
+                pos = pos.saturating_add(2).min(length);
+                let end = pos.saturating_add(push_len).min(length);
                 let data = bytes[pos..end].to_vec();
                 let declared = if has_len { push_len } else { usize::MAX };
                 chunks.push(ScriptChunk::new_parsed_push(op_byte, data, declared));
                 pos = end;
             } else if op_byte == Op::OpPushData4.to_byte() {
                 let b0 = if pos < length { bytes[pos] as usize } else { 0 };
-                let b1 = if pos + 1 < length {
+                let b1 = if pos.saturating_add(1) < length {
                     bytes[pos + 1] as usize
                 } else {
                     0
                 };
-                let b2 = if pos + 2 < length {
+                let b2 = if pos.saturating_add(2) < length {
                     bytes[pos + 2] as usize
                 } else {
                     0
                 };
-                let b3 = if pos + 3 < length {
+                let b3 = if pos.saturating_add(3) < length {
                     bytes[pos + 3] as usize
                 } else {
                     0
                 };
                 let push_len = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-                let has_len = pos + 3 < length;
-                pos = (pos + 4).min(length);
-                let end = (pos + push_len).min(length);
+                let has_len = pos.saturating_add(3) < length;
+                pos = pos.saturating_add(4).min(length);
+                let end = pos.saturating_add(push_len).min(length);
                 let data = bytes[pos..end].to_vec();
                 let declared = if has_len { push_len } else { usize::MAX };
                 chunks.push(ScriptChunk::new_parsed_push(op_byte, data, declared));
@@ -485,16 +528,7 @@ impl Default for Script {
 // -- Hex utility --------------------------------------------------------------
 
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
-    if !hex.len().is_multiple_of(2) {
-        return Err("odd hex length".to_string());
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        let byte = u8::from_str_radix(&hex[i..i + 2], 16)
-            .map_err(|_| format!("invalid hex at position {i}"))?;
-        bytes.push(byte);
-    }
-    Ok(bytes)
+    crate::primitives::utils::from_hex(hex).map_err(|e| e.to_string())
 }
 
 // =============================================================================

@@ -4,7 +4,9 @@ use std::io::{Read, Write};
 
 use crate::script::locking_script::LockingScript;
 use crate::transaction::error::TransactionError;
-use crate::transaction::{read_u64_le, read_varint, write_u64_le, write_varint};
+use crate::transaction::{
+    read_bounded_bytes, read_u64_le, read_varint, write_u64_le, write_varint,
+};
 
 /// A single output in a Bitcoin transaction.
 #[derive(Debug, Clone)]
@@ -33,11 +35,12 @@ impl TransactionOutput {
     /// Wire format: satoshis(8 LE) + varint(script_len) + script
     pub fn from_binary(reader: &mut impl Read) -> Result<Self, TransactionError> {
         let satoshis = read_u64_le(reader)?;
-        let script_len = read_varint(reader)? as usize;
-        let mut script_bytes = vec![0u8; script_len];
-        if script_len > 0 {
-            reader.read_exact(&mut script_bytes)?;
-        }
+        let script_len = read_varint(reader)?;
+        let script_bytes = if script_len > 0 {
+            read_bounded_bytes(reader, script_len)?
+        } else {
+            Vec::new()
+        };
         let locking_script = LockingScript::from_binary(&script_bytes);
 
         Ok(TransactionOutput {

@@ -3,17 +3,35 @@
 //! Verifies Merkle roots by querying the WhatsOnChain API for block headers
 //! and comparing the `merkleroot` field.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use reqwest::Client;
 
 use crate::transaction::chain_tracker::ChainTracker;
 use crate::transaction::error::TransactionError;
 
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn build_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+fn is_valid_hex_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// WhatsOnChain chain tracker that validates Merkle roots via the WoC API.
 pub struct WhatsOnChainTracker {
     #[allow(dead_code)]
     network: String,
     base_url: String,
+    api_key: Option<String>,
     client: Client,
 }
 
@@ -23,7 +41,8 @@ impl WhatsOnChainTracker {
         Self {
             network: network.to_string(),
             base_url: format!("https://api.whatsonchain.com/v1/bsv/{}", network),
-            client: Client::new(),
+            api_key: None,
+            client: build_http_client(),
         }
     }
 
@@ -32,8 +51,34 @@ impl WhatsOnChainTracker {
         Self {
             network: network.to_string(),
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: Client::new(),
+            api_key: None,
+            client: build_http_client(),
         }
+    }
+
+    /// Configure an API key sent in the `Authorization` header (matches TS `WhatsOnChain`).
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        let key = api_key.into();
+        self.api_key = if key.trim().is_empty() {
+            None
+        } else {
+            Some(key)
+        };
+        self
+    }
+
+    /// Configure a custom `reqwest::Client`.
+    pub fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    fn apply_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req = req.header("Accept", "application/json");
+        if let Some(ref key) = self.api_key {
+            req = req.header("Authorization", key.as_str());
+        }
+        req
     }
 }
 
@@ -44,11 +89,16 @@ impl ChainTracker for WhatsOnChainTracker {
         root: &str,
         height: u32,
     ) -> Result<bool, TransactionError> {
+        // Reject empty or malformed roots immediately so a missing/empty
+        // `merkleroot` field in a server response can never match `"" == ""`.
+        if !is_valid_hex_hash(root) {
+            return Ok(false);
+        }
+
         let url = format!("{}/block/{}/header", self.base_url, height);
 
         let response = self
-            .client
-            .get(&url)
+            .apply_headers(self.client.get(&url))
             .send()
             .await
             .map_err(|e| TransactionError::InvalidFormat(format!("network error: {}", e)))?;
@@ -64,17 +114,21 @@ impl ChainTracker for WhatsOnChainTracker {
             TransactionError::InvalidFormat(format!("failed to parse response: {}", e))
         })?;
 
-        let merkle_root = body["merkleroot"].as_str().unwrap_or("");
+        let Some(merkle_root) = body["merkleroot"].as_str() else {
+            return Ok(false);
+        };
+        if !is_valid_hex_hash(merkle_root) {
+            return Ok(false);
+        }
 
-        Ok(merkle_root == root)
+        Ok(merkle_root.eq_ignore_ascii_case(root))
     }
 
     async fn current_height(&self) -> Result<u32, TransactionError> {
         let url = format!("{}/chain/info", self.base_url);
 
         let response = self
-            .client
-            .get(&url)
+            .apply_headers(self.client.get(&url))
             .send()
             .await
             .map_err(|e| TransactionError::InvalidFormat(format!("network error: {}", e)))?;
@@ -102,6 +156,9 @@ mod tests {
     use wiremock::matchers;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    const VALID_ROOT: &str = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
+    const OTHER_ROOT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
     #[tokio::test]
     async fn test_is_valid_root_for_height_success() {
         let mock_server = MockServer::start().await;
@@ -109,7 +166,7 @@ mod tests {
         Mock::given(matchers::method("GET"))
             .and(matchers::path("/block/100000/header"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "merkleroot": "abcdef1234567890",
+                "merkleroot": VALID_ROOT,
                 "hash": "000000000000...",
                 "height": 100000
             })))
@@ -117,9 +174,7 @@ mod tests {
             .await;
 
         let tracker = WhatsOnChainTracker::with_url("main", &mock_server.uri());
-        let result = tracker
-            .is_valid_root_for_height("abcdef1234567890", 100000)
-            .await;
+        let result = tracker.is_valid_root_for_height(VALID_ROOT, 100000).await;
 
         assert!(result.is_ok());
         assert!(result.unwrap());
@@ -132,7 +187,7 @@ mod tests {
         Mock::given(matchers::method("GET"))
             .and(matchers::path("/block/100000/header"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "merkleroot": "different_root",
+                "merkleroot": OTHER_ROOT,
                 "hash": "000000000000...",
                 "height": 100000
             })))
@@ -140,12 +195,54 @@ mod tests {
             .await;
 
         let tracker = WhatsOnChainTracker::with_url("main", &mock_server.uri());
-        let result = tracker
-            .is_valid_root_for_height("abcdef1234567890", 100000)
-            .await;
+        let result = tracker.is_valid_root_for_height(VALID_ROOT, 100000).await;
 
         assert!(result.is_ok());
         assert!(!result.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_empty_and_malformed_roots_rejected_without_false_positive() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path("/block/100000/header"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "hash": "000000000000...",
+                "height": 100000
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let tracker = WhatsOnChainTracker::with_url("main", &mock_server.uri());
+        assert!(!tracker.is_valid_root_for_height("", 100000).await.unwrap());
+        assert!(!tracker
+            .is_valid_root_for_height("not-hex", 100000)
+            .await
+            .unwrap());
+        assert!(!tracker
+            .is_valid_root_for_height(VALID_ROOT, 100000)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_woc_tracker_sends_api_key_header() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path("/block/100000/header"))
+            .and(matchers::header("Authorization", "woc-secret-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "merkleroot": VALID_ROOT,
+                "height": 100000
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let tracker =
+            WhatsOnChainTracker::with_url("main", &mock_server.uri()).with_api_key("woc-secret-key");
+        assert!(tracker.is_valid_root_for_height(VALID_ROOT, 100000).await.unwrap());
     }
 
     #[tokio::test]
@@ -179,7 +276,7 @@ mod tests {
             .await;
 
         let tracker = WhatsOnChainTracker::with_url("main", &mock_server.uri());
-        let result = tracker.is_valid_root_for_height("abcdef", 999999).await;
+        let result = tracker.is_valid_root_for_height(VALID_ROOT, 999999).await;
 
         assert!(result.is_err());
     }

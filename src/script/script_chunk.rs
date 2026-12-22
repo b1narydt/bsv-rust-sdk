@@ -94,10 +94,24 @@ impl ScriptChunk {
 
     /// ASM string representation.
     ///
-    /// Data pushes render as lowercase hex. Opcodes render as their name.
+    /// Data pushes render as lowercase hex (or `"OP_0"` for empty pushes).
+    /// `OP_RETURN` with trailing data renders as `"OP_RETURN <hex>"`.
+    /// Opcodes render as their name.
     pub fn to_asm(&self) -> String {
+        if self.op == Op::OpReturn {
+            return match &self.data {
+                Some(data) if !data.is_empty() => {
+                    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+                    format!("OP_RETURN {hex}")
+                }
+                _ => "OP_RETURN".to_string(),
+            };
+        }
         match &self.data {
             Some(data) => {
+                if data.is_empty() && self.op_byte <= Op::OpPushData4.to_byte() {
+                    return "OP_0".to_string();
+                }
                 let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
                 hex
             }

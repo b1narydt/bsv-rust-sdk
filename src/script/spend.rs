@@ -325,6 +325,11 @@ impl Spend {
     pub fn set_relaxed_override(&mut self, v: bool) {
         self.is_relaxed_override = v;
     }
+
+    /// Read-only view of the main evaluation stack.
+    pub fn stack(&self) -> &[Vec<u8>] {
+        &self.stack
+    }
 }
 
 #[cfg(test)]
@@ -1355,17 +1360,7 @@ mod tests {
     }
 
     fn hex_decode(hex: &str) -> Result<Vec<u8>, ()> {
-        if !hex.len().is_multiple_of(2) {
-            return Err(());
-        }
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        for i in (0..hex.len()).step_by(2) {
-            match u8::from_str_radix(&hex[i..i + 2], 16) {
-                Ok(b) => bytes.push(b),
-                Err(_) => return Err(()),
-            }
-        }
-        Ok(bytes)
+        crate::primitives::utils::from_hex(hex).map_err(|_| ())
     }
 
     #[test]

@@ -43,13 +43,43 @@ impl Inscription {
         LockingScript::from_script(Script::from_chunks(chunks))
     }
 
+    /// Convert this inscription to a 1Sat Ordinals envelope locking script.
+    ///
+    /// Format: `OP_FALSE OP_IF "ord" OP_1 <content_type_bytes> OP_0 <data_bytes> OP_ENDIF`
+    pub fn to_ordinals_script(&self) -> LockingScript {
+        let ct_bytes = self.content_type.as_bytes().to_vec();
+        let chunks = vec![
+            ScriptChunk::new_opcode(Op::Op0), // OP_FALSE
+            ScriptChunk::new_opcode(Op::OpIf),
+            Self::make_data_chunk(b"ord"),
+            ScriptChunk::new_opcode(Op::Op1),
+            Self::make_data_chunk(&ct_bytes),
+            ScriptChunk::new_opcode(Op::Op0),
+            Self::make_data_chunk(&self.data),
+            ScriptChunk::new_opcode(Op::OpEndIf),
+        ];
+        LockingScript::from_script(Script::from_chunks(chunks))
+    }
+
     /// Parse an inscription from a script.
     ///
-    /// Expected format: OP_FALSE/OP_0 OP_RETURN <content_type_data> <payload_data>
+    /// Supports:
+    /// 1. `OP_FALSE OP_RETURN <content_type_data> <payload_data>` (both freshly constructed
+    ///    and binary-roundtripped via `Script::from_binary`, where `OP_RETURN` folds the
+    ///    trailing bytes into a single chunk).
+    /// 2. 1Sat Ordinals envelope: `OP_FALSE OP_IF "ord" OP_1 <content_type> OP_0 <data> OP_ENDIF`
+    ///    (either standalone or prefixed/suffixed within a locking script).
     pub fn from_script(script: &Script) -> Result<Self, ScriptError> {
         let chunks = script.chunks();
 
-        if chunks.len() < 4 {
+        // 1. Check for 1Sat Ordinals envelope anywhere in the script:
+        //    OP_0 OP_IF "ord" OP_1 <content_type> OP_0 <data> OP_ENDIF
+        if let Some(insc) = Self::parse_ordinals_envelope(chunks)? {
+            return Ok(insc);
+        }
+
+        // 2. OP_FALSE OP_RETURN format (unfolded chunks or folded binary-parsed OP_RETURN)
+        if chunks.len() < 2 {
             return Err(ScriptError::InvalidScript(
                 "inscription script must have at least 4 chunks".to_string(),
             ));
@@ -69,23 +99,154 @@ impl Inscription {
             ));
         }
 
-        // Third chunk: content type data
-        let ct_data = chunks[2].data.as_ref().ok_or_else(|| {
-            ScriptError::InvalidScript("inscription content type chunk has no data".to_string())
-        })?;
-        let content_type = String::from_utf8(ct_data.clone()).map_err(|e| {
+        // Handle binary-parsed OP_RETURN where trailing bytes were folded into chunks[1].data
+        let (ct_data, data) = if chunks.len() == 2 {
+            let raw = chunks[1].data.as_ref().ok_or_else(|| {
+                ScriptError::InvalidScript("inscription OP_RETURN has no data".to_string())
+            })?;
+            let sub_chunks = Self::parse_push_sequence(raw)?;
+            if sub_chunks.len() < 2 {
+                return Err(ScriptError::InvalidScript(
+                    "inscription OP_RETURN payload must contain content type and data pushes"
+                        .to_string(),
+                ));
+            }
+            (sub_chunks[0].clone(), sub_chunks[1].clone())
+        } else {
+            if chunks.len() < 4 {
+                return Err(ScriptError::InvalidScript(
+                    "inscription script must have at least 4 chunks".to_string(),
+                ));
+            }
+            let ct = Self::chunk_push_bytes(&chunks[2]).ok_or_else(|| {
+                ScriptError::InvalidScript("inscription content type chunk has no data".to_string())
+            })?;
+            let payload = Self::chunk_push_bytes(&chunks[3]).ok_or_else(|| {
+                ScriptError::InvalidScript("inscription data chunk has no data".to_string())
+            })?;
+            (ct, payload)
+        };
+
+        let content_type = String::from_utf8(ct_data).map_err(|e| {
             ScriptError::InvalidScript(format!("inscription content type is not valid UTF-8: {e}"))
         })?;
 
-        // Fourth chunk: payload data
-        let data = chunks[3].data.as_ref().ok_or_else(|| {
-            ScriptError::InvalidScript("inscription data chunk has no data".to_string())
-        })?;
+        Ok(Inscription { content_type, data })
+    }
 
-        Ok(Inscription {
-            content_type,
-            data: data.clone(),
-        })
+    /// Extract bytes from a push chunk (treating OP_0 as empty bytes).
+    fn chunk_push_bytes(chunk: &ScriptChunk) -> Option<Vec<u8>> {
+        if let Some(d) = &chunk.data {
+            Some(d.clone())
+        } else if chunk.op == Op::Op0 {
+            Some(Vec::new())
+        } else {
+            None
+        }
+    }
+
+    /// Parse a 1Sat Ordinals envelope `OP_0 OP_IF "ord" OP_1 <ct> OP_0 <data> OP_ENDIF`.
+    fn parse_ordinals_envelope(chunks: &[ScriptChunk]) -> Result<Option<Self>, ScriptError> {
+        if chunks.len() < 8 {
+            return Ok(None);
+        }
+        for i in 0..=chunks.len() - 8 {
+            if chunks[i].op == Op::Op0
+                && chunks[i + 1].op == Op::OpIf
+                && chunks[i + 2].data.as_deref() == Some(b"ord".as_slice())
+                && (chunks[i + 3].op == Op::Op1
+                    || chunks[i + 3].data.as_deref() == Some(&[1u8][..]))
+            {
+                let ct_bytes = Self::chunk_push_bytes(&chunks[i + 4]).ok_or_else(|| {
+                    ScriptError::InvalidScript(
+                        "ordinals inscription content type chunk has no data".to_string(),
+                    )
+                })?;
+                if chunks[i + 5].op != Op::Op0
+                    && chunks[i + 5].data.as_deref() != Some(&[][..])
+                {
+                    return Err(ScriptError::InvalidScript(
+                        "ordinals inscription missing OP_0 data delimiter".to_string(),
+                    ));
+                }
+                let data = Self::chunk_push_bytes(&chunks[i + 6]).ok_or_else(|| {
+                    ScriptError::InvalidScript(
+                        "ordinals inscription data chunk has no data".to_string(),
+                    )
+                })?;
+                if chunks[i + 7].op != Op::OpEndIf {
+                    return Err(ScriptError::InvalidScript(
+                        "ordinals inscription missing OP_ENDIF".to_string(),
+                    ));
+                }
+                let content_type = String::from_utf8(ct_bytes).map_err(|e| {
+                    ScriptError::InvalidScript(format!(
+                        "ordinals inscription content type is not valid UTF-8: {e}"
+                    ))
+                })?;
+                return Ok(Some(Inscription { content_type, data }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Parse raw push-data bytes from a folded `OP_RETURN` payload.
+    fn parse_push_sequence(raw: &[u8]) -> Result<Vec<Vec<u8>>, ScriptError> {
+        let mut items = Vec::new();
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let op = raw[pos];
+            pos += 1;
+            let len = if op == 0x00 {
+                0usize
+            } else if op < 0x4c {
+                op as usize
+            } else if op == 0x4c {
+                if pos >= raw.len() {
+                    return Err(ScriptError::InvalidScript(
+                        "truncated OP_PUSHDATA1 in OP_RETURN".to_string(),
+                    ));
+                }
+                let l = raw[pos] as usize;
+                pos += 1;
+                l
+            } else if op == 0x4d {
+                if pos + 2 > raw.len() {
+                    return Err(ScriptError::InvalidScript(
+                        "truncated OP_PUSHDATA2 in OP_RETURN".to_string(),
+                    ));
+                }
+                let l = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+                pos += 2;
+                l
+            } else if op == 0x4e {
+                if pos + 4 > raw.len() {
+                    return Err(ScriptError::InvalidScript(
+                        "truncated OP_PUSHDATA4 in OP_RETURN".to_string(),
+                    ));
+                }
+                let l =
+                    u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]])
+                        as usize;
+                pos += 4;
+                l
+            } else {
+                return Err(ScriptError::InvalidScript(format!(
+                    "unexpected non-push opcode 0x{op:02x} in OP_RETURN inscription"
+                )));
+            };
+            let end = pos.checked_add(len).ok_or_else(|| {
+                ScriptError::InvalidScript("push length overflow in OP_RETURN".to_string())
+            })?;
+            if end > raw.len() {
+                return Err(ScriptError::InvalidScript(
+                    "truncated push data in OP_RETURN".to_string(),
+                ));
+            }
+            items.push(raw[pos..end].to_vec());
+            pos = end;
+        }
+        Ok(items)
     }
 
     /// Create an appropriate data push chunk for the given bytes.

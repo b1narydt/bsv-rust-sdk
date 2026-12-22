@@ -395,6 +395,11 @@ fn decode_before(chunks: &[ScriptChunk]) -> Result<PushDropData, ScriptError> {
 
 /// Decode "after" layout: `<fields...> OP_2DROP... <pubkey> OP_CHECKSIG`
 fn decode_after(chunks: &[ScriptChunk]) -> Result<PushDropData, ScriptError> {
+    if chunks.len() < 2 {
+        return Err(ScriptError::InvalidScript(
+            "PushDrop::decode(after): script too short".into(),
+        ));
+    }
     let last = &chunks[chunks.len() - 1];
     if last.op != Op::OpCheckSig {
         return Err(ScriptError::InvalidScript(
@@ -409,6 +414,13 @@ fn decode_after(chunks: &[ScriptChunk]) -> Result<PushDropData, ScriptError> {
     })?;
     let locking_public_key = PublicKey::from_der_bytes(pubkey_bytes)
         .map_err(|e| ScriptError::InvalidScript(format!("PushDrop::decode: pubkey: {e}")))?;
+
+    if chunks.len() == 2 {
+        return Ok(PushDropData {
+            locking_public_key,
+            fields: Vec::new(),
+        });
+    }
 
     // Walk backwards from before the pubkey, counting the DROP tail.
     let mut drop_field_count = 0usize;

@@ -319,6 +319,11 @@ impl Spend {
             Op::OpCat => {
                 let b = self.pop_stack()?;
                 let a = self.pop_stack()?;
+                let new_len = a
+                    .len()
+                    .checked_add(b.len())
+                    .ok_or(ScriptError::MemoryLimitExceeded)?;
+                self.ensure_stack_mem(new_len)?;
                 let mut result = a;
                 result.extend_from_slice(&b);
                 self.push_stack(result)?;
@@ -364,6 +369,7 @@ impl Spend {
                     }
                 };
                 let num_bytes = self.pop_stack()?;
+                self.ensure_stack_mem(size_val)?;
                 let num = BigNumber::from_script_num(&num_bytes, false, None)
                     .map_err(|e| ScriptError::InvalidScript(e.to_string()))?;
                 let mut result = num.to_script_num();
@@ -852,9 +858,11 @@ impl Spend {
     // -- Arithmetic helpers ---------------------------------------------------
 
     /// ts-sdk `Spend` #checkSignatureEncoding without explicit flags: an empty signature passes; otherwise strict
-    /// DER, a defined hash type, the Chronicle bit only after Chronicle, and low S when not relaxed.
+    /// DER, a defined hash type, SIGHASH_FORKID required, the Chronicle bit only after Chronicle, and low S when not relaxed.
     pub(crate) fn check_signature_encoding(&self, buf: &[u8]) -> Result<(), ScriptError> {
-        use crate::primitives::transaction_signature::TransactionSignature;
+        use crate::primitives::transaction_signature::{
+            TransactionSignature, SIGHASH_CHRONICLE, SIGHASH_FORKID,
+        };
         if buf.is_empty() {
             return Ok(());
         }
@@ -870,9 +878,14 @@ impl Spend {
                 "The signature hash type is invalid.".to_string(),
             ));
         }
-        if scope & 0x20 != 0 && !self.is_relaxed() {
+        if scope & SIGHASH_CHRONICLE != 0 && !self.is_relaxed() {
             return Err(ScriptError::InvalidScript(
                 "The signature hash type is invalid before Chronicle.".to_string(),
+            ));
+        }
+        if scope & SIGHASH_FORKID == 0 {
+            return Err(ScriptError::InvalidScript(
+                "The signature must use SIGHASH_FORKID.".to_string(),
             ));
         }
         if !self.is_relaxed() && !sig.has_low_s() {
@@ -1040,10 +1053,9 @@ impl Spend {
             }
         };
 
-        // Compute sighash
+        // Compute sighash (BIP-143 or OTDA when CHRONICLE / !FORKID)
         let sub_script = self.get_subscript(true);
-        let preimage = self.sighash_preimage(&sub_script, transaction_signature.scope());
-        let sighash = crate::primitives::hash::hash256(&preimage);
+        let sighash = self.compute_sighash(&sub_script, transaction_signature.scope());
 
         // Verify
         let valid =
@@ -1111,7 +1123,9 @@ impl Spend {
             return Err(ScriptError::NullDummyViolation);
         }
 
-        // Verify m signatures against n pubkeys in order
+        // Verify m signatures against n pubkeys in order (matches ts-sdk Spend.ts:1817-1858).
+        // Empty signatures are NOT treated as valid: they pass encoding checks, fail verification,
+        // do not advance sig_idx, and consume pubkeys until insufficient keys remain.
         let sub_script = self.get_subscript(false);
         let mut pk_idx = 0;
         let mut sig_idx = 0;
@@ -1119,40 +1133,32 @@ impl Spend {
 
         while sig_idx < m_val && pk_idx < n_val {
             let sig_bytes = &signatures[sig_idx];
+            let pk_bytes = &pubkeys[pk_idx];
 
-            if sig_bytes.is_empty() {
-                sig_idx += 1;
-                continue;
-            }
             self.check_signature_encoding(sig_bytes)?;
-            self.check_public_key_encoding(&pubkeys[pk_idx])?;
+            self.check_public_key_encoding(pk_bytes)?;
 
-            let transaction_signature =
-                match TransactionSignature::from_checksig_format(sig_bytes, false) {
-                    Ok(signature) => signature,
-                    Err(_) => {
-                        success = false;
-                        break;
+            let mut ok = false;
+            if !sig_bytes.is_empty() {
+                if let Ok(transaction_signature) =
+                    TransactionSignature::from_checksig_format(sig_bytes, false)
+                {
+                    if self.is_relaxed() || transaction_signature.has_low_s() {
+                        if let Ok(pubkey) = Point::from_der(pk_bytes) {
+                            let sighash =
+                                self.compute_sighash(&sub_script, transaction_signature.scope());
+                            ok = ecdsa_verify(
+                                &sighash,
+                                transaction_signature.signature(),
+                                &pubkey,
+                            )
+                            .unwrap_or(false);
+                        }
                     }
-                };
-
-            if !self.is_relaxed() && !transaction_signature.has_low_s() {
-                success = false;
-                break;
+                }
             }
 
-            let pubkey = match Point::from_der(&pubkeys[pk_idx]) {
-                Ok(p) => p,
-                Err(_) => {
-                    pk_idx += 1;
-                    continue;
-                }
-            };
-
-            let preimage = self.sighash_preimage(&sub_script, transaction_signature.scope());
-            let sighash = crate::primitives::hash::hash256(&preimage);
-
-            if ecdsa_verify(&sighash, transaction_signature.signature(), &pubkey).unwrap_or(false) {
+            if ok {
                 sig_idx += 1;
             }
             pk_idx += 1;
@@ -1209,15 +1215,48 @@ impl Spend {
         Script::from_chunks(out)
     }
 
-    /// Compute the BIP143/forkid sighash preimage.
+    /// Compute the 32-byte sighash digest for `sub_script` and `sighash_type`,
+    /// handling both BIP-143 and OTDA (including the OTDA SIGHASH_SINGLE bug).
+    pub(crate) fn compute_sighash(
+        &self,
+        sub_script: &crate::script::script::Script,
+        sighash_type: u32,
+    ) -> [u8; 32] {
+        use crate::primitives::hash::hash256;
+        use crate::primitives::transaction_signature::{
+            SIGHASH_CHRONICLE, SIGHASH_FORKID, SIGHASH_SINGLE,
+        };
+
+        let has_forkid = (sighash_type & SIGHASH_FORKID) != 0;
+        let has_chronicle = (sighash_type & SIGHASH_CHRONICLE) != 0;
+        let uses_otda = !has_forkid || has_chronicle;
+
+        if uses_otda
+            && (sighash_type & 0x1f) == SIGHASH_SINGLE
+            && self.input_index >= self.other_outputs.len()
+        {
+            // Original Bitcoin SIGHASH_SINGLE bug: uint256::ONE little-endian
+            // (matches ts-sdk TransactionSignature.usesOtdaSingleBug / Spend.ts:756).
+            let mut one = [0u8; 32];
+            one[0] = 1;
+            return one;
+        }
+
+        let preimage = self.sighash_preimage(sub_script, sighash_type);
+        hash256(&preimage)
+    }
+
+    /// Compute the sighash preimage for `sub_script` and `sighash_type`.
     ///
-    /// BSV uses the BIP143-style sighash for all transactions (FORKID flag 0x40).
+    /// Uses BIP-143 when `SIGHASH_FORKID` is set and `SIGHASH_CHRONICLE` is not set;
+    /// otherwise uses the original Bitcoin transaction digest algorithm (OTDA), matching
+    /// ts-sdk `TransactionSignature.formatBytes` and go-sdk `CalcInputPreimage`.
     pub(crate) fn sighash_preimage(
         &self,
         sub_script: &crate::script::script::Script,
         sighash_type: u32,
     ) -> Vec<u8> {
-        use crate::primitives::hash::hash256;
+        use crate::primitives::transaction_signature::{SIGHASH_CHRONICLE, SIGHASH_FORKID};
 
         // Precondition: `input_index` must address one of the N inputs (the
         // signed input or one of `other_inputs`). Out-of-range silently drops
@@ -1234,15 +1273,27 @@ impl Spend {
             self.other_inputs.len() + 1
         );
 
-        // Sighash type flags
-        let sighash_forkid: u32 = 0x40;
+        let has_forkid = (sighash_type & SIGHASH_FORKID) != 0;
+        let has_chronicle = (sighash_type & SIGHASH_CHRONICLE) != 0;
+        if has_forkid && !has_chronicle {
+            self.sighash_preimage_bip143(sub_script, sighash_type)
+        } else {
+            self.sighash_preimage_otda(sub_script, sighash_type)
+        }
+    }
+
+    /// BIP-143 sighash preimage (used when SIGHASH_FORKID is set and SIGHASH_CHRONICLE is clear).
+    fn sighash_preimage_bip143(
+        &self,
+        sub_script: &crate::script::script::Script,
+        sighash_type: u32,
+    ) -> Vec<u8> {
+        use crate::primitives::hash::hash256;
+
         let sighash_anyonecanpay: u32 = 0x80;
         let base_type = sighash_type & 0x1f;
-
-        let _sighash_all: u32 = 1;
         let sighash_none: u32 = 2;
         let sighash_single: u32 = 3;
-
         let anyone_can_pay = (sighash_type & sighash_anyonecanpay) != 0;
 
         let mut preimage = Vec::new();
@@ -1251,20 +1302,6 @@ impl Spend {
         preimage.extend_from_slice(&self.transaction_version.to_le_bytes());
 
         // 2. hashPrevouts
-        //
-        // BIP-143 hashPrevouts is the double-SHA256 of the serialized outpoints
-        // of ALL inputs, in their original transaction order. `other_inputs`
-        // holds the OTHER N-1 inputs (excluding the current one) in tx order;
-        // splice the current input back in at position `input_index`.
-        //
-        // Pre-fix this concatenated [current_input, ...others] which is only
-        // correct for input_index == 0. Multi-input spends signing input >0
-        // (e.g. STAS-3 covenant + funding input pattern) produced invalid
-        // signatures.
-        //
-        // Matches bsv-blockchain/ts-sdk src/primitives/TransactionSignature.ts:150
-        // (filter+splice) and bsv-blockchain/go-sdk transaction/txinput.go:52-78
-        // (iterate-all-in-order).
         if !anyone_can_pay {
             let mut prevouts = Vec::new();
             let total_inputs = self.other_inputs.len() + 1;
@@ -1342,11 +1379,161 @@ impl Spend {
         // 9. locktime (4 bytes LE)
         preimage.extend_from_slice(&self.transaction_lock_time.to_le_bytes());
 
-        // 10. sighash type (4 bytes LE, including FORKID flag)
-        preimage.extend_from_slice(&(sighash_type | sighash_forkid).to_le_bytes());
+        // 10. sighash type (4 bytes LE — preserve exact scope without mutating flags)
+        preimage.extend_from_slice(&sighash_type.to_le_bytes());
 
         preimage
     }
+
+    /// Original Bitcoin Transaction Digest Algorithm (OTDA) preimage, used for
+    /// `SIGHASH_CHRONICLE` and legacy non-FORKID signatures (matches ts-sdk `formatOTDA`).
+    fn sighash_preimage_otda(
+        &self,
+        sub_script: &crate::script::script::Script,
+        sighash_type: u32,
+    ) -> Vec<u8> {
+        let is_anyone_can_pay = (sighash_type & 0x80) != 0;
+        let base_type = sighash_type & 0x1f;
+        let is_single = base_type == 3;
+        let is_none = base_type == 2;
+        let is_all = base_type == 1 || (!is_single && !is_none);
+
+        let (script_bytes, encoded_script_len) = original_script_code(sub_script);
+
+        let mut preimage = Vec::new();
+
+        // 1. version (4 bytes LE)
+        preimage.extend_from_slice(&self.transaction_version.to_le_bytes());
+
+        // 2. inputs
+        if is_anyone_can_pay {
+            write_varint(&mut preimage, 1);
+            preimage.extend_from_slice(&txid_to_bytes(&self.source_txid));
+            preimage.extend_from_slice(&(self.source_output_index as u32).to_le_bytes());
+            write_varint(&mut preimage, encoded_script_len as u64);
+            preimage.extend_from_slice(&script_bytes);
+            preimage.extend_from_slice(&self.transaction_sequence.to_le_bytes());
+        } else {
+            let total_inputs = self.other_inputs.len() + 1;
+            write_varint(&mut preimage, total_inputs as u64);
+            let mut others = self.other_inputs.iter();
+            for i in 0..total_inputs {
+                if i == self.input_index {
+                    preimage.extend_from_slice(&txid_to_bytes(&self.source_txid));
+                    preimage.extend_from_slice(&(self.source_output_index as u32).to_le_bytes());
+                    write_varint(&mut preimage, encoded_script_len as u64);
+                    preimage.extend_from_slice(&script_bytes);
+                    preimage.extend_from_slice(&self.transaction_sequence.to_le_bytes());
+                } else if let Some(input) = others.next() {
+                    let default_txid = "00".repeat(32);
+                    let txid = input.source_txid.as_deref().unwrap_or(&default_txid);
+                    preimage.extend_from_slice(&txid_to_bytes(txid));
+                    preimage.extend_from_slice(&input.source_output_index.to_le_bytes());
+                    write_varint(&mut preimage, 0); // empty script
+                    let seq = if is_single || is_none {
+                        0u32
+                    } else {
+                        input.sequence
+                    };
+                    preimage.extend_from_slice(&seq.to_le_bytes());
+                }
+            }
+        }
+
+        // 3. outputs
+        if is_all {
+            write_varint(&mut preimage, self.other_outputs.len() as u64);
+            for output in &self.other_outputs {
+                preimage.extend_from_slice(&output.satoshis.unwrap_or(0).to_le_bytes());
+                let out_script = output.locking_script.to_binary();
+                write_varint(&mut preimage, out_script.len() as u64);
+                preimage.extend_from_slice(&out_script);
+            }
+        } else if is_single {
+            let count = if self.input_index < self.other_outputs.len() {
+                self.input_index + 1
+            } else {
+                self.input_index
+            };
+            write_varint(&mut preimage, count as u64);
+            for _ in 0..self.input_index {
+                preimage.extend_from_slice(&u64::MAX.to_le_bytes()); // -1 satoshis
+                write_varint(&mut preimage, 0); // empty script
+            }
+            if let Some(output) = self.other_outputs.get(self.input_index) {
+                preimage.extend_from_slice(&output.satoshis.unwrap_or(0).to_le_bytes());
+                let out_script = output.locking_script.to_binary();
+                write_varint(&mut preimage, out_script.len() as u64);
+                preimage.extend_from_slice(&out_script);
+            }
+        } else {
+            // SIGHASH_NONE
+            write_varint(&mut preimage, 0);
+        }
+
+        // 4. locktime (4 bytes LE)
+        preimage.extend_from_slice(&self.transaction_lock_time.to_le_bytes());
+
+        // 5. sighash type (4 bytes LE)
+        preimage.extend_from_slice(&sighash_type.to_le_bytes());
+
+        preimage
+    }
+}
+
+/// Match Bitcoin node / ts-sdk `originalScriptCode`: strip `OP_CODESEPARATOR`
+/// opcodes while walking push instructions (stopping on a truncated final push).
+pub(crate) fn original_script_code(script: &crate::script::script::Script) -> (Vec<u8>, usize) {
+    let source = script.to_binary();
+    let mut bytes = Vec::with_capacity(source.len());
+    let mut pos = 0usize;
+    let mut segment_start = 0usize;
+    let mut separators = 0usize;
+
+    while pos < source.len() {
+        let opcode_start = pos;
+        let opcode = source[pos];
+        pos += 1;
+
+        let (push_len, next_pos) = if opcode > 0 && opcode < Op::OpPushData1.to_byte() {
+            (opcode as usize, pos)
+        } else if opcode == Op::OpPushData1.to_byte() {
+            if source.len() - pos < 1 {
+                break;
+            }
+            (source[pos] as usize, pos + 1)
+        } else if opcode == Op::OpPushData2.to_byte() {
+            if source.len() - pos < 2 {
+                break;
+            }
+            let len = u16::from_le_bytes([source[pos], source[pos + 1]]) as usize;
+            (len, pos + 2)
+        } else if opcode == Op::OpPushData4.to_byte() {
+            if source.len() - pos < 4 {
+                break;
+            }
+            let len =
+                u32::from_le_bytes([source[pos], source[pos + 1], source[pos + 2], source[pos + 3]])
+                    as usize;
+            (len, pos + 4)
+        } else {
+            (0usize, pos)
+        };
+
+        pos = next_pos;
+        if source.len() - pos < push_len {
+            break;
+        }
+        pos += push_len;
+
+        if opcode == Op::OpCodeSeparator.to_byte() {
+            bytes.extend_from_slice(&source[segment_start..opcode_start]);
+            segment_start = pos;
+            separators += 1;
+        }
+    }
+    bytes.extend_from_slice(&source[segment_start..pos]);
+    (bytes, source.len() - separators)
 }
 
 // -- Utility functions --------------------------------------------------------
@@ -1400,12 +1587,7 @@ fn byte_rshift(data: &[u8], n: usize) -> Vec<u8> {
 
 /// Convert a hex txid string to bytes (reversed, since txids are displayed in reverse byte order).
 fn txid_to_bytes(txid: &str) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(32);
-    for i in (0..txid.len()).step_by(2) {
-        if let Ok(b) = u8::from_str_radix(&txid[i..i + 2], 16) {
-            bytes.push(b);
-        }
-    }
+    let mut bytes = crate::primitives::utils::from_hex(txid).unwrap_or_default();
     // Txids are displayed in reverse byte order
     bytes.reverse();
     // Ensure exactly 32 bytes

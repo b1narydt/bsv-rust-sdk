@@ -14,21 +14,50 @@ pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Decode a hexadecimal string into bytes.
+/// Constant-time equality comparison for byte slices.
+///
+/// Returns `false` immediately if lengths differ, otherwise compares all bytes
+/// without short-circuiting.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode a hexadecimal string into bytes without panicking on non-ASCII UTF-8.
 pub fn from_hex(hex: &str) -> Result<Vec<u8>, PrimitivesError> {
-    if !hex.len().is_multiple_of(2) {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return Err(PrimitivesError::InvalidHex(
             "odd length hex string".to_string(),
         ));
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&hex[i..i + 2], 16).map_err(|e| {
-                PrimitivesError::InvalidHex(format!("invalid hex char at position {i}: {e}"))
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = decode_hex_nibble(chunk[0]).ok_or_else(|| {
+            PrimitivesError::InvalidHex(format!("invalid hex char at byte offset {}", idx * 2))
+        })?;
+        let lo = decode_hex_nibble(chunk[1]).ok_or_else(|| {
+            PrimitivesError::InvalidHex(format!("invalid hex char at byte offset {}", idx * 2 + 1))
+        })?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 /// Encode bytes to a Base58 string.

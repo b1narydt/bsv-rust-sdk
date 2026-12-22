@@ -1,15 +1,12 @@
 //! BIP39 mnemonic generation and seed derivation.
 //!
 //! Implements mnemonic generation from entropy, mnemonic validation,
-//! and PBKDF2-based seed derivation per the BIP39 specification.
-//!
-//! Note: BIP39 spec requires NFKD normalization of mnemonic and passphrase.
-//! All 9 supported wordlists use ASCII-safe characters, so normalization is
-//! a no-op for the mnemonic itself. Non-ASCII passphrases should be
-//! pre-normalized by the caller.
+//! and PBKDF2-based seed derivation per the BIP39 specification, including
+//! Unicode NFKD normalization for both mnemonics and passphrases.
 
 use super::bip39_wordlists;
 use super::error::CompatError;
+use super::nfkd::nfkd;
 use crate::primitives::hash::{pbkdf2_hmac_sha512, sha256};
 use crate::primitives::random::random_bytes;
 
@@ -110,16 +107,12 @@ impl Mnemonic {
 
     /// Parse a mnemonic from a space-separated string.
     ///
-    /// Validates that all words are in the wordlist and the checksum is correct.
-    /// Japanese mnemonics use ideographic space (U+3000) as separator.
+    /// Normalizes input to Unicode NFKD before splitting and wordlist lookup
+    /// (handling both NFC/NFD accents and Japanese ideographic spaces U+3000),
+    /// and validates the BIP-39 checksum.
     pub fn from_string(mnemonic: &str, language: Language) -> Result<Self, CompatError> {
-        let separator = if language == Language::Japanese {
-            "\u{3000}"
-        } else {
-            " "
-        };
-
-        let word_strs: Vec<&str> = mnemonic.split(separator).collect();
+        let normalized = nfkd(mnemonic);
+        let word_strs: Vec<&str> = normalized.split(' ').collect();
         let word_count = word_strs.len();
 
         // Valid word counts: 12, 15, 18, 21, 24
@@ -131,11 +124,23 @@ impl Mnemonic {
 
         let wordlist = get_wordlist(language);
 
-        // Look up indices
+        // Look up indices in NFKD form so composed (NFC) and decomposed (NFD/NFKD)
+        // forms of non-ASCII words match identically.
         let mut indices = Vec::with_capacity(word_count);
+        let mut canonical_words = Vec::with_capacity(word_count);
         for word in &word_strs {
-            match wordlist.iter().position(|w| w == word) {
-                Some(idx) => indices.push(idx as u32),
+            let found = wordlist.iter().position(|w| {
+                if w.is_ascii() && word.is_ascii() {
+                    *w == *word
+                } else {
+                    nfkd(w) == *word
+                }
+            });
+            match found {
+                Some(idx) => {
+                    indices.push(idx as u32);
+                    canonical_words.push(wordlist[idx].to_string());
+                }
                 None => {
                     return Err(CompatError::InvalidMnemonic(format!(
                         "word not in wordlist: {word}"
@@ -179,7 +184,7 @@ impl Mnemonic {
         }
 
         Ok(Mnemonic {
-            words: word_strs.iter().map(|s| s.to_string()).collect(),
+            words: canonical_words,
             entropy,
             language,
         })
@@ -217,12 +222,12 @@ impl Mnemonic {
 
     /// Derive a 64-byte seed from this mnemonic using PBKDF2-HMAC-SHA512.
     ///
-    /// The passphrase is prepended with "mnemonic" as salt per BIP39 spec.
-    /// Uses 2048 iterations.
+    /// Both the mnemonic phrase and `"mnemonic" + passphrase` are normalized
+    /// to Unicode NFKD before PBKDF2 (2048 iterations) per BIP-39.
     pub fn to_seed(&self, passphrase: &str) -> Vec<u8> {
-        let mnemonic_str = self.to_phrase();
-        let salt = format!("mnemonic{passphrase}");
-        pbkdf2_hmac_sha512(mnemonic_str.as_bytes(), salt.as_bytes(), 2048, 64)
+        let mnemonic_nfkd = nfkd(&self.to_phrase());
+        let salt_nfkd = nfkd(&format!("mnemonic{passphrase}"));
+        pbkdf2_hmac_sha512(mnemonic_nfkd.as_bytes(), salt_nfkd.as_bytes(), 2048, 64)
     }
 
     /// Get the mnemonic as a space-separated string.

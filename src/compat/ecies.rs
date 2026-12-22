@@ -11,6 +11,7 @@ use crate::primitives::hash::{sha256_hmac, sha512};
 use crate::primitives::private_key::PrivateKey;
 use crate::primitives::public_key::PublicKey;
 use crate::primitives::random::random_bytes;
+use crate::primitives::utils::constant_time_eq;
 
 /// ECIES encryption with Electrum and Bitcore variants.
 ///
@@ -30,8 +31,18 @@ pub struct ECIES;
 fn derive_electrum_keys(
     priv_key: &PrivateKey,
     pub_key: &PublicKey,
-) -> ([u8; 16], [u8; 16], [u8; 32]) {
+) -> Result<([u8; 16], [u8; 16], [u8; 32]), CompatError> {
+    if pub_key.point().is_infinity() || !pub_key.point().validate() {
+        return Err(CompatError::InvalidCiphertext(
+            "invalid public key point for ECIES".to_string(),
+        ));
+    }
     let p = pub_key.point().mul(priv_key.bn());
+    if p.is_infinity() || !p.validate() {
+        return Err(CompatError::InvalidCiphertext(
+            "degenerate ECDH shared secret".to_string(),
+        ));
+    }
     let s_buf = p.to_der(true); // compressed 33 bytes
     let hash = sha512(&s_buf);
 
@@ -42,7 +53,7 @@ fn derive_electrum_keys(
     k_e.copy_from_slice(&hash[16..32]);
     k_m.copy_from_slice(&hash[32..64]);
 
-    (iv, k_e, k_m)
+    Ok((iv, k_e, k_m))
 }
 
 /// Derive Bitcore-variant keys from ECDH shared secret.
@@ -51,8 +62,21 @@ fn derive_electrum_keys(
 /// S = P.x as 32-byte big-endian
 /// hash = SHA-512(S)
 /// Returns (kE[32], kM[32])
-fn derive_bitcore_keys(priv_key: &PrivateKey, pub_key: &PublicKey) -> ([u8; 32], [u8; 32]) {
+fn derive_bitcore_keys(
+    priv_key: &PrivateKey,
+    pub_key: &PublicKey,
+) -> Result<([u8; 32], [u8; 32]), CompatError> {
+    if pub_key.point().is_infinity() || !pub_key.point().validate() {
+        return Err(CompatError::InvalidCiphertext(
+            "invalid public key point for ECIES".to_string(),
+        ));
+    }
     let p = pub_key.point().mul(priv_key.bn());
+    if p.is_infinity() || !p.validate() {
+        return Err(CompatError::InvalidCiphertext(
+            "degenerate ECDH shared secret".to_string(),
+        ));
+    }
     let s_buf = p.get_x().to_array(Endian::Big, Some(32));
     let hash = sha512(&s_buf);
 
@@ -61,7 +85,7 @@ fn derive_bitcore_keys(priv_key: &PrivateKey, pub_key: &PublicKey) -> ([u8; 32],
     k_e.copy_from_slice(&hash[0..32]);
     k_m.copy_from_slice(&hash[32..64]);
 
-    (k_e, k_m)
+    Ok((k_e, k_m))
 }
 
 impl ECIES {
@@ -83,7 +107,7 @@ impl ECIES {
             None => PrivateKey::from_random()?,
         };
 
-        let (iv, k_e, k_m) = derive_electrum_keys(&ephemeral_key, recipient_pub_key);
+        let (iv, k_e, k_m) = derive_electrum_keys(&ephemeral_key, recipient_pub_key)?;
 
         // Encrypt with AES-128-CBC (16-byte key)
         let ct = aes_cbc_encrypt(&k_e, &iv, plaintext)?;
@@ -112,7 +136,7 @@ impl ECIES {
         recipient_priv_key: &PrivateKey,
         sender_pub_key: Option<&PublicKey>,
     ) -> Result<Vec<u8>, CompatError> {
-        // Minimum no-key payload: BIE1 + one AES block + HMAC.
+        // Minimum no-key payload: BIE1 (4) + one AES block (16) + HMAC (32) = 52.
         if ciphertext.len() < 52 {
             return Err(CompatError::InvalidCiphertext(format!(
                 "electrum ciphertext too short: {} bytes (min 52)",
@@ -126,10 +150,16 @@ impl ECIES {
         }
 
         let hmac_start = ciphertext.len() - 32;
-        let embedded_key_len = if hmac_start - 4 >= 33 {
+        let available = hmac_start - 4;
+        // Because AES-128-CBC ciphertext length is always a non-zero multiple of 16:
+        // - no_key envelopes have available % 16 == 0
+        // - compressed-key (33B) or uncompressed-key (65B) envelopes have available % 16 == 1
+        // Checking (available - key_len) % 16 == 0 disambiguates without false positives
+        // when ciphertext[4] happens to be 0x02, 0x03, or 0x04.
+        let embedded_key_len = if available >= 33 + 16 {
             match ciphertext[4] {
-                0x02 | 0x03 => Some(33),
-                0x04 if hmac_start - 4 >= 65 => Some(65),
+                0x02 | 0x03 if (available - 33) % 16 == 0 => Some(33),
+                0x04 if available >= 65 + 16 && (available - 65) % 16 == 0 => Some(65),
                 _ => None,
             }
         } else {
@@ -137,21 +167,33 @@ impl ECIES {
         };
         let encrypted_start = 4 + embedded_key_len.unwrap_or(0);
         let encrypted_data = &ciphertext[encrypted_start..hmac_start];
+        if encrypted_data.is_empty() || !encrypted_data.len().is_multiple_of(16) {
+            return Err(CompatError::InvalidCiphertext(
+                "invalid electrum ciphertext framing".to_string(),
+            ));
+        }
         let mac = &ciphertext[hmac_start..];
 
         let embedded_pub = embedded_key_len
             .map(|len| PublicKey::from_der_bytes(&ciphertext[4..4 + len]))
             .transpose()?;
+        if let (Some(expected), Some(embedded)) = (sender_pub_key, embedded_pub.as_ref()) {
+            if !constant_time_eq(&expected.to_der(), &embedded.to_der()) {
+                return Err(CompatError::InvalidCiphertext(
+                    "embedded sender public key does not match expected sender".to_string(),
+                ));
+            }
+        }
         let sender_pub = sender_pub_key
             .or(embedded_pub.as_ref())
             .ok_or(CompatError::SenderKeyRequired)?;
 
-        // Derive keys
-        let (iv, k_e, k_m) = derive_electrum_keys(recipient_priv_key, sender_pub);
+        // Derive keys (validates sender_pub and shared secret)
+        let (iv, k_e, k_m) = derive_electrum_keys(recipient_priv_key, sender_pub)?;
 
-        // Verify HMAC over everything except the HMAC itself
+        // Verify HMAC over everything except the HMAC itself in constant time
         let expected_mac = sha256_hmac(&k_m, &ciphertext[0..hmac_start]);
-        if mac != expected_mac {
+        if !constant_time_eq(mac, &expected_mac) {
             return Err(CompatError::HmacMismatch);
         }
 
@@ -176,7 +218,7 @@ impl ECIES {
             None => PrivateKey::from_random()?,
         };
 
-        let (k_e, k_m) = derive_bitcore_keys(&ephemeral_key, recipient_pub_key);
+        let (k_e, k_m) = derive_bitcore_keys(&ephemeral_key, recipient_pub_key)?;
 
         // Generate random 16-byte IV
         let iv_vec = random_bytes(16);
@@ -212,9 +254,9 @@ impl ECIES {
         recipient_priv_key: &PrivateKey,
     ) -> Result<Vec<u8>, CompatError> {
         // Minimum: 33 (pubkey) + 16 (iv) + 16 (min ct block) + 32 (hmac) = 97
-        if ciphertext.len() < 97 {
+        if ciphertext.len() < 97 || !(ciphertext.len() - 33 - 32).is_multiple_of(16) {
             return Err(CompatError::InvalidCiphertext(format!(
-                "bitcore ciphertext too short: {} bytes (min 97)",
+                "bitcore ciphertext invalid length: {} bytes (min 97, block-aligned)",
                 ciphertext.len()
             )));
         }
@@ -227,12 +269,12 @@ impl ECIES {
         let c = &ciphertext[33..ciphertext.len() - 32];
         let mac = &ciphertext[ciphertext.len() - 32..];
 
-        // Derive keys
-        let (k_e, k_m) = derive_bitcore_keys(recipient_priv_key, &ephemeral_pub);
+        // Derive keys (validates ephemeral_pub and shared secret)
+        let (k_e, k_m) = derive_bitcore_keys(recipient_priv_key, &ephemeral_pub)?;
 
-        // Verify HMAC over c (iv + aes ciphertext)
+        // Verify HMAC over c (iv + aes ciphertext) in constant time
         let expected_mac = sha256_hmac(&k_m, c);
-        if mac != expected_mac {
+        if !constant_time_eq(mac, &expected_mac) {
             return Err(CompatError::HmacMismatch);
         }
 

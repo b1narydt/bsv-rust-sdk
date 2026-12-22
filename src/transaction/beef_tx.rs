@@ -213,9 +213,15 @@ impl BeefTx {
     /// Serialize a BeefTx to BEEF V2 binary format (BRC-96).
     pub fn to_binary_v2(&self, writer: &mut impl Write) -> Result<(), TransactionError> {
         if self.is_txid_only() {
-            writer.write_all(&[TxDataFormat::TxidOnly as u8])?;
             let mut txid_bytes =
                 from_hex(&self.txid).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+            if txid_bytes.len() != 32 {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "txid must be 32 bytes, got {}",
+                    txid_bytes.len()
+                )));
+            }
+            writer.write_all(&[TxDataFormat::TxidOnly as u8])?;
             txid_bytes.reverse(); // Display BE -> wire LE
             writer.write_all(&txid_bytes)?;
         } else if let Some(bump_index) = self.bump_index {
