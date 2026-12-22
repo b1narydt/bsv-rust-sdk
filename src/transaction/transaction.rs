@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Write};
+use std::sync::Arc;
 
 use crate::primitives::hash::hash256;
 use crate::primitives::transaction_signature::{
@@ -1130,6 +1131,8 @@ impl Transaction {
                 })
                 .collect();
 
+            let shared_outputs = Arc::new(tx.outputs.clone());
+
             // Validate input values, coinbase maturity, scripts, and enqueue ancestors
             let mut input_total: u64 = 0;
             for (idx, input) in tx.inputs.iter().enumerate() {
@@ -1208,9 +1211,10 @@ impl Transaction {
                     transaction_lock_time: tx.lock_time,
                     transaction_sequence: input.sequence,
                     other_inputs,
-                    other_outputs: tx.outputs.clone(),
+                    other_outputs: Vec::new(),
                     input_index: idx,
-                });
+                })
+                .with_shared_outputs(Arc::clone(&shared_outputs));
 
                 if !spend.validate()? {
                     return Ok(false);

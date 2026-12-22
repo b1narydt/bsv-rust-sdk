@@ -1566,7 +1566,7 @@ impl Spend {
         // 8. hashOutputs
         if base_type != sighash_none && base_type != sighash_single {
             let mut outputs = Vec::new();
-            for output in &self.other_outputs {
+            for output in self.other_outputs.iter() {
                 outputs.extend_from_slice(&output.satoshis.unwrap_or(0).to_le_bytes());
                 let script_bytes = output.locking_script.to_binary();
                 write_varint(&mut outputs, script_bytes.len() as u64);
@@ -1652,7 +1652,7 @@ impl Spend {
         // 3. outputs
         if is_all {
             write_varint(&mut preimage, self.other_outputs.len() as u64);
-            for output in &self.other_outputs {
+            for output in self.other_outputs.iter() {
                 preimage.extend_from_slice(&output.satoshis.unwrap_or(0).to_le_bytes());
                 let out_script = output.locking_script.to_binary();
                 write_varint(&mut preimage, out_script.len() as u64);

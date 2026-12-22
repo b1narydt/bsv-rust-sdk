@@ -75,6 +75,19 @@ fn tx_input_outpoint(
     Ok(format!("{txid}.{}", input.source_output_index))
 }
 
+/// Maximum number of contacts retained in `ContactsManager`'s in-memory cache (F-13).
+/// Matches the 1,000-entry `list_outputs` refresh ceiling.
+const MAX_CACHED_CONTACTS: usize = 1_000;
+
+fn insert_contact_cached(cache: &mut HashMap<String, Contact>, contact: Contact) {
+    if !cache.contains_key(&contact.identity_key) && cache.len() >= MAX_CACHED_CONTACTS {
+        if let Some(evict_key) = cache.keys().next().cloned() {
+            cache.remove(&evict_key);
+        }
+    }
+    cache.insert(contact.identity_key.clone(), contact);
+}
+
 /// ContactsManager manages contacts with an in-memory cache and wallet-backed
 /// encrypted storage. Uses HMAC lookup optimization for efficient identity key
 /// lookups without decrypting all entries.
@@ -443,7 +456,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
         // Persist succeeded — now update in-memory cache.
         {
             let mut cache = self.cache.write().await;
-            cache.insert(contact.identity_key.clone(), contact.clone());
+            insert_contact_cached(&mut cache, contact.clone());
         }
 
         Ok(())
@@ -565,7 +578,7 @@ impl<W: WalletInterface + ?Sized> ContactsManager<W> {
                                 Ok(contact) => {
                                     // Update cache.
                                     let mut cache = self.cache.write().await;
-                                    cache.insert(contact.identity_key.clone(), contact.clone());
+                                    insert_contact_cached(&mut cache, contact.clone());
                                     return Ok(Some(contact));
                                 }
                                 Err(_) => continue,

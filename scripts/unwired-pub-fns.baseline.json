@@ -10,6 +10,7 @@
     "bitcore_encrypt": "pre-existing; reviewed 2026-08-22",
     "broadcast_beef_with_off_chain": "pre-existing; reviewed 2026-08-22",
     "certificate_admission_configuration": "cross-crate certificate-admission snapshot API; production consumer is bsv-auth-axum-middleware AuthLayer construction and per-request invariant enforcement; reviewed 2026-09-22",
+    "clear_cache": "public cache-eviction consumer API on Historian to release cached ancestry histories on demand (F-06); no internal production caller required; reviewed 2026-12-22",
     "create_keyring_for_verifier": "pre-existing; reviewed 2026-08-22",
     "decode_from_beef": "pre-existing; reviewed 2026-08-22",
     "decode_script_bip276": "pre-existing; reviewed 2026-08-22",

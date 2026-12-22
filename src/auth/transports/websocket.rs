@@ -112,6 +112,7 @@ impl WebSocketTransport {
         use tokio_tungstenite::tungstenite::Message as WsMessage;
 
         const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        const WS_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
         const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
         const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
@@ -175,7 +176,11 @@ impl WebSocketTransport {
                     tokio::select! {
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
-                                let _ = write_half.send(WsMessage::Close(None)).await;
+                                let _ = tokio::time::timeout(
+                                    WS_CLOSE_TIMEOUT,
+                                    write_half.send(WsMessage::Close(None)),
+                                )
+                                .await;
                                 restore_outgoing_rx = changed.is_ok();
                                 break;
                             }
@@ -191,7 +196,11 @@ impl WebSocketTransport {
                                     }
                                 }
                                 None => {
-                                    let _ = write_half.send(WsMessage::Close(None)).await;
+                                    let _ = tokio::time::timeout(
+                                        WS_CLOSE_TIMEOUT,
+                                        write_half.send(WsMessage::Close(None)),
+                                    )
+                                    .await;
                                     break;
                                 }
                             }
@@ -200,8 +209,38 @@ impl WebSocketTransport {
                             match incoming {
                                 Some(Ok(WsMessage::Text(text))) => {
                                     if let Ok(auth_msg) = serde_json::from_str::<AuthMessage>(&text) {
-                                        if incoming_tx.send(auth_msg).await.is_err() {
-                                            restore_outgoing_rx = true;
+                                        let mut exit_loop = false;
+                                        let permit = loop {
+                                            tokio::select! {
+                                                biased;
+                                                changed = shutdown_rx.changed() => {
+                                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                                        let _ = tokio::time::timeout(
+                                                            WS_CLOSE_TIMEOUT,
+                                                            write_half.send(WsMessage::Close(None)),
+                                                        )
+                                                        .await;
+                                                        restore_outgoing_rx = changed.is_ok();
+                                                        exit_loop = true;
+                                                        break None;
+                                                    }
+                                                }
+                                                reserve_res = incoming_tx.reserve() => {
+                                                    match reserve_res {
+                                                        Ok(permit) => break Some(permit),
+                                                        Err(_) => {
+                                                            restore_outgoing_rx = true;
+                                                            exit_loop = true;
+                                                            break None;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        if let Some(permit) = permit {
+                                            permit.send(auth_msg);
+                                        }
+                                        if exit_loop {
                                             break;
                                         }
                                     }
@@ -240,7 +279,7 @@ impl WebSocketTransport {
                     let delay = options.backoff_ms.saturating_mul(1u64 << shift);
 
                     tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                        biased;
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
                                 if changed.is_ok() {
@@ -249,14 +288,27 @@ impl WebSocketTransport {
                                 return;
                             }
                         }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
                     }
 
-                    match tokio::time::timeout(
-                        WS_CONNECT_TIMEOUT,
-                        connect_async_with_config(&url, Some(make_ws_config()), false),
-                    )
-                    .await
-                    {
+                    let dial_result = tokio::select! {
+                        biased;
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                if changed.is_ok() {
+                                    *outgoing_rx_slot.lock().await = Some(outgoing_rx);
+                                }
+                                return;
+                            }
+                            continue;
+                        }
+                        res = tokio::time::timeout(
+                            WS_CONNECT_TIMEOUT,
+                            connect_async_with_config(&url, Some(make_ws_config()), false),
+                        ) => res,
+                    };
+
+                    match dial_result {
                         Ok(Ok((new_ws_stream, _))) => {
                             let (new_write, new_read) = new_ws_stream.split();
                             write_half = new_write;

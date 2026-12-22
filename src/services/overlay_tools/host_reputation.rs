@@ -25,6 +25,17 @@ const FAILURE_BACKOFF_GRACE: u32 = 2;
 /// oldest entry is evicted (H-3).
 const MAX_TRACKED_HOSTS: usize = 2048;
 
+/// Maximum characters retained in [`HostReputationEntry::last_error`] (F-13).
+const MAX_LAST_ERROR_CHARS: usize = 512;
+
+fn truncate_last_error(reason: &str) -> String {
+    if reason.chars().count() <= MAX_LAST_ERROR_CHARS {
+        reason.to_string()
+    } else {
+        reason.chars().take(MAX_LAST_ERROR_CHARS).collect()
+    }
+}
+
 /// Reputation data for a single host.
 #[derive(Debug, Clone)]
 pub struct HostReputationEntry {
@@ -137,7 +148,7 @@ impl HostReputationTracker {
             entry.backoff_until = now.saturating_add(backoff_duration);
         }
         entry.last_updated_at = now;
-        entry.last_error = reason.map(|s| s.to_string());
+        entry.last_error = reason.map(truncate_last_error);
     }
 
     /// Rank a list of hosts by reputation score (lower is better).

@@ -9,14 +9,15 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{oneshot, watch, OnceCell, RwLock};
+use tokio::sync::{oneshot, watch, OnceCell, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::auth::certificates::certificate::locale_compare_field_name;
 use crate::auth::error::AuthError;
 use crate::auth::peer::{BackgroundError, Peer};
+use crate::auth::session_manager::DEFAULT_SESSION_IDLE_TTL_MS;
 use crate::auth::transports::Transport;
 use crate::auth::types::RequestedCertificateSet;
 use crate::auth::utils::certificates::get_verifiable_certificates;
@@ -32,11 +33,26 @@ const CERTIFICATE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// background dispatcher tasks are aborted (H-3).
 const MAX_CACHED_PEERS: usize = 256;
 
+/// Idle TTL after which cached peer origins are pruned even if `peers.len()`
+/// is below [`MAX_CACHED_PEERS`] (F-09). Matches `SessionManager`'s 15-minute
+/// session idle TTL.
+const PEER_IDLE_TTL_MS: u64 = DEFAULT_SESSION_IDLE_TTL_MS;
+
+/// Maximum concurrent certificate-response tasks spawned per `AuthPeer` (F-03).
+const MAX_CONCURRENT_CERT_REQUESTS: usize = 16;
+
 /// Post-send grace window: after the client sends its CertificateResponse,
 /// wait this long before releasing the queue entry so the server has time
 /// to ingest the certificates before the next general message arrives.
 /// Matches the 500ms `setTimeout` inside the TS listener's `finally` block.
 const CERTIFICATE_POST_SEND_GRACE: Duration = Duration::from_millis(500);
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 // ---------------------------------------------------------------------------
 // Payment constants and public types (TS SDK AuthFetch.ts parity)
@@ -148,6 +164,62 @@ struct VerifiedResponse {
 type ResponseRouter =
     Arc<StdMutex<HashMap<String, oneshot::Sender<Result<VerifiedResponse, AuthError>>>>>;
 
+fn shrink_router_if_oversized(
+    routes: &mut HashMap<String, oneshot::Sender<Result<VerifiedResponse, AuthError>>>,
+) {
+    if routes.capacity() > 64 && routes.len() * 4 < routes.capacity() {
+        routes.shrink_to(routes.len().max(16));
+    }
+}
+
+/// RAII guard that removes a request's router entry on drop (cancellation,
+/// error, or timeout) unless explicitly disarmed after response receipt (F-03).
+struct RouterEntryGuard<'a> {
+    router: &'a ResponseRouter,
+    key: String,
+    armed: bool,
+}
+
+impl<'a> RouterEntryGuard<'a> {
+    fn new(router: &'a ResponseRouter, key: String) -> Self {
+        Self {
+            router,
+            key,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RouterEntryGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut routes = self
+                .router
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            routes.remove(&self.key);
+            shrink_router_if_oversized(&mut routes);
+        }
+    }
+}
+
+/// RAII guard ensuring `pending_certificate_tx` is always decremented even if
+/// a certificate-response task panics or is cancelled (F-03).
+struct PendingCertificateGuard {
+    pending: Arc<watch::Sender<usize>>,
+}
+
+impl Drop for PendingCertificateGuard {
+    fn drop(&mut self) {
+        self.pending
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
 fn spawn_response_dispatchers(
     mut general_rx: tokio::sync::mpsc::Receiver<(String, Vec<u8>)>,
     mut error_rx: tokio::sync::mpsc::Receiver<BackgroundError>,
@@ -160,10 +232,14 @@ fn spawn_response_dispatchers(
                 continue;
             }
             let key = b64_encode(&payload[..32]);
-            let waiter = successful_router
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&key);
+            let waiter = {
+                let mut routes = successful_router
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let waiter = routes.remove(&key);
+                shrink_router_if_oversized(&mut routes);
+                waiter
+            };
             if let Some(tx) = waiter {
                 let _ = tx.send(Ok(VerifiedResponse {
                     sender_identity_key: sender_key,
@@ -182,7 +258,7 @@ fn spawn_response_dispatchers(
                 let mut routes = router
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match failure.request_id {
+                let waiter = match failure.request_id {
                     Some(request_id) => routes.remove(&b64_encode(&request_id)),
                     None if routes.len() == 1 => {
                         if let Some(sole_key) = routes.keys().next().cloned() {
@@ -192,7 +268,9 @@ fn spawn_response_dispatchers(
                         }
                     }
                     None => None,
-                }
+                };
+                shrink_router_if_oversized(&mut routes);
+                waiter
             };
             if let Some(tx) = waiter {
                 let _ = tx.send(Err(failure.error));
@@ -236,6 +314,8 @@ struct AuthPeer<W: WalletInterface> {
     /// Monotonic access sequence used for LRU eviction when `peers` exceeds
     /// [`MAX_CACHED_PEERS`] (H-3).
     last_used: AtomicU64,
+    /// Epoch-millisecond timestamp of last use, used for idle-TTL pruning (F-09).
+    last_used_ms: AtomicU64,
     /// Background response/error dispatcher tasks aborted when the last
     /// `Arc<AuthPeer<W>>` is dropped (H-3).
     dispatcher_tasks: [JoinHandle<()>; 2],
@@ -345,7 +425,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         options: FetchOptions,
     ) -> Result<AuthFetchResponse, AuthError> {
         let response = self
-            .fetch_with_stale_session_recovery(url, method, body.clone(), headers.clone())
+            .fetch_with_stale_session_recovery(url, method, body.as_deref(), headers.as_ref())
             .await?;
 
         if response.status == 402 {
@@ -366,18 +446,15 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         &self,
         url: &str,
         method: &str,
-        body: Option<Vec<u8>>,
-        headers: Option<HashMap<String, String>>,
+        body: Option<&[u8]>,
+        headers: Option<&HashMap<String, String>>,
     ) -> Result<AuthFetchResponse, AuthError> {
         let base_url = extract_base_url(url)?;
 
         // Stale-session recovery, mirroring TS SDK AuthFetch.ts:268-283.
         let mut retries_left: Option<u32> = None;
         loop {
-            match self
-                .do_fetch_once(url, method, body.clone(), headers.clone())
-                .await
-            {
+            match self.do_fetch_once(url, method, body, headers).await {
                 Ok(response) => return Ok(response),
                 Err(e) => {
                     let peer_opt = self.peers.read().await.get(&base_url).cloned();
@@ -395,7 +472,12 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                         ));
                     }
                     // TS parity: `delete this.peers[baseURL]` (AuthFetch.ts:277).
-                    self.peers.write().await.remove(&base_url);
+                    let mut peers = self.peers.write().await;
+                    peers.remove(&base_url);
+                    if peers.capacity() > 64 && peers.len() * 4 < peers.capacity() {
+                        let target = peers.len().max(16);
+                        peers.shrink_to(target);
+                    }
                 }
             }
         }
@@ -414,13 +496,14 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         &self,
         url: &str,
         method: &str,
-        body: Option<Vec<u8>>,
-        headers: Option<HashMap<String, String>>,
+        body: Option<&[u8]>,
+        headers: Option<&HashMap<String, String>>,
     ) -> Result<AuthFetchResponse, AuthError> {
         let base_url = extract_base_url(url)?;
         let path = extract_path(url);
         let query = extract_query(url);
-        let headers = headers.unwrap_or_default();
+        let empty_headers = HashMap::new();
+        let headers = headers.unwrap_or(&empty_headers);
 
         // Get or create peer for this base URL.
         let auth_peer = self.ensure_peer(&base_url).await?;
@@ -475,7 +558,8 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         // (d) Serialize the request and register a router entry BEFORE sending
         //     so the dispatcher cannot route a fast response before we wait.
         let request_nonce = crate::primitives::random::random_bytes(32);
-        let payload = serialize_request(&request_nonce, method, &path, &query, &headers, &body)?;
+        let payload =
+            serialize_request_slice(&request_nonce, method, &path, &query, headers, body)?;
         let request_nonce_b64 = b64_encode(&request_nonce);
 
         let identity_key = auth_peer
@@ -505,6 +589,9 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(request_nonce_b64.clone(), response_tx);
+        // RAII guard ensures the router entry is removed even if this future
+        // is dropped/cancelled mid-flight while awaiting signing, send, or reply (F-03).
+        let mut router_guard = RouterEntryGuard::new(&auth_peer.router, request_nonce_b64);
 
         // (e) SIGN via the lock-free `&self` hot path (create_general_message
         //     only reads the SessionManager), then send over the transport.
@@ -512,28 +599,9 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         let signed_msg = auth_peer
             .peer
             .create_general_message(&identity_key, payload)
-            .await;
-        let signed_msg = match signed_msg {
-            Ok(m) => m,
-            Err(e) => {
-                // Clean up the router entry we registered.
-                auth_peer
-                    .router
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&request_nonce_b64);
-                return Err(e);
-            }
-        };
+            .await?;
 
-        if let Err(e) = auth_peer.transport.send(signed_msg).await {
-            auth_peer
-                .router
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&request_nonce_b64);
-            return Err(e);
-        }
+        auth_peer.transport.send(signed_msg).await?;
 
         // (f) The peer's background receive task dispatches the synchronous
         // HTTP response into `general_rx`; await our nonce-routed oneshot.
@@ -542,6 +610,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                 sender_identity_key,
                 payload: response_payload,
             }))) => {
+                router_guard.disarm();
                 if response_payload.len() < 32 {
                     return Err(AuthError::InvalidMessage(
                         "general message response shorter than 32-byte nonce prefix".to_string(),
@@ -555,30 +624,16 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                 response.server_identity_key = Some(sender_identity_key);
                 Ok(response)
             }
-            Ok(Ok(Err(error))) => Err(error),
-            Ok(Err(_)) => {
-                // Sender dropped without sending (dispatcher gone / channel
-                // closed). Ensure no stale router entry remains.
-                auth_peer
-                    .router
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&request_nonce_b64);
-                Err(AuthError::TransportNotConnected(
-                    "peer general message dispatcher closed before responding".to_string(),
-                ))
+            Ok(Ok(Err(error))) => {
+                router_guard.disarm();
+                Err(error)
             }
-            Err(_) => {
-                // Timed out: remove our router entry so it doesn't leak.
-                auth_peer
-                    .router
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&request_nonce_b64);
-                Err(AuthError::Timeout(
-                    "auth fetch response timeout".to_string(),
-                ))
-            }
+            Ok(Err(_)) => Err(AuthError::TransportNotConnected(
+                "peer general message dispatcher closed before responding".to_string(),
+            )),
+            Err(_) => Err(AuthError::Timeout(
+                "auth fetch response timeout".to_string(),
+            )),
         }
     }
 
@@ -771,8 +826,8 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                 .fetch_with_stale_session_recovery(
                     url,
                     method,
-                    body.clone(),
-                    Some(retry_headers.clone()),
+                    body.as_deref(),
+                    Some(retry_headers),
                 )
                 .await
             {
@@ -1002,11 +1057,16 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
     /// sleeps 500ms, then decrements the count to wake waiting `fetch` calls.
     async fn ensure_peer(&self, base_url: &str) -> Result<Arc<AuthPeer<W>>, AuthError> {
         let now_seq = self.access_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_ms = now_epoch_ms();
 
-        // Fast path: already present (read lock only).
+        // Fast path: already present and not idle-expired (read lock only).
         if let Some(existing) = self.peers.read().await.get(base_url).cloned() {
-            existing.last_used.store(now_seq, Ordering::Relaxed);
-            return Ok(existing);
+            let last_ms = existing.last_used_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) <= PEER_IDLE_TTL_MS {
+                existing.last_used.store(now_seq, Ordering::Relaxed);
+                existing.last_used_ms.store(now_ms, Ordering::Relaxed);
+                return Ok(existing);
+            }
         }
 
         // Create a new SimplifiedHTTPTransport sharing AuthFetch's pooled
@@ -1043,24 +1103,33 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         let dispatcher_tasks = spawn_response_dispatchers(general_rx, error_rx, router.clone());
 
         // Register the cert-request listener. Captures a Weak<Peer>, wallet,
-        // and the pending watch sender.
+        // pending watch sender, and a bounded concurrency semaphore (F-03).
         {
             let peer_cb = Arc::downgrade(&peer_arc);
             let pending_cb = pending_tx.clone();
             let wallet = self.wallet.clone();
+            let cert_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CERT_REQUESTS));
             let listener: Arc<crate::auth::peer::OnCertificateRequestReceived> = Arc::new(
                 move |verifier_key: String, requested: RequestedCertificateSet| {
                     let Some(peer_arc) = peer_cb.upgrade() else {
                         return;
                     };
+                    let Ok(permit) = Arc::clone(&cert_semaphore).try_acquire_owned() else {
+                        return;
+                    };
 
                     // Increment synchronously so `fetch` sees pending > 0
-                    // before it starts waiting on the watch channel.
+                    // before it starts waiting on the watch channel. The RAII
+                    // guard ensures decrement even on panic or cancellation (F-03).
                     pending_cb.send_modify(|count| *count = count.saturating_add(1));
+                    let pending_guard = PendingCertificateGuard {
+                        pending: pending_cb.clone(),
+                    };
 
-                    let pending = pending_cb.clone();
                     let wallet = wallet.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
+                        let _pending_guard = pending_guard;
                         let _result: Result<(), AuthError> = async {
                             let verifier_pubkey =
                                 crate::primitives::public_key::PublicKey::from_string(
@@ -1077,11 +1146,10 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                         }
                         .await;
 
-                        // Release the count 500ms after the send (or failure)
-                        // so the server has time to ingest certificates before
-                        // the general message arrives — mirrors TS listener finally.
+                        // Hold the guard for 500ms after send (or failure) so the
+                        // server has time to ingest certificates before the general
+                        // message arrives — mirrors TS listener finally.
                         tokio::time::sleep(CERTIFICATE_POST_SEND_GRACE).await;
-                        pending.send_modify(|count| *count = count.saturating_sub(1));
                     });
                 },
             );
@@ -1097,16 +1165,21 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             transport,
             pending_certificate_tx: pending_tx,
             last_used: AtomicU64::new(now_seq),
+            last_used_ms: AtomicU64::new(now_ms),
             dispatcher_tasks,
         });
 
-        // Insert under a write lock, evicting the least-recently-used origin
-        // when at capacity (H-3). If another concurrent `ensure_peer` won the
-        // race, dropping our unused `auth_peer` automatically aborts its
-        // dispatcher tasks via `Drop`.
+        // Insert under a write lock, pruning idle-expired peers first (F-09)
+        // and then evicting the least-recently-used origin when at capacity (H-3).
+        // If another concurrent `ensure_peer` won the race with a fresh peer,
+        // dropping our unused `auth_peer` aborts its dispatcher tasks via `Drop`.
         let mut peers = self.peers.write().await;
+        peers.retain(|_, peer| {
+            now_ms.saturating_sub(peer.last_used_ms.load(Ordering::Relaxed)) <= PEER_IDLE_TTL_MS
+        });
         if let Some(existing) = peers.get(base_url).cloned() {
             existing.last_used.store(now_seq, Ordering::Relaxed);
+            existing.last_used_ms.store(now_ms, Ordering::Relaxed);
             return Ok(existing);
         }
         while peers.len() >= MAX_CACHED_PEERS {
@@ -1118,6 +1191,10 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                 break;
             };
             peers.remove(&lru_key);
+        }
+        if peers.capacity() > 64 && peers.len() * 4 < peers.capacity() {
+            let target = peers.len().max(16);
+            peers.shrink_to(target);
         }
         peers.insert(base_url.to_string(), auth_peer.clone());
         Ok(auth_peer)
@@ -1442,6 +1519,17 @@ pub fn serialize_request(
     query: &str,
     headers: &HashMap<String, String>,
     body: &Option<Vec<u8>>,
+) -> Result<Vec<u8>, AuthError> {
+    serialize_request_slice(nonce, method, path, query, headers, body.as_deref())
+}
+
+fn serialize_request_slice(
+    nonce: &[u8],
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&[u8]>,
 ) -> Result<Vec<u8>, AuthError> {
     let mut buf = Vec::new();
 
@@ -2221,6 +2309,7 @@ mod tests {
             transport: client_transport,
             pending_certificate_tx: Arc::new(pending_tx),
             last_used: AtomicU64::new(0),
+            last_used_ms: AtomicU64::new(now_epoch_ms()),
             dispatcher_tasks,
         });
         auth_peer.handshake_once.set(()).unwrap();
@@ -2315,6 +2404,7 @@ mod tests {
             transport: client_transport,
             pending_certificate_tx: Arc::new(pending_tx),
             last_used: AtomicU64::new(0),
+            last_used_ms: AtomicU64::new(now_epoch_ms()),
             dispatcher_tasks,
         });
         auth_peer.handshake_once.set(()).unwrap();
@@ -2386,6 +2476,7 @@ mod tests {
             transport: client_transport,
             pending_certificate_tx: Arc::new(pending_tx),
             last_used: AtomicU64::new(0),
+            last_used_ms: AtomicU64::new(now_epoch_ms()),
             dispatcher_tasks,
         });
         auth_peer.handshake_once.set(()).unwrap();
@@ -2460,6 +2551,7 @@ mod tests {
             transport: client_transport,
             pending_certificate_tx: Arc::new(pending_tx),
             last_used: AtomicU64::new(0),
+            last_used_ms: AtomicU64::new(now_epoch_ms()),
             dispatcher_tasks,
         });
         auth_peer.handshake_once.set(()).unwrap();
@@ -3295,5 +3387,67 @@ mod tests {
         assert!(ts.len() >= 20, "timestamp too short: {}", ts);
         assert!(ts.ends_with('Z'));
         assert!(ts.contains('T'));
+    }
+
+    /// F-03 regression: cancelling an in-flight request must drop `RouterEntryGuard`
+    /// and remove the pending entry from the response router.
+    #[tokio::test]
+    async fn test_router_entry_guard_removes_entry_on_cancellation() {
+        let router: ResponseRouter = Arc::new(StdMutex::new(HashMap::new()));
+        let key = "cancelled-request-key".to_string();
+
+        let (tx, _rx) = oneshot::channel();
+        router.lock().unwrap().insert(key.clone(), tx);
+        assert_eq!(router.lock().unwrap().len(), 1);
+
+        let router_ref = router.clone();
+        let key_ref = key.clone();
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(15), async move {
+            let _guard = RouterEntryGuard::new(&router_ref, key_ref);
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(timed_out.is_err(), "future should be cancelled by timeout");
+        assert!(
+            router.lock().unwrap().is_empty(),
+            "RouterEntryGuard must remove cancelled entry from router"
+        );
+
+        // Disarmed guard leaves the router entry untouched.
+        let (tx2, _rx2) = oneshot::channel();
+        router.lock().unwrap().insert(key.clone(), tx2);
+        {
+            let mut guard = RouterEntryGuard::new(&router, key.clone());
+            guard.disarm();
+        }
+        assert!(
+            router.lock().unwrap().contains_key(&key),
+            "disarmed guard must not remove entry"
+        );
+    }
+
+    /// F-03 regression: `PendingCertificateGuard` decrements the pending counter
+    /// even when a certificate-handling task is cancelled or panics.
+    #[test]
+    fn test_pending_certificate_guard_decrements_on_unwind() {
+        let (tx, rx) = watch::channel(0usize);
+        let pending = Arc::new(tx);
+
+        pending.send_modify(|c| *c += 1);
+        assert_eq!(*rx.borrow(), 1);
+
+        let pending_clone = Arc::clone(&pending);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = PendingCertificateGuard {
+                pending: pending_clone,
+            };
+            panic!("simulated certificate handler panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            *rx.borrow(),
+            0,
+            "PendingCertificateGuard must decrement count on unwind"
+        );
     }
 }

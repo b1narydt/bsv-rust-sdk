@@ -3,6 +3,8 @@
 //! Broadcasts transactions to the WhatsOnChain API by POSTing the raw
 //! transaction hex to `/v1/bsv/{network}/tx/raw`.
 
+use std::sync::OnceLock;
+
 use async_trait::async_trait;
 use reqwest::Client;
 
@@ -12,8 +14,11 @@ use crate::transaction::Transaction;
 
 const MAX_WOC_BROADCAST_BODY_BYTES: usize = 64 * 1024;
 
-fn build_http_client() -> Client {
-    crate::http_client::build_http_client(crate::http_client::DEFAULT_REQUEST_TIMEOUT)
+fn shared_http_client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        crate::http_client::build_http_client(crate::http_client::DEFAULT_REQUEST_TIMEOUT)
+    })
 }
 
 /// WhatsOnChain broadcaster that sends transactions via the WoC API.
@@ -27,7 +32,7 @@ impl WhatsOnChainBroadcaster {
     pub fn new(network: &str) -> Self {
         Self {
             network: network.to_string(),
-            client: build_http_client(),
+            client: shared_http_client().clone(),
         }
     }
 
@@ -49,7 +54,7 @@ impl WhatsOnChainBroadcasterWithUrl {
         Self {
             network: network.to_string(),
             base_url: base_url.trim_end_matches('/').to_string(),
-            client: build_http_client(),
+            client: shared_http_client().clone(),
         }
     }
 }
@@ -208,7 +213,7 @@ pub async fn wait_for_visibility_against(
         network,
         txid
     );
-    let client = build_http_client();
+    let client = shared_http_client();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_wait_secs);
     let mut sleep_ms: u64 = 2_000;
     let mut attempts: u32 = 0;

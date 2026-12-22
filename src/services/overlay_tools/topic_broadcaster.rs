@@ -6,10 +6,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
@@ -120,10 +120,11 @@ type DiscoveryResult = Result<HashMap<String, HashSet<String>>, String>;
 
 struct InterestedHostsCache {
     cached: Option<InterestedHostsCacheEntry>,
-    /// Sender side of an in-flight SHIP query. While present, concurrent
-    /// callers subscribe and await the leader's broadcast rather than
-    /// firing duplicate queries (`SHIPBroadcaster.ts:478-489`).
-    in_flight: Option<broadcast::Sender<DiscoveryResult>>,
+    /// Sender side of an in-flight SHIP query paired with a monotonic leader ID.
+    /// While present, concurrent callers subscribe and await the leader's
+    /// broadcast rather than firing duplicate queries (`SHIPBroadcaster.ts:478-489`).
+    in_flight: Option<(u64, broadcast::Sender<DiscoveryResult>)>,
+    next_leader_id: u64,
 }
 
 impl InterestedHostsCache {
@@ -131,6 +132,42 @@ impl InterestedHostsCache {
         Self {
             cached: None,
             in_flight: None,
+            next_leader_id: 0,
+        }
+    }
+}
+
+/// RAII guard ensuring `InterestedHostsCache.in_flight` is always cleared if the
+/// leader future is cancelled or panics while awaiting SHIP discovery (F-04).
+struct InFlightLeaderGuard<'a> {
+    cache: &'a StdMutex<InterestedHostsCache>,
+    leader_id: u64,
+    armed: bool,
+}
+
+impl InFlightLeaderGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .in_flight
+            .as_ref()
+            .is_some_and(|(id, _)| *id == self.leader_id)
+        {
+            if let Some((_, tx)) = guard.in_flight.take() {
+                let _ = tx.send(Err("SHIP host discovery leader was cancelled".to_string()));
+            }
         }
     }
 }
@@ -154,9 +191,10 @@ pub struct TopicBroadcaster {
     network: Network,
     /// Whether to allow plain HTTP.
     allow_http: bool,
-    /// 5-min host-discovery cache + in-flight dedup. Wrapped in `Arc<Mutex>`
-    /// so concurrent broadcasts on the same broadcaster instance share state.
-    cache: Arc<Mutex<InterestedHostsCache>>,
+    /// 5-min host-discovery cache + in-flight dedup. Wrapped in `Arc<StdMutex>`
+    /// (never held across `.await`) so concurrent broadcasts share state and
+    /// `InFlightLeaderGuard::drop` can clear `in_flight` synchronously on cancellation.
+    cache: Arc<StdMutex<InterestedHostsCache>>,
     /// TTL applied to a successful SHIP query result (TS `5 * 60 * 1000` ms).
     interested_hosts_ttl: Duration,
     /// When set, short-circuits SHIP discovery and broadcasts directly to
@@ -200,7 +238,7 @@ impl TopicBroadcaster {
             ack_policy: config.ack_policy,
             network: config.network,
             allow_http,
-            cache: Arc::new(Mutex::new(InterestedHostsCache::new())),
+            cache: Arc::new(StdMutex::new(InterestedHostsCache::new())),
             interested_hosts_ttl: Duration::from_millis(config.interested_hosts_ttl_ms),
             manual_hosts: None,
         })
@@ -250,8 +288,12 @@ impl TopicBroadcaster {
         // Decide our role: cache hit (return immediately), follower (await
         // leader's broadcast), or leader (fetch + publish).
         let mut follower_rx: Option<broadcast::Receiver<DiscoveryResult>> = None;
+        let mut leader_id: Option<u64> = None;
         {
-            let mut guard = self.cache.lock().await;
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
             if let Some(entry) = &guard.cached {
                 if entry.expires_at > Instant::now() {
@@ -259,24 +301,21 @@ impl TopicBroadcaster {
                 }
             }
 
-            if let Some(tx) = &guard.in_flight {
+            if let Some((_, tx)) = &guard.in_flight {
                 follower_rx = Some(tx.subscribe());
             } else {
                 // We are the leader: install the in-flight slot, drop the
                 // lock (so followers can subscribe), then fetch.
                 let (tx, _initial_rx) = broadcast::channel(IN_FLIGHT_CHANNEL_CAPACITY);
-                guard.in_flight = Some(tx);
+                guard.next_leader_id = guard.next_leader_id.wrapping_add(1);
+                let id = guard.next_leader_id;
+                guard.in_flight = Some((id, tx));
+                leader_id = Some(id);
             }
         }
 
         if let Some(mut rx) = follower_rx {
             // Follower path: await the leader's published Result.
-            //
-            // F32-20 (Quaakee): the channel now carries `Result<_, String>`
-            // so the leader's actual error (timeout / lookup-server 5xx /
-            // BEEF decode failure) propagates rather than collapsing to
-            // `RecvError::Closed`. `Err(RecvError)` itself only fires if
-            // the leader panicked before sending (channel dropped).
             return match rx.recv().await {
                 Ok(Ok(hosts)) => Ok((hosts, 0)),
                 Ok(Err(msg)) => Err(ServicesError::Overlay(format!(
@@ -288,6 +327,14 @@ impl TopicBroadcaster {
             };
         }
 
+        // Arm the cancellation/panic guard immediately before any `.await` so
+        // dropping the leader future clears `in_flight` and wakes followers.
+        let mut leader_guard = InFlightLeaderGuard {
+            cache: &self.cache,
+            leader_id: leader_id.expect("leader path always assigns leader_id"),
+            armed: true,
+        };
+
         // Leader path: do the SHIP query OUTSIDE the cache lock so followers
         // can subscribe in the meantime.
         let result = self.fetch_interested_hosts().await;
@@ -295,27 +342,33 @@ impl TopicBroadcaster {
         // Re-acquire and publish: write the cache on success, clear the
         // in-flight slot in either case (matches TS finally-block at
         // SHIPBroadcaster.ts:487-488).
-        let mut guard = self.cache.lock().await;
-        let tx_opt = guard.in_flight.take();
-        match &result {
-            Ok((hosts, _decode_failures)) => {
-                guard.cached = Some(InterestedHostsCacheEntry {
-                    hosts: hosts.clone(),
-                    expires_at: Instant::now() + self.interested_hosts_ttl,
-                });
-                if let Some(tx) = &tx_opt {
-                    let _ = tx.send(Ok(hosts.clone()));
+        let tx_opt = {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            leader_guard.disarm();
+            let tx_opt = guard.in_flight.take().map(|(_, tx)| tx);
+            match &result {
+                Ok((hosts, _decode_failures)) => {
+                    guard.cached = Some(InterestedHostsCacheEntry {
+                        hosts: hosts.clone(),
+                        expires_at: Instant::now() + self.interested_hosts_ttl,
+                    });
+                    if let Some(tx) = &tx_opt {
+                        let _ = tx.send(Ok(hosts.clone()));
+                    }
+                }
+                Err(e) => {
+                    // Send the error string so followers don't await forever
+                    // and don't silently retry past a sustained outage.
+                    if let Some(tx) = &tx_opt {
+                        let _ = tx.send(Err(e.to_string()));
+                    }
                 }
             }
-            Err(e) => {
-                // Send the error string so followers don't await forever
-                // and don't silently retry past a sustained outage.
-                if let Some(tx) = &tx_opt {
-                    let _ = tx.send(Err(e.to_string()));
-                }
-            }
-        }
-        drop(guard);
+            tx_opt
+        };
         drop(tx_opt);
 
         result
@@ -324,13 +377,8 @@ impl TopicBroadcaster {
     /// Inner SHIP-query implementation, factored out so
     /// [`Self::find_interested_hosts`] can wrap it in cache + dedup logic.
     ///
-    /// **Panic-safety invariant:** this function must not panic. A panic
-    /// would unwind past [`Self::find_interested_hosts`]'s post-await
-    /// `lock().await`, leaking the `in_flight = Some(tx)` slot — followers
-    /// blocked on `rx.recv()` would receive `Closed` only when the channel
-    /// is dropped, but new callers would still see the stale leader marker
-    /// and subscribe forever. Today the body uses only `?` propagation and
-    /// `saturating_add`; preserve this discipline if you add new operations.
+    /// Cancellation and panic cleanup of `in_flight` is enforced by
+    /// [`InFlightLeaderGuard`] in [`Self::find_interested_hosts`].
     async fn fetch_interested_hosts(
         &self,
     ) -> Result<(HashMap<String, HashSet<String>>, usize), ServicesError> {
@@ -1620,7 +1668,7 @@ mod tests {
 
         // Pre-populate the cache with a known result valid for 5 minutes.
         {
-            let mut guard = broadcaster.cache.lock().await;
+            let mut guard = broadcaster.cache.lock().unwrap();
             let mut hosts = HashMap::new();
             let mut topics = HashSet::new();
             topics.insert("tm_test".to_string());
@@ -1656,7 +1704,7 @@ mod tests {
         .unwrap();
 
         {
-            let mut guard = broadcaster.cache.lock().await;
+            let mut guard = broadcaster.cache.lock().unwrap();
             let mut hosts = HashMap::new();
             let mut topics = HashSet::new();
             topics.insert("tm_test".to_string());
@@ -1710,7 +1758,7 @@ mod tests {
 
         let result = broadcaster.find_interested_hosts().await;
 
-        let guard = broadcaster.cache.lock().await;
+        let guard = broadcaster.cache.lock().unwrap();
         assert!(
             guard.in_flight.is_none(),
             "in_flight slot must be cleared after the leader runs (TS finally semantics)"
@@ -1987,5 +2035,115 @@ mod tests {
             .expect("broadcast_beef_with_off_chain should succeed");
         assert_eq!(resp.status, "success");
         mock_server.verify().await;
+    }
+
+    /// F-04 regression: cancelling the in-flight leader future during
+    /// `find_interested_hosts` must clear `in_flight` via `InFlightLeaderGuard`,
+    /// wake waiting followers, and allow subsequent calls to succeed.
+    #[cfg(feature = "network")]
+    #[tokio::test]
+    async fn test_find_interested_hosts_cancelled_leader_clears_in_flight_and_unblocks() {
+        use crate::services::overlay_tools::types::LookupResolverConfig;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+
+        // First call hangs long enough for us to attach a follower and abort the leader.
+        Mock::given(method("POST"))
+            .and(path("/lookup"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_json(serde_json::json!({
+                        "type": "output-list",
+                        "outputs": []
+                    })),
+            )
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+
+        // Subsequent call responds immediately.
+        Mock::given(method("POST"))
+            .and(path("/lookup"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "output-list",
+                "outputs": []
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let mut additional_hosts = HashMap::new();
+        additional_hosts.insert("ls_ship".to_string(), vec![mock_server.uri()]);
+        let resolver = LookupResolver::new(LookupResolverConfig {
+            network: Network::Local,
+            additional_hosts,
+            ..Default::default()
+        });
+        let broadcaster = Arc::new(
+            TopicBroadcaster::new(
+                vec!["tm_test".to_string()],
+                TopicBroadcasterConfig {
+                    network: Network::Testnet,
+                    ack_policy: AckPolicy::fire_and_forget(),
+                    ..Default::default()
+                },
+                resolver,
+            )
+            .unwrap(),
+        );
+
+        let b_leader = Arc::clone(&broadcaster);
+        let leader_handle = tokio::spawn(async move { b_leader.find_interested_hosts().await });
+
+        // Wait until the leader has registered `in_flight`.
+        let mut entered = false;
+        for _ in 0..100 {
+            if broadcaster.cache.lock().unwrap().in_flight.is_some() {
+                entered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entered, "leader should register in_flight slot");
+
+        // Attach a follower while the leader is in-flight.
+        let b_follower = Arc::clone(&broadcaster);
+        let follower_handle = tokio::spawn(async move { b_follower.find_interested_hosts().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Cancel the leader mid-flight.
+        leader_handle.abort();
+        let _ = leader_handle.await;
+
+        // Guard drop must clear `in_flight` immediately.
+        assert!(
+            broadcaster.cache.lock().unwrap().in_flight.is_none(),
+            "in_flight must be cleared when leader is cancelled"
+        );
+
+        // Follower must wake promptly instead of deadlocking.
+        let follower_res = tokio::time::timeout(Duration::from_millis(500), follower_handle)
+            .await
+            .expect("follower must not deadlock after leader cancellation")
+            .expect("follower task should not panic");
+        assert!(
+            follower_res.is_err(),
+            "follower should receive error when leader is cancelled"
+        );
+
+        // A fresh call must elect a new leader and succeed cleanly.
+        let recovery_res =
+            tokio::time::timeout(Duration::from_secs(2), broadcaster.find_interested_hosts())
+                .await
+                .expect("subsequent find_interested_hosts must not hang");
+        assert!(
+            recovery_res.is_ok(),
+            "subsequent call should succeed after cancelled leader: {:?}",
+            recovery_res.err()
+        );
     }
 }

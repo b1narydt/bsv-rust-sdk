@@ -4,9 +4,55 @@
 //! recursively traversing input.source_transaction chains and interpreting
 //! each transaction's outputs with a provided callback.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::transaction::Transaction;
+
+/// Default maximum number of cached transaction histories in [`Historian::with_cache`].
+pub const DEFAULT_HISTORIAN_CACHE_CAPACITY: usize = 1_024;
+
+/// Bounded FIFO cache for transaction ancestry histories.
+struct BoundedHistorianCache<T> {
+    entries: HashMap<String, Vec<T>>,
+    order: VecDeque<String>,
+    max_entries: usize,
+}
+
+impl<T: Clone> BoundedHistorianCache<T> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Vec<T>> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: String, value: Vec<T>) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.entries.shrink_to(0);
+        self.order.shrink_to(0);
+    }
+}
 
 /// Interpreter function type: given a transaction and output index,
 /// optionally returns a typed value for that output.
@@ -23,7 +69,7 @@ pub type InterpreterFn<T, C> =
 /// - C: Context type passed through to the interpreter.
 pub struct Historian<T, C> {
     interpreter: InterpreterFn<T, C>,
-    cache: Option<HashMap<String, Vec<T>>>,
+    cache: Option<BoundedHistorianCache<T>>,
 }
 
 impl<T: Clone, C> Historian<T, C> {
@@ -35,11 +81,25 @@ impl<T: Clone, C> Historian<T, C> {
         }
     }
 
-    /// Create a new Historian with result caching enabled.
+    /// Create a new Historian with bounded result caching enabled
+    /// (default capacity [`DEFAULT_HISTORIAN_CACHE_CAPACITY`]).
     pub fn with_cache(interpreter: InterpreterFn<T, C>) -> Self {
+        Self::with_cache_capacity(interpreter, DEFAULT_HISTORIAN_CACHE_CAPACITY)
+    }
+
+    /// Create a new Historian with bounded result caching capped at `max_entries`
+    /// (minimum 1).
+    pub fn with_cache_capacity(interpreter: InterpreterFn<T, C>, max_entries: usize) -> Self {
         Historian {
             interpreter,
-            cache: Some(HashMap::new()),
+            cache: Some(BoundedHistorianCache::new(max_entries)),
+        }
+    }
+
+    /// Clear all cached histories and release backing capacity.
+    pub fn clear_cache(&mut self) {
+        if let Some(ref mut cache) = self.cache {
+            cache.clear();
         }
     }
 
@@ -170,5 +230,61 @@ mod tests {
         let h1 = historian.build_history(&tx, None);
         let h2 = historian.build_history(&tx, None);
         assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn test_bounded_cache_evicts_oldest_and_clears() {
+        use crate::transaction::TransactionOutput;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let make_tx = |sats: u64| {
+            let mut tx = Transaction::new();
+            tx.outputs.push(TransactionOutput {
+                satoshis: Some(sats),
+                ..Default::default()
+            });
+            tx
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let mut historian: Historian<u64, ()> = Historian::with_cache_capacity(
+            Box::new(move |tx, idx, _ctx| {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                tx.outputs[idx].satoshis
+            }),
+            2,
+        );
+
+        let tx1 = make_tx(101);
+        let tx2 = make_tx(202);
+        let tx3 = make_tx(303);
+
+        assert_eq!(historian.build_history(&tx1, None), vec![101]);
+        assert_eq!(historian.build_history(&tx2, None), vec![202]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Cache hits for tx1 and tx2 do not invoke interpreter.
+        assert_eq!(historian.build_history(&tx1, None), vec![101]);
+        assert_eq!(historian.build_history(&tx2, None), vec![202]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Inserting tx3 evicts oldest (tx1); cache stays bounded at 2.
+        assert_eq!(historian.build_history(&tx3, None), vec![303]);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(historian.cache.as_ref().unwrap().entries.len(), 2);
+
+        // tx2 is still cached, tx1 was evicted and recomputes.
+        assert_eq!(historian.build_history(&tx2, None), vec![202]);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(historian.build_history(&tx1, None), vec![101]);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+
+        // clear_cache empties the cache so tx1 recomputes again.
+        historian.clear_cache();
+        assert!(historian.cache.as_ref().unwrap().entries.is_empty());
+        assert_eq!(historian.build_history(&tx1, None), vec![101]);
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
     }
 }

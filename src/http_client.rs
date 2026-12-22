@@ -166,27 +166,38 @@ impl Resolve for PublicIpOnlyResolver {
     }
 }
 
-/// Build a hardened `reqwest::Client` with redirects disabled and explicit
-/// connect and request timeouts. Suitable for user-configured endpoints
-/// (including localhost/LAN development servers).
+/// Maximum number of idle pooled connections retained per host (F-09).
+const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 8;
+
+/// Idle timeout before closing pooled keep-alive connections (F-09).
+const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Build a hardened `reqwest::Client` with redirects disabled, explicit
+/// connect and request timeouts, and bounded idle connection pooling.
+/// Suitable for user-configured endpoints (including localhost/LAN development servers).
 pub(crate) fn build_http_client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .timeout(timeout)
+        .pool_max_idle_per_host(DEFAULT_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// Build a hardened `reqwest::Client` for untrusted remote endpoints (overlay
 /// advertisements, UHRP storage hosts, etc.). Disables redirects, sets connect
-/// and request timeouts, and installs [`PublicIpOnlyResolver`] to enforce
-/// public-IP-only connections at dial time (defeating DNS rebinding).
+/// and request timeouts, bounds idle connection pooling, and installs
+/// [`PublicIpOnlyResolver`] to enforce public-IP-only connections at dial time
+/// (defeating DNS rebinding).
 pub(crate) fn build_public_http_client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .timeout(timeout)
+        .pool_max_idle_per_host(DEFAULT_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(DEFAULT_POOL_IDLE_TIMEOUT)
         .dns_resolver(Arc::new(PublicIpOnlyResolver))
         .build()
         .unwrap_or_else(|_| build_http_client(timeout))

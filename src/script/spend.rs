@@ -5,6 +5,7 @@
 //! full BSV opcode set including restored and Chronicle 2026 opcodes.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::script::error::ScriptError;
 use crate::script::locking_script::LockingScript;
@@ -68,7 +69,7 @@ pub struct Spend {
     pub(crate) transaction_lock_time: u32,
     pub(crate) transaction_sequence: u32,
     pub(crate) other_inputs: Vec<TransactionInput>,
-    pub(crate) other_outputs: Vec<TransactionOutput>,
+    pub(crate) other_outputs: Arc<Vec<TransactionOutput>>,
     pub(crate) input_index: usize,
 
     // Execution state
@@ -114,7 +115,7 @@ impl Spend {
             transaction_lock_time: params.transaction_lock_time,
             transaction_sequence: params.transaction_sequence,
             other_inputs: params.other_inputs,
-            other_outputs: params.other_outputs,
+            other_outputs: Arc::new(params.other_outputs),
             input_index: params.input_index,
             stack: Vec::new(),
             alt_stack: Vec::new(),
@@ -132,6 +133,13 @@ impl Spend {
             ops_count: 0,
             executed_op_count: 0,
         }
+    }
+
+    /// Replace `other_outputs` with a shared `Arc` slice so multi-input
+    /// verification avoids cloning every output for every input.
+    pub(crate) fn with_shared_outputs(mut self, outputs: Arc<Vec<TransactionOutput>>) -> Self {
+        self.other_outputs = outputs;
+        self
     }
 
     /// Set explicit comma-separated script verification flags (e.g.

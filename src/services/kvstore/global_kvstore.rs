@@ -112,6 +112,10 @@ impl KeyLocks {
                 map.retain(|existing_key, entry| {
                     existing_key == key || Arc::strong_count(entry) > 1
                 });
+                let target = map.len().max(64);
+                if map.capacity() > target.saturating_mul(4) {
+                    map.shrink_to(target);
+                }
             }
             map.entry(key.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(())))

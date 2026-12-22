@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, RwLock, Semaphore};
 
 use super::error::AuthError;
-use super::session_manager::{MarkSeen, SessionManager};
+use super::session_manager::{MarkSeen, SessionManager, MAX_AUTH_NONCE_BYTES};
 use super::transports::Transport;
 use super::types::{
     AuthMessage, MessageType, PeerSession, RequestedCertificateSet, AUTH_PROTOCOL_ID, AUTH_VERSION,
@@ -267,9 +267,27 @@ const BACKGROUND_ERROR_CHANNEL_CAPACITY: usize = 128;
 /// `deliver_general_message`.
 const GENERAL_MESSAGE_CHANNEL_CAPACITY: usize = 1024;
 
+/// Idle timeout after which a per-session general dispatch worker exits
+/// cleanly and removes itself from `general_dispatch_workers` (F-08).
+const GENERAL_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Periodic interval at which the receive task reaps idle sessions and
+/// compacts internal per-session maps even during quiet periods (F-08).
+const IDLE_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Maximum number of queued certificate deliveries awaiting listener callbacks
+/// before backpressure rejects new deliveries (F-08).
+const MAX_PENDING_CERT_DELIVERIES: usize = 256;
+
+fn shrink_hash_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > 64 && map.len() * 4 < map.capacity() {
+        map.shrink_to(map.len().max(16));
+    }
+}
+
 struct GeneralDispatchWorker {
     id: u64,
-    sender: mpsc::Sender<AuthMessage>,
+    sender: mpsc::Sender<Box<AuthMessage>>,
 }
 
 struct ActiveGeneralWorkerGuard(Arc<AtomicUsize>);
@@ -324,6 +342,7 @@ impl CertificateAuthorizationRegistration<'_> {
         {
             attempts.remove(&self.session_nonce);
         }
+        shrink_hash_map(&mut attempts);
         self.armed = false;
     }
 }
@@ -352,6 +371,9 @@ impl Drop for CertificateDeliveryWorkerGuard<'_> {
                 .send(Err(AuthError::TransportNotConnected(
                     "certificate delivery worker was cancelled".to_string(),
                 )));
+        }
+        if deliveries.queue.capacity() > 64 {
+            deliveries.queue.shrink_to(16);
         }
     }
 }
@@ -390,6 +412,7 @@ impl Drop for HandshakeWaiterRegistration {
         {
             waiters.remove(&self.session_nonce);
         }
+        shrink_hash_map(&mut waiters);
     }
 }
 
@@ -419,48 +442,85 @@ impl Drop for HandshakeCompletionRegistration {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         waiters.remove(&self.session_nonce);
+        shrink_hash_map(&mut waiters);
     }
 }
 
-/// Cleans up a leaked preliminary unauthenticated session if `initiate_handshake`
-/// fails or is cancelled before `complete_handshake` promotes it (P1-3).
-struct PendingHandshakeSessionGuard {
-    session_manager: Arc<RwLock<SessionManager>>,
+/// Cleans up a leaked preliminary unauthenticated session AND all associated
+/// per-session peer maps if `initiate_handshake` / `handle_initial_request`
+/// fails or is cancelled before promotion (P1-3, F-08).
+struct PendingHandshakeSessionGuard<W: WalletInterface + 'static> {
+    peer: Weak<PeerInner<W>>,
     session_nonce: String,
     armed: bool,
 }
 
-impl PendingHandshakeSessionGuard {
+impl<W: WalletInterface + 'static> PendingHandshakeSessionGuard<W> {
     fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
-impl Drop for PendingHandshakeSessionGuard {
+impl<W: WalletInterface + 'static> Drop for PendingHandshakeSessionGuard<W> {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        if let Ok(mut mgr) = self.session_manager.try_write() {
-            if mgr
-                .get_session(&self.session_nonce)
-                .is_some_and(|s| !s.is_authenticated)
-            {
-                mgr.remove_session(&self.session_nonce);
+        let Some(inner) = self.peer.upgrade() else {
+            return;
+        };
+        let try_removed = match inner.session_manager.try_write() {
+            Ok(mut mgr) => {
+                if mgr
+                    .get_session(&self.session_nonce)
+                    .is_some_and(|s| !s.is_authenticated)
+                {
+                    mgr.remove_session(&self.session_nonce);
+                    Some(true)
+                } else {
+                    Some(false)
+                }
             }
-        } else {
-            let mgr = self.session_manager.clone();
-            let nonce = self.session_nonce.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let mut guard = mgr.write().await;
-                    if guard
-                        .get_session(&nonce)
-                        .is_some_and(|s| !s.is_authenticated)
-                    {
-                        guard.remove_session(&nonce);
-                    }
-                });
+            Err(_) => None,
+        };
+        match try_removed {
+            Some(true) => {
+                Peer {
+                    inner,
+                    _receive_task_lifetime: None,
+                }
+                .cleanup_reaped_sessions_sync(std::slice::from_ref(&self.session_nonce));
+            }
+            Some(false) => {}
+            None => {
+                let weak_peer = self.peer.clone();
+                let nonce = self.session_nonce.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let Some(inner) = weak_peer.upgrade() else {
+                            return;
+                        };
+                        let removed = {
+                            let mut guard = inner.session_manager.write().await;
+                            if guard
+                                .get_session(&nonce)
+                                .is_some_and(|s| !s.is_authenticated)
+                            {
+                                guard.remove_session(&nonce);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if removed {
+                            Peer {
+                                inner,
+                                _receive_task_lifetime: None,
+                            }
+                            .cleanup_reaped_sessions_sync(std::slice::from_ref(&nonce));
+                        }
+                    });
+                }
             }
         }
     }
@@ -850,12 +910,42 @@ impl<W: WalletInterface + 'static> Peer<W> {
         mut transport_rx: mpsc::Receiver<AuthMessage>,
         mut shutdown: watch::Receiver<()>,
     ) {
+        enum ReceiveEvent {
+            Shutdown,
+            ReapTick,
+            Message(Option<Box<AuthMessage>>),
+        }
+
         tokio::spawn(async move {
+            let mut reap_interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + IDLE_SESSION_REAP_INTERVAL,
+                IDLE_SESSION_REAP_INTERVAL,
+            );
+            reap_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
             loop {
-                let message = tokio::select! {
+                let event = tokio::select! {
                     biased;
-                    _ = shutdown.changed() => break,
-                    message = transport_rx.recv() => message,
+                    _ = shutdown.changed() => ReceiveEvent::Shutdown,
+                    message = transport_rx.recv() => ReceiveEvent::Message(message.map(Box::new)),
+                    _ = reap_interval.tick() => ReceiveEvent::ReapTick,
+                };
+                let message = match event {
+                    ReceiveEvent::Shutdown => break,
+                    ReceiveEvent::ReapTick => {
+                        if let Some(inner) = peer.upgrade() {
+                            Peer {
+                                inner,
+                                _receive_task_lifetime: None,
+                            }
+                            .reap_idle_sessions()
+                            .await;
+                        } else {
+                            break;
+                        }
+                        continue;
+                    }
+                    ReceiveEvent::Message(message) => message,
                 };
                 let Some(message) = message else {
                     if let Some(inner) = peer.upgrade() {
@@ -871,6 +961,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
                     }
                     break;
                 };
+                let message = *message;
                 let Some(inner) = peer.upgrade() else {
                     break;
                 };
@@ -916,11 +1007,17 @@ impl<W: WalletInterface + 'static> Peer<W> {
                     }
                 };
 
+                let mut control_shutdown = shutdown.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let failed_message_type = message.message_type.clone();
                     let failed_request_id = Self::background_request_id(&message);
-                    if let Err(error) = peer_handle.dispatch_message(message).await {
+                    let result = tokio::select! {
+                        biased;
+                        _ = control_shutdown.changed() => return,
+                        result = peer_handle.dispatch_message(message) => result,
+                    };
+                    if let Err(error) = result {
                         peer_handle.report_background_error_with_context(
                             Some(failed_message_type),
                             failed_request_id,
@@ -956,7 +1053,8 @@ impl<W: WalletInterface + 'static> Peer<W> {
             })
     }
 
-    fn enqueue_general_message(&self, session_key: String, mut message: AuthMessage) {
+    fn enqueue_general_message(&self, session_key: String, message: AuthMessage) {
+        let mut message = Box::new(message);
         loop {
             let mut workers = self
                 .general_dispatch_workers
@@ -1008,7 +1106,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         &self,
         session_key: String,
         worker_id: u64,
-        mut receiver: mpsc::Receiver<AuthMessage>,
+        mut receiver: mpsc::Receiver<Box<AuthMessage>>,
     ) {
         let peer = Arc::downgrade(&self.inner);
         let mut shutdown = self.general_worker_shutdown.clone();
@@ -1022,10 +1120,41 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 let message = tokio::select! {
                     biased;
                     _ = shutdown.changed() => break,
-                    message = receiver.recv() => message,
-                };
-                let Some(message) = message else {
-                    break;
+                    res = tokio::time::timeout(GENERAL_WORKER_IDLE_TIMEOUT, receiver.recv()) => {
+                        match res {
+                            Ok(Some(msg)) => msg,
+                            Ok(None) => break,
+                            Err(_) => {
+                                // Idle timeout: close receiver and deregister under
+                                // `general_dispatch_workers` lock so a concurrent
+                                // `enqueue_general_message` either pushes before
+                                // `close()` (which we drain) or sees `Closed` and
+                                // spawns a fresh worker (F-08).
+                                let Some(inner) = peer.upgrade() else {
+                                    break;
+                                };
+                                {
+                                    let mut workers = inner
+                                        .general_dispatch_workers
+                                        .lock()
+                                        .expect("general dispatch workers lock poisoned");
+                                    receiver.close();
+                                    if workers
+                                        .get(&session_key)
+                                        .is_some_and(|worker| worker.id == worker_id)
+                                    {
+                                        workers.remove(&session_key);
+                                        shrink_hash_map(&mut workers);
+                                    }
+                                }
+                                if let Ok(late_msg) = receiver.try_recv() {
+                                    late_msg
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 };
                 let Some(inner) = peer.upgrade() else {
                     break;
@@ -1039,7 +1168,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 let result = tokio::select! {
                     biased;
                     _ = shutdown.changed() => break,
-                    result = peer_handle.dispatch_general_message(message) => result,
+                    result = peer_handle.dispatch_general_message(*message) => result,
                 };
                 if let Err(error) = result {
                     peer_handle.report_background_error_with_context(
@@ -1078,6 +1207,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
                     .is_some_and(|worker| worker.id == worker_id)
                 {
                     workers.remove(&session_key);
+                    shrink_hash_map(&mut workers);
                 }
             }
         });
@@ -1459,6 +1589,11 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 .certificate_deliveries
                 .lock()
                 .expect("certificate deliveries lock poisoned");
+            if deliveries.queue.len() >= MAX_PENDING_CERT_DELIVERIES {
+                return Err(AuthError::TransportError(format!(
+                    "certificate delivery queue at capacity ({MAX_PENDING_CERT_DELIVERIES}); rejecting delivery for {identity_key}"
+                )));
+            }
             deliveries.queue.push_back(CertificateDelivery {
                 identity_key: identity_key.to_string(),
                 certificates: certificates.to_vec(),
@@ -1486,6 +1621,9 @@ impl<W: WalletInterface + 'static> Peer<W> {
                     match deliveries.queue.pop_front() {
                         Some(delivery) => delivery,
                         None => {
+                            if deliveries.queue.capacity() > 64 {
+                                deliveries.queue.shrink_to(16);
+                            }
                             deliveries.running = false;
                             worker_guard.armed = false;
                             break;
@@ -1678,7 +1816,63 @@ impl<W: WalletInterface + 'static> Peer<W> {
         }
     }
 
-    async fn cleanup_reaped_sessions(&self, session_nonces: &[String]) {
+    /// Reap all idle-expired sessions and tear down their associated per-session
+    /// workers, waiters, and authorization state (F-08).
+    pub async fn reap_idle_sessions(&self) -> Vec<String> {
+        let reaped = self
+            .session_manager
+            .write()
+            .await
+            .reap_idle_sessions(now_ms());
+        self.cleanup_reaped_sessions_sync(&reaped);
+        reaped
+    }
+
+    /// Remove a single session from `SessionManager` and clean up all associated
+    /// per-session maps (`general_dispatch_workers`, `certificate_authorizations`,
+    /// handshake/validation waiters) (F-08).
+    async fn remove_session_and_cleanup(&self, session_nonce: &str) {
+        self.session_manager
+            .write()
+            .await
+            .remove_session(session_nonce);
+        self.cleanup_reaped_sessions_sync(&[session_nonce.to_string()]);
+    }
+
+    fn compact_internal_maps(&self) {
+        shrink_hash_map(
+            &mut self
+                .handshake_waiters
+                .lock()
+                .expect("handshake waiters lock poisoned"),
+        );
+        shrink_hash_map(
+            &mut self
+                .handshake_completion_waiters
+                .lock()
+                .expect("handshake completion waiters lock poisoned"),
+        );
+        shrink_hash_map(
+            &mut self
+                .general_dispatch_workers
+                .lock()
+                .expect("general dispatch workers lock poisoned"),
+        );
+        shrink_hash_map(
+            &mut self
+                .certificate_authorizations
+                .lock()
+                .expect("certificate authorizations lock poisoned"),
+        );
+        shrink_hash_map(
+            &mut self
+                .certificate_validation_waiters
+                .lock()
+                .expect("certificate-validation waiters lock poisoned"),
+        );
+    }
+
+    fn cleanup_reaped_sessions_sync(&self, session_nonces: &[String]) {
         if session_nonces.is_empty() {
             return;
         }
@@ -1719,6 +1913,11 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 .remove(session_nonce);
             self.resolve_certificate_validation(session_nonce);
         }
+        self.compact_internal_maps();
+    }
+
+    async fn cleanup_reaped_sessions(&self, session_nonces: &[String]) {
+        self.cleanup_reaped_sessions_sync(session_nonces);
     }
 
     async fn finish_certificate_exchange(
@@ -2284,7 +2483,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         // Guard removes the preliminary unauthenticated session if this future
         // fails, times out, or is cancelled before `complete_handshake` promotes it.
         let mut pending_session_guard = PendingHandshakeSessionGuard {
-            session_manager: self.session_manager.clone(),
+            peer: Arc::downgrade(&self.inner),
             session_nonce: session_nonce.clone(),
             armed: true,
         };
@@ -2341,10 +2540,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
 
         // Send the request
         if let Err(err) = self.transport.send(initial_request).await {
-            self.session_manager
-                .write()
-                .await
-                .remove_session(&session_nonce);
+            self.remove_session_and_cleanup(&session_nonce).await;
             pending_session_guard.disarm();
             return Err(err);
         }
@@ -2355,20 +2551,14 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let response = match tokio::time::timeout(Duration::from_secs(30), response_rx).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
-                self.session_manager
-                    .write()
-                    .await
-                    .remove_session(&session_nonce);
+                self.remove_session_and_cleanup(&session_nonce).await;
                 pending_session_guard.disarm();
                 return Err(AuthError::TransportNotConnected(
                     "handshake response waiter closed".to_string(),
                 ));
             }
             Err(_) => {
-                self.session_manager
-                    .write()
-                    .await
-                    .remove_session(&session_nonce);
+                self.remove_session_and_cleanup(&session_nonce).await;
                 pending_session_guard.disarm();
                 return Err(AuthError::Timeout("handshake timeout".to_string()));
             }
@@ -2384,14 +2574,20 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 // Only remove if still unauthenticated; if transport authentication
                 // succeeded and certificate validation later failed, drop guard
                 // does not clobber an authenticated session, or keep existing behavior.
-                {
+                let removed = {
                     let mut mgr = self.session_manager.write().await;
                     if mgr
                         .get_session(&session_nonce)
                         .is_some_and(|s| !s.is_authenticated)
                     {
                         mgr.remove_session(&session_nonce);
+                        true
+                    } else {
+                        false
                     }
+                };
+                if removed {
+                    self.cleanup_reaped_sessions_sync(std::slice::from_ref(&session_nonce));
                 }
                 pending_session_guard.disarm();
                 Err(err)
@@ -2428,6 +2624,12 @@ impl<W: WalletInterface + 'static> Peer<W> {
             .ok_or_else(|| {
                 AuthError::InvalidMessage("missing or empty initialNonce in initialResponse".into())
             })?;
+        if peer_nonce.len() > MAX_AUTH_NONCE_BYTES {
+            return Err(AuthError::InvalidMessage(format!(
+                "initialNonce in initialResponse exceeds maximum length ({} > {MAX_AUTH_NONCE_BYTES} bytes)",
+                peer_nonce.len()
+            )));
+        }
         let pending_session = self
             .session_manager
             .read()
@@ -2513,6 +2715,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
 
         // Write lock: claim peer_nonce against replay, promote session to
         // authenticated, refresh activity timestamp, and reap idle sessions.
+        let mut cap_exceeded = false;
         let reaped = {
             let mut mgr = self.session_manager.write().await;
             let now = now_ms();
@@ -2532,21 +2735,29 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 }
                 MarkSeen::CapExceeded => {
                     mgr.remove_session(session_nonce);
+                    cap_exceeded = true;
+                }
+            }
+            if !cap_exceeded {
+                if !mgr.update_session(session_nonce, session.clone()) {
                     return Err(AuthError::SessionNotFound(format!(
-                        "session replay cache exhausted for nonce: {}",
+                        "session evicted during handshake for nonce: {}",
                         session_nonce
                     )));
                 }
+                mgr.touch(session_nonce, now);
+                mgr.reap_idle(now)
+            } else {
+                Vec::new()
             }
-            if !mgr.update_session(session_nonce, session.clone()) {
-                return Err(AuthError::SessionNotFound(format!(
-                    "session evicted during handshake for nonce: {}",
-                    session_nonce
-                )));
-            }
-            mgr.touch(session_nonce, now);
-            mgr.reap_idle(now)
         };
+        if cap_exceeded {
+            self.cleanup_reaped_sessions_sync(&[session_nonce.to_string()]);
+            return Err(AuthError::SessionNotFound(format!(
+                "session replay cache exhausted for nonce: {}",
+                session_nonce
+            )));
+        }
         self.cleanup_reaped_sessions(&reaped).await;
         // Wake any inbound frames (e.g., immediate `certificateResponse`) that
         // arrived while `complete_handshake` was finishing signature verification.
@@ -2768,12 +2979,18 @@ impl<W: WalletInterface + 'static> Peer<W> {
         }
 
         // A signed, session-bound certificateRequest is replay-protected just
-        // like a general message: require a per-message nonce.
+        // like a general message: require a bounded per-message nonce.
         let msg_nonce = msg.nonce.as_deref().unwrap_or("");
         if msg_nonce.is_empty() {
             return Err(AuthError::InvalidMessage(format!(
                 "missing per-message nonce in certificateRequest from: {}",
                 msg.identity_key
+            )));
+        }
+        if msg_nonce.len() > MAX_AUTH_NONCE_BYTES {
+            return Err(AuthError::InvalidMessage(format!(
+                "certificateRequest nonce exceeds maximum length ({} > {MAX_AUTH_NONCE_BYTES} bytes)",
+                msg_nonce.len()
             )));
         }
 
@@ -2871,6 +3088,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         }
 
         // Anti-replay gate + responder promotion (after signature verification).
+        let mut cap_exceeded = false;
         {
             let mut mgr = self.session_manager.write().await;
             match mgr.mark_message_seen(&session.session_nonce, msg_nonce, now) {
@@ -2896,12 +3114,16 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 }
                 MarkSeen::CapExceeded => {
                     mgr.remove_session(&session.session_nonce);
-                    return Err(AuthError::SessionNotFound(format!(
-                        "session replay cache capacity reached for nonce: {}",
-                        your_nonce
-                    )));
+                    cap_exceeded = true;
                 }
             }
+        }
+        if cap_exceeded {
+            self.cleanup_reaped_sessions_sync(std::slice::from_ref(&session.session_nonce));
+            return Err(AuthError::SessionNotFound(format!(
+                "session replay cache capacity reached for nonce: {}",
+                your_nonce
+            )));
         }
 
         // Observer channel: non-blocking. Use canonical verified session identity.
@@ -2946,12 +3168,18 @@ impl<W: WalletInterface + 'static> Peer<W> {
         }
 
         // A signed, session-bound certificateResponse is replay-protected just
-        // like a certificateRequest/general message: require a per-message nonce.
+        // like a certificateRequest/general message: require a bounded per-message nonce.
         let msg_nonce = msg.nonce.as_deref().unwrap_or("");
         if msg_nonce.is_empty() {
             return Err(AuthError::InvalidMessage(format!(
                 "missing per-message nonce in certificateResponse from: {}",
                 msg.identity_key
+            )));
+        }
+        if msg_nonce.len() > MAX_AUTH_NONCE_BYTES {
+            return Err(AuthError::InvalidMessage(format!(
+                "certificateResponse nonce exceeds maximum length ({} > {MAX_AUTH_NONCE_BYTES} bytes)",
+                msg_nonce.len()
             )));
         }
 
@@ -3050,6 +3278,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         }
 
         // Anti-replay gate + responder promotion (after signature verification).
+        let mut cap_exceeded = false;
         {
             let mut mgr = self.session_manager.write().await;
             match mgr.mark_message_seen(&session.session_nonce, msg_nonce, now) {
@@ -3075,12 +3304,16 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 }
                 MarkSeen::CapExceeded => {
                     mgr.remove_session(&session.session_nonce);
-                    return Err(AuthError::SessionNotFound(format!(
-                        "session replay cache capacity reached for nonce: {}",
-                        your_nonce
-                    )));
+                    cap_exceeded = true;
                 }
             }
+        }
+        if cap_exceeded {
+            self.cleanup_reaped_sessions_sync(std::slice::from_ref(&session.session_nonce));
+            return Err(AuthError::SessionNotFound(format!(
+                "session replay cache capacity reached for nonce: {}",
+                your_nonce
+            )));
         }
 
         let certs = msg
@@ -3214,7 +3447,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
             reaped
         };
         let mut pending_session_guard = PendingHandshakeSessionGuard {
-            session_manager: Arc::clone(&self.session_manager),
+            peer: Arc::downgrade(&self.inner),
             session_nonce: session_nonce.clone(),
             armed: true,
         };
@@ -3348,6 +3581,12 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 msg.identity_key
             )));
         }
+        if msg_nonce.len() > MAX_AUTH_NONCE_BYTES {
+            return Err(AuthError::InvalidMessage(format!(
+                "general message nonce exceeds maximum length ({} > {MAX_AUTH_NONCE_BYTES} bytes)",
+                msg_nonce.len()
+            )));
+        }
 
         // Verify session exists AND is not idle-expired.
         let now = now_ms();
@@ -3371,7 +3610,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         Ok((session, peer_pubkey))
     }
 
-    pub async fn verify_general_message(&self, msg: AuthMessage) -> Result<(), AuthError> {
+    pub async fn verify_general_message(&self, mut msg: AuthMessage) -> Result<(), AuthError> {
         // P1-3: Enforce current-version general message envelope.
         if msg.version != AUTH_VERSION || msg.message_type != MessageType::General {
             return Err(AuthError::InvalidMessage(format!(
@@ -3379,9 +3618,13 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 AUTH_VERSION, msg.version, msg.message_type
             )));
         }
-        let your_nonce = msg.your_nonce.as_deref().ok_or_else(|| {
-            AuthError::InvalidMessage("missing yourNonce in general message".to_string())
-        })?;
+        let your_nonce = msg
+            .your_nonce
+            .as_deref()
+            .ok_or_else(|| {
+                AuthError::InvalidMessage("missing yourNonce in general message".to_string())
+            })?
+            .to_string();
         let (session, peer_pubkey) = self.resolve_general_message_session(&msg).await?;
         if !Self::session_accepts_signed_inbound(&session) {
             return Err(AuthError::NotAuthenticated(format!(
@@ -3400,15 +3643,17 @@ impl<W: WalletInterface + 'static> Peer<W> {
             ));
         }
 
-        self.verify_general_message_with_session(msg, &session, &peer_pubkey)
-            .await
+        let payload = msg.payload.take().unwrap_or_default();
+        self.verify_general_message_signature_with_data(&msg, payload, &session, &peer_pubkey)
+            .await?;
+        self.mark_general_message_seen(&msg, &session).await
     }
 
     /// Verify an HTTP general request while distinguishing certificate policy
     /// refusal from malformed, forged, replayed, or session-mismatched input.
     pub async fn verify_general_message_for_http(
         &self,
-        msg: AuthMessage,
+        mut msg: AuthMessage,
     ) -> Result<GeneralMessageVerification, AuthError> {
         if msg.version != AUTH_VERSION || msg.message_type != MessageType::General {
             return Err(AuthError::InvalidMessage(
@@ -3423,9 +3668,13 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 "HTTP general message contains certificate or handshake fields".to_string(),
             ));
         }
-        let your_nonce = msg.your_nonce.as_deref().ok_or_else(|| {
-            AuthError::InvalidMessage("missing yourNonce in general message".to_string())
-        })?;
+        let your_nonce = msg
+            .your_nonce
+            .as_deref()
+            .ok_or_else(|| {
+                AuthError::InvalidMessage("missing yourNonce in general message".to_string())
+            })?
+            .to_string();
         let http_request_id: [u8; 32] = msg
             .payload
             .as_deref()
@@ -3444,7 +3693,8 @@ impl<W: WalletInterface + 'static> Peer<W> {
             )));
         }
 
-        self.verify_general_message_signature(&msg, &session, &peer_pubkey)
+        let payload = msg.payload.take().unwrap_or_default();
+        self.verify_general_message_signature_with_data(&msg, payload, &session, &peer_pubkey)
             .await?;
         self.mark_general_message_seen(&msg, &session).await?;
 
@@ -3534,13 +3784,13 @@ impl<W: WalletInterface + 'static> Peer<W> {
 
     async fn verify_general_message_with_session(
         &self,
-        msg: AuthMessage,
+        msg: &AuthMessage,
         session: &PeerSession,
         peer_pubkey: &crate::primitives::public_key::PublicKey,
     ) -> Result<(), AuthError> {
-        self.verify_general_message_signature(&msg, session, peer_pubkey)
+        self.verify_general_message_signature(msg, session, peer_pubkey)
             .await?;
-        self.mark_general_message_seen(&msg, session).await
+        self.mark_general_message_seen(msg, session).await
     }
 
     async fn verify_general_message_signature(
@@ -3549,17 +3799,26 @@ impl<W: WalletInterface + 'static> Peer<W> {
         session: &PeerSession,
         peer_pubkey: &crate::primitives::public_key::PublicKey,
     ) -> Result<(), AuthError> {
-        let msg_nonce = msg.nonce.as_deref().unwrap_or("");
-
-        // Verify signature
         let payload = msg.payload.clone().unwrap_or_default();
+        self.verify_general_message_signature_with_data(msg, payload, session, peer_pubkey)
+            .await
+    }
+
+    async fn verify_general_message_signature_with_data(
+        &self,
+        msg: &AuthMessage,
+        payload: Vec<u8>,
+        session: &PeerSession,
+        peer_pubkey: &crate::primitives::public_key::PublicKey,
+    ) -> Result<(), AuthError> {
+        let msg_nonce = msg.nonce.as_deref().unwrap_or("");
         let key_id = format!("{} {}", msg_nonce, session.session_nonce);
 
         let verify_result = self
             .wallet
             .verify_signature(
                 VerifySignatureArgs {
-                    data: Some(payload.clone()),
+                    data: Some(payload),
                     hash_to_directly_verify: None,
                     signature: msg.signature.clone().unwrap_or_default(),
                     protocol_id: Protocol {
@@ -3602,34 +3861,41 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let now = now_ms();
 
         // Anti-replay gate + responder promotion (AFTER signature verification).
-        let mut mgr = self.session_manager.write().await;
-        match mgr.mark_message_seen(&session.session_nonce, msg_nonce, now) {
-            MarkSeen::Fresh => {
-                if let Some(s) = mgr.get_session_mut(&session.session_nonce) {
-                    if !s.is_authenticated && !s.peer_nonce.is_empty() {
-                        s.is_authenticated = true;
+        let mut cap_exceeded = false;
+        {
+            let mut mgr = self.session_manager.write().await;
+            match mgr.mark_message_seen(&session.session_nonce, msg_nonce, now) {
+                MarkSeen::Fresh => {
+                    if let Some(s) = mgr.get_session_mut(&session.session_nonce) {
+                        if !s.is_authenticated && !s.peer_nonce.is_empty() {
+                            s.is_authenticated = true;
+                        }
                     }
                 }
+                MarkSeen::Replay => {
+                    return Err(AuthError::ReplayDetected(format!(
+                        "duplicate general message nonce on session from {}",
+                        msg.identity_key
+                    )));
+                }
+                MarkSeen::SessionGone => {
+                    return Err(AuthError::SessionNotFound(format!(
+                        "session evicted during verify for nonce: {}",
+                        your_nonce
+                    )));
+                }
+                MarkSeen::CapExceeded => {
+                    mgr.remove_session(&session.session_nonce);
+                    cap_exceeded = true;
+                }
             }
-            MarkSeen::Replay => {
-                return Err(AuthError::ReplayDetected(format!(
-                    "duplicate general message nonce on session from {}",
-                    msg.identity_key
-                )));
-            }
-            MarkSeen::SessionGone => {
-                return Err(AuthError::SessionNotFound(format!(
-                    "session evicted during verify for nonce: {}",
-                    your_nonce
-                )));
-            }
-            MarkSeen::CapExceeded => {
-                mgr.remove_session(&session.session_nonce);
-                return Err(AuthError::SessionNotFound(format!(
-                    "session replay cache capacity reached for nonce: {}",
-                    your_nonce
-                )));
-            }
+        }
+        if cap_exceeded {
+            self.cleanup_reaped_sessions_sync(std::slice::from_ref(&session.session_nonce));
+            return Err(AuthError::SessionNotFound(format!(
+                "session replay cache capacity reached for nonce: {}",
+                your_nonce
+            )));
         }
 
         Ok(())
@@ -3677,7 +3943,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         peer_pubkey: &crate::primitives::public_key::PublicKey,
     ) -> Result<(), AuthError> {
         // The dispatch path already resolved and gate-checked this session.
-        self.verify_general_message_with_session(msg.clone(), &session, peer_pubkey)
+        self.verify_general_message_with_session(&msg, &session, peer_pubkey)
             .await?;
         self.deliver_general_message(msg)
     }
@@ -4957,8 +5223,8 @@ mod tests {
         };
 
         let (worker_tx, worker_rx) = mpsc::channel(MAX_QUEUED_GENERAL_PER_SESSION);
-        worker_tx.try_send(queued_message(1)).unwrap();
-        worker_tx.try_send(queued_message(2)).unwrap();
+        worker_tx.try_send(Box::new(queued_message(1))).unwrap();
+        worker_tx.try_send(Box::new(queued_message(2))).unwrap();
         let worker_id = receiver
             .general_dispatch_worker_id
             .fetch_add(1, Ordering::Relaxed);
@@ -10236,5 +10502,186 @@ mod tests {
             }
             assert_eq!(verifier.wallet.decrypt_calls.load(Ordering::SeqCst), 0);
         }
+    }
+
+    /// F-07 regression: `verify_general_message` rejects oversized `msg.nonce`
+    /// (> MAX_AUTH_NONCE_BYTES) before touching session replay state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_verify_general_message_rejects_oversized_nonce() {
+        let (peer_a, peer_b, identity_b) = authenticated_pair().await;
+        let identity_a = wallet_identity(&peer_a.wallet).await;
+        let session_a = bounded(peer_a.get_authenticated_session(&identity_b))
+            .await
+            .unwrap();
+        let session_nonce_b = session_a.peer_nonce.clone();
+        assert!(!session_nonce_b.is_empty());
+
+        let before_seen = peer_b
+            .session_manager
+            .read()
+            .await
+            .seen_nonce_count(&session_nonce_b);
+
+        let oversized_msg = AuthMessage {
+            version: AUTH_VERSION.to_string(),
+            message_type: MessageType::General,
+            identity_key: identity_a,
+            nonce: Some("x".repeat(MAX_AUTH_NONCE_BYTES + 1)),
+            your_nonce: Some(session_nonce_b.clone()),
+            initial_nonce: None,
+            certificates: None,
+            requested_certificates: None,
+            payload: Some(b"hello".to_vec()),
+            signature: Some(vec![0u8; 64]),
+        };
+
+        let err = peer_b
+            .verify_general_message(oversized_msg)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthError::InvalidMessage(_)),
+            "expected InvalidMessage for oversized nonce, got: {err:?}"
+        );
+        assert_eq!(
+            peer_b
+                .session_manager
+                .read()
+                .await
+                .seen_nonce_count(&session_nonce_b),
+            before_seen
+        );
+    }
+
+    /// F-08 regression: hitting `MarkSeen::CapExceeded` removes the session AND
+    /// cleans up its `general_dispatch_workers` and `certificate_authorizations` entries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_cap_exceeded_cleans_up_worker_and_certificate_authorizations() {
+        let wallet_a = TestWallet::new(PrivateKey::from_random().unwrap());
+        let wallet_b = TestWallet::new(PrivateKey::from_random().unwrap());
+        let identity_a = wallet_identity(&wallet_a).await;
+        let identity_b = wallet_identity(&wallet_b).await;
+
+        let (transport_a, transport_b) = create_mock_transport_pair();
+        let peer_a = Peer::new(wallet_a, transport_a);
+        // Cap of 1 seen nonce per session so the 2nd general message hits CapExceeded.
+        let peer_b = Peer::with_session_manager(
+            wallet_b,
+            transport_b,
+            SessionManager::with_config(
+                crate::auth::session_manager::DEFAULT_SESSION_IDLE_TTL_MS,
+                1,
+            ),
+        );
+
+        let session_a = bounded(peer_a.get_authenticated_session(&identity_b))
+            .await
+            .unwrap();
+        let session_nonce_b = session_a.peer_nonce.clone();
+        assert!(!session_nonce_b.is_empty());
+
+        // Seed auxiliary per-session maps that must be torn down on CapExceeded.
+        let (dummy_tx, _dummy_rx) = mpsc::channel(1);
+        peer_b
+            .inner
+            .general_dispatch_workers
+            .lock()
+            .unwrap()
+            .insert(
+                session_nonce_b.clone(),
+                GeneralDispatchWorker {
+                    id: 999,
+                    sender: dummy_tx,
+                },
+            );
+        peer_b
+            .inner
+            .certificate_authorizations
+            .lock()
+            .unwrap()
+            .insert(
+                session_nonce_b.clone(),
+                Arc::new(CertificateAuthorizationAttempt {
+                    kind: StdMutex::new(CertificateRefusalKind::Pending),
+                }),
+            );
+
+        // 1st valid message fills the seen-nonce cap (1/1).
+        let msg1 = signed_general_message(
+            &peer_a.wallet,
+            identity_a.clone(),
+            &identity_b,
+            session_nonce_b.clone(),
+            b"first".to_vec(),
+        )
+        .await;
+        peer_b.verify_general_message(msg1).await.unwrap();
+
+        // 2nd valid message exceeds cap -> session + auxiliary maps must be cleaned up.
+        let msg2 = signed_general_message(
+            &peer_a.wallet,
+            identity_a,
+            &identity_b,
+            session_nonce_b.clone(),
+            b"second".to_vec(),
+        )
+        .await;
+        let err = peer_b.verify_general_message(msg2).await.unwrap_err();
+        assert!(
+            matches!(err, AuthError::SessionNotFound(_)),
+            "expected SessionNotFound on CapExceeded, got: {err:?}"
+        );
+        assert!(
+            !peer_b
+                .session_manager
+                .read()
+                .await
+                .has_session(&session_nonce_b),
+            "session should be removed on CapExceeded"
+        );
+        assert!(
+            !peer_b
+                .inner
+                .general_dispatch_workers
+                .lock()
+                .unwrap()
+                .contains_key(&session_nonce_b),
+            "general_dispatch_workers entry must be cleaned up on CapExceeded"
+        );
+        assert!(
+            !peer_b
+                .inner
+                .certificate_authorizations
+                .lock()
+                .unwrap()
+                .contains_key(&session_nonce_b),
+            "certificate_authorizations entry must be cleaned up on CapExceeded"
+        );
+    }
+
+    /// F-08 regression: dropping `Peer` shuts down its background receive task
+    /// and releases `PeerInner` (`Weak::strong_count() == 0`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_peer_drops_cleanly_without_reference_cycle() {
+        let wallet = TestWallet::new(PrivateKey::from_random().unwrap());
+        let (transport, _other) = create_mock_transport_pair();
+        let peer = Peer::new(wallet, transport);
+        let weak = Arc::downgrade(&peer.inner);
+
+        drop(peer);
+
+        let mut freed = false;
+        for _ in 0..100 {
+            if weak.strong_count() == 0 {
+                freed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            freed,
+            "PeerInner must be freed promptly after Peer is dropped (strong_count={})",
+            weak.strong_count()
+        );
     }
 }

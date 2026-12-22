@@ -339,16 +339,20 @@ impl LookupResolver {
                     .trim()
                     .to_ascii_lowercase();
 
+                const MAX_LOOKUP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
                 let answer = if mime_essence == "application/octet-stream" {
-                    let bytes = response
-                        .bytes()
-                        .await
-                        .map_err(|e| ServicesError::Http(e.to_string()))?;
+                    let bytes =
+                        crate::http_client::read_bounded_bytes(response, MAX_LOOKUP_RESPONSE_BYTES)
+                            .await
+                            .map_err(ServicesError::Http)?;
                     self.parse_binary_response(&bytes)?
                 } else {
-                    response
-                        .json::<LookupAnswer>()
-                        .await
+                    let bytes =
+                        crate::http_client::read_bounded_bytes(response, MAX_LOOKUP_RESPONSE_BYTES)
+                            .await
+                            .map_err(ServicesError::Http)?;
+                    serde_json::from_slice::<LookupAnswer>(&bytes)
                         .map_err(|e| ServicesError::Serialization(e.to_string()))?
                 };
 
