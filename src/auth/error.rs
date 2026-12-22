@@ -85,4 +85,16 @@ pub enum AuthError {
         max_attempts: u32,
         message: String,
     },
+
+    /// Structured non-authenticated or non-2xx HTTP status response from the transport layer.
+    ///
+    /// Preserves the HTTP status code, optional `Retry-After` header, and a bounded
+    /// response body preview so downstream clients can handle 401/429/502/503/504
+    /// programmatically without parsing error strings.
+    #[error("HTTP {status}: {body}")]
+    HttpStatus {
+        status: u16,
+        retry_after: Option<String>,
+        body: String,
+    },
 }

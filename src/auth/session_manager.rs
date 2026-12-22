@@ -32,13 +32,21 @@ use super::types::PeerSession;
 /// and re-handshakes (mirroring TS AuthFetch.ts:268-283).
 pub const DEFAULT_SESSION_IDLE_TTL_MS: u64 = 15 * 60 * 1000;
 
-/// Default per-session cap on remembered message nonces (FIFO eviction).
+/// Default per-session cap on remembered message nonces (fail-closed, matching TS 100,000 cap).
 ///
-/// Bounds memory for a long-lived busy session. Only signature-verified
-/// messages ever reach the seen-set, so an attacker cannot inflate it; a real
-/// peer would have to legitimately send this many messages to slide the window,
-/// and the idle TTL frees the whole set on reap.
-pub const DEFAULT_SEEN_NONCE_CAP: usize = 10_000;
+/// Bounds memory for a long-lived busy session without sliding a replay window:
+/// once the cap is reached, [`SessionManager::mark_message_seen`] returns
+/// [`MarkSeen::CapExceeded`] so the peer fails closed and forces re-handshake
+/// rather than forgetting previously accepted nonces.
+pub const DEFAULT_SEEN_NONCE_CAP: usize = 100_000;
+
+/// Global cap on remembered `(identity_key, initial_nonce)` pairs for `initialRequest`
+/// anti-replay protection (matches TS `SessionManager.ts`).
+pub const MAX_INITIAL_REQUEST_NONCES_GLOBAL: usize = 100_000;
+
+/// Per-identity cap on remembered `initial_nonce` values for `initialRequest`
+/// anti-replay protection (matches TS `SessionManager.ts`).
+pub const MAX_INITIAL_REQUEST_NONCES_PER_IDENTITY: usize = 256;
 
 /// Outcome of an anti-replay check-and-insert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +57,8 @@ pub enum MarkSeen {
     Replay,
     /// The session no longer exists (never added, or reaped) — reject.
     SessionGone,
+    /// The per-session seen-nonce cap has been reached — fail closed and require re-handshake.
+    CapExceeded,
 }
 
 /// Per-session anti-replay + activity bookkeeping.
@@ -64,8 +74,6 @@ struct SessionMeta {
     last_used_order: u64,
     /// Membership set of message nonces for O(1) replay detection.
     seen: HashSet<String>,
-    /// Insertion order, so the oldest nonce can be FIFO-evicted at the cap.
-    order: VecDeque<String>,
 }
 
 /// Manages authenticated peer sessions with dual-index tracking.
@@ -92,6 +100,13 @@ pub struct SessionManager {
     seen_nonce_cap: usize,
     /// Monotonic activity counter. Internal only; it never reaches the wire.
     activity_sequence: u64,
+    /// Bounded `(identity_key, initial_nonce) -> first_seen_ms` set preventing
+    /// `initialRequest` replays (BRC-31 conformance vector .14, TS SessionManager parity).
+    initial_request_nonces: HashMap<(String, String), u64>,
+    /// Global FIFO insertion order for `initial_request_nonces` bounding.
+    initial_request_order: VecDeque<(String, String)>,
+    /// Per-identity FIFO insertion order for `initial_request_nonces` bounding.
+    initial_request_per_identity: HashMap<String, VecDeque<String>>,
 }
 
 impl SessionManager {
@@ -103,8 +118,7 @@ impl SessionManager {
     /// Create a new empty SessionManager with an explicit idle TTL and
     /// per-session replay seen-set cap. Used by tests and by callers that want
     /// a different reaping policy. A zero cap is normalized to one: accepting
-    /// zero verbatim would evict every nonce immediately and disable replay
-    /// protection.
+    /// zero verbatim would disable replay protection.
     pub fn with_config(idle_ttl_ms: u64, seen_nonce_cap: usize) -> Self {
         SessionManager {
             nonce_to_session: HashMap::new(),
@@ -113,6 +127,9 @@ impl SessionManager {
             idle_ttl_ms,
             seen_nonce_cap: seen_nonce_cap.max(1),
             activity_sequence: 0,
+            initial_request_nonces: HashMap::new(),
+            initial_request_order: VecDeque::new(),
+            initial_request_per_identity: HashMap::new(),
         }
     }
 
@@ -138,26 +155,41 @@ impl SessionManager {
             .insert(nonce);
     }
 
-    /// Add and touch a session while enforcing a hard live-session limit.
+    /// Fallibly add and touch a session while enforcing a hard live-session limit
+    /// and protecting authenticated sessions from unauthenticated eviction.
     ///
-    /// At capacity, the least-recently-used existing session is evicted before
-    /// the incoming session is inserted, so abandoned sessions can never make
-    /// a legitimate new handshake fail admission. Returns evicted nonces for
-    /// cleanup of nonce-keyed state owned by `Peer`.
-    pub fn add_session_capped(
+    /// - When admitting an **unauthenticated** session (`!session.is_authenticated`):
+    ///   only evicts unauthenticated LRU sessions. If all slots are occupied by
+    ///   authenticated sessions, refuses admission (`None`) instead of evicting
+    ///   any authenticated session (TS `SessionManager.ts` parity).
+    /// - When admitting an **authenticated** session: evicts unauthenticated LRU
+    ///   sessions first, and only falls back to authenticated LRU sessions if
+    ///   no unauthenticated sessions exist.
+    ///
+    /// Returns `Some(evicted_nonces)` when the session was admitted, or `None`
+    /// if admission was refused to protect authenticated sessions.
+    pub fn try_add_session_capped(
         &mut self,
         session: PeerSession,
         now_ms: u64,
         max_sessions: usize,
-    ) -> Vec<String> {
+    ) -> Option<Vec<String>> {
         assert!(max_sessions > 0, "session cap must be non-zero");
         let incoming_nonce = session.session_nonce.clone();
+        let incoming_authenticated = session.is_authenticated;
         let mut evicted = Vec::new();
         while !self.nonce_to_session.contains_key(&incoming_nonce)
             && self.session_count() >= max_sessions
         {
-            let Some(lru_nonce) = self.least_recently_used_nonce() else {
-                break;
+            let candidate = if incoming_authenticated {
+                self.least_recently_used_nonce_filtered(false)
+                    .or_else(|| self.least_recently_used_nonce_filtered(true))
+            } else {
+                // Unauthenticated incoming sessions must NEVER evict authenticated sessions.
+                self.least_recently_used_nonce_filtered(false)
+            };
+            let Some(lru_nonce) = candidate else {
+                return None;
             };
             if self.remove_session(&lru_nonce).is_some() {
                 evicted.push(lru_nonce);
@@ -165,13 +197,31 @@ impl SessionManager {
         }
         self.add_session(session);
         self.touch(&incoming_nonce, now_ms);
-        evicted
+        Some(evicted)
     }
 
-    fn least_recently_used_nonce(&self) -> Option<String> {
+    /// Add and touch a session while enforcing a hard live-session limit.
+    ///
+    /// Protects authenticated sessions from eviction by unauthenticated sessions:
+    /// if the table is full of authenticated sessions and the incoming session is
+    /// unauthenticated, admission is refused (returns empty `Vec` without inserting
+    /// or evicting). Returns evicted nonces for cleanup of nonce-keyed state owned
+    /// by `Peer`.
+    pub fn add_session_capped(
+        &mut self,
+        session: PeerSession,
+        now_ms: u64,
+        max_sessions: usize,
+    ) -> Vec<String> {
+        self.try_add_session_capped(session, now_ms, max_sessions)
+            .unwrap_or_default()
+    }
+
+    fn least_recently_used_nonce_filtered(&self, is_authenticated: bool) -> Option<String> {
         self.nonce_to_session
-            .keys()
-            .min_by_key(|nonce| {
+            .iter()
+            .filter(|(_, session)| session.is_authenticated == is_authenticated)
+            .min_by_key(|(nonce, _)| {
                 (
                     self.session_meta
                         .get(*nonce)
@@ -180,7 +230,7 @@ impl SessionManager {
                     nonce.as_str(),
                 )
             })
-            .cloned()
+            .map(|(nonce, _)| nonce.clone())
     }
 
     /// Number of live sessions, for bounds tests and diagnostics.
@@ -209,12 +259,25 @@ impl SessionManager {
         }
     }
 
-    /// Get the most recently active session for an identity key.
+    fn session_selection_rank(&self, session: &PeerSession) -> (bool, bool, u64, u64) {
+        let meta = self.session_meta.get(&session.session_nonce);
+        let last_used_ms = meta.map(|m| m.last_used_ms).unwrap_or(0);
+        let last_used_order = meta.map(|m| m.last_used_order).unwrap_or(0);
+        let certs_ready = !session.certificates_required || session.certificates_validated;
+        (
+            session.is_authenticated,
+            certs_ready,
+            last_used_ms,
+            last_used_order,
+        )
+    }
+
+    /// Get the best session for a nonce or identity key.
     ///
-    /// Matches TS SDK SessionManager.getSession() behavior: if the identifier
-    /// is a session nonce, returns that exact session. If it is an identity key,
-    /// returns the session with the greatest Rust `last_used_ms`, matching the
-    /// TS SDK's greatest `lastUpdate` selection. Ties retain insertion order.
+    /// If `identifier` is a session nonce, returns that exact session.
+    /// If it is an identity key, prefers authenticated sessions over unauthenticated
+    /// sessions (preventing unauthenticated `initialRequest` shadowing), then
+    /// certificate-ready sessions, then most recently active sessions.
     pub fn get_session_by_identifier(&self, identifier: &str) -> Option<&PeerSession> {
         // Try as direct nonce first
         if let Some(session) = self.nonce_to_session.get(identifier) {
@@ -223,16 +286,12 @@ impl SessionManager {
 
         // Try as identity key
         let nonces = self.identity_to_nonces.get(identifier)?;
-        let mut best: Option<(&PeerSession, u64)> = None;
+        let mut best: Option<(&PeerSession, (bool, bool, u64, u64))> = None;
         for nonce in nonces {
             if let Some(session) = self.nonce_to_session.get(nonce) {
-                let last_used_ms = self
-                    .session_meta
-                    .get(nonce)
-                    .map(|meta| meta.last_used_ms)
-                    .unwrap_or(0);
-                if best.is_none_or(|(_, best_last_used)| last_used_ms > best_last_used) {
-                    best = Some((session, last_used_ms));
+                let rank = self.session_selection_rank(session);
+                if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                    best = Some((session, rank));
                 }
             }
         }
@@ -308,11 +367,6 @@ impl SessionManager {
 
     // -----------------------------------------------------------------------
     // Anti-replay + idle-TTL eviction (receiver-side, wire-compatible).
-    //
-    // These are STRICTLY-BETTER additions over the TS reference, which tracks
-    // `lastUpdate` but never reaps and has no per-message replay set. The clock
-    // is injected (`now_ms`) so this module stays pure / wasm-safe — the
-    // network-gated `Peer` supplies the wall clock.
     // -----------------------------------------------------------------------
 
     /// Record activity on an existing session, creating its metadata if absent
@@ -333,7 +387,6 @@ impl SessionManager {
                 last_used_ms: now_ms,
                 last_used_order,
                 seen: HashSet::new(),
-                order: VecDeque::new(),
             });
         meta.last_used_ms = now_ms;
         meta.last_used_order = last_used_order;
@@ -349,16 +402,34 @@ impl SessionManager {
         }
     }
 
-    /// Look up a session by identifier (nonce or identity key) honoring the
-    /// idle TTL: returns `None` if the session is missing OR has gone idle past
-    /// the TTL. The hot verify path uses this so a stale/captured `yourNonce`
-    /// stops resolving a live session once the TTL lapses.
+    /// Look up an active (non-expired) session by identifier (nonce or identity key).
+    ///
+    /// For direct nonce lookup, returns `None` if missing or expired.
+    /// For identity lookup, ignores expired sessions and selects the best active
+    /// session (authenticated > certificate-ready > most recently used).
     pub fn get_active_session(&self, identifier: &str, now_ms: u64) -> Option<&PeerSession> {
-        let session = self.get_session_by_identifier(identifier)?;
-        if self.is_expired(&session.session_nonce, now_ms) {
-            return None;
+        if let Some(session) = self.nonce_to_session.get(identifier) {
+            return if self.is_expired(&session.session_nonce, now_ms) {
+                None
+            } else {
+                Some(session)
+            };
         }
-        Some(session)
+
+        let nonces = self.identity_to_nonces.get(identifier)?;
+        let mut best: Option<(&PeerSession, (bool, bool, u64, u64))> = None;
+        for nonce in nonces {
+            if let Some(session) = self.nonce_to_session.get(nonce) {
+                if self.is_expired(&session.session_nonce, now_ms) {
+                    continue;
+                }
+                let rank = self.session_selection_rank(session);
+                if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                    best = Some((session, rank));
+                }
+            }
+        }
+        best.map(|(session, _)| session)
     }
 
     /// Anti-replay check-and-insert for a single per-message nonce, scoped to a
@@ -366,15 +437,10 @@ impl SessionManager {
     /// concurrent verifies of the SAME captured message resolve to exactly one
     /// [`MarkSeen::Fresh`] and the rest [`MarkSeen::Replay`].
     ///
-    /// The effective replay key is `(peer_identity_key, session_nonce,
-    /// message_nonce)`: `session_nonce` selects the per-session set (which is
-    /// itself bound to one peer identity via the handshake), and `message_nonce`
-    /// is the fresh 32-byte random nonce an honest sender mints per outbound
-    /// message — so a legit sender never collides and only a byte-replay repeats.
-    ///
-    /// Advances `last_used_ms` and enforces the per-session FIFO cap. Only call
-    /// AFTER the message signature has verified, so the set is never poisoned by
-    /// unauthenticated input.
+    /// Replays are checked BEFORE advancing `last_used_ms` / `last_used_order`
+    /// so an attacker replaying captured frames cannot extend a session's idle TTL
+    /// or MRU priority. When the per-session seen-nonce cap is reached, fails closed
+    /// with [`MarkSeen::CapExceeded`] rather than FIFO-evicting older nonces.
     pub fn mark_message_seen(
         &mut self,
         session_nonce: &str,
@@ -385,6 +451,18 @@ impl SessionManager {
             return MarkSeen::SessionGone;
         }
         let cap = self.seen_nonce_cap;
+
+        // Check replay and cap BEFORE touching TTL/MRU metadata so replayed or
+        // rejected messages can never extend session lifetime or LRU priority.
+        if let Some(meta) = self.session_meta.get(session_nonce) {
+            if meta.seen.contains(message_nonce) {
+                return MarkSeen::Replay;
+            }
+            if meta.seen.len() >= cap {
+                return MarkSeen::CapExceeded;
+            }
+        }
+
         self.activity_sequence = self.activity_sequence.saturating_add(1);
         let last_used_order = self.activity_sequence;
         let meta = self
@@ -394,21 +472,97 @@ impl SessionManager {
                 last_used_ms: now_ms,
                 last_used_order,
                 seen: HashSet::new(),
-                order: VecDeque::new(),
             });
         meta.last_used_ms = now_ms;
         meta.last_used_order = last_used_order;
+        meta.seen.insert(message_nonce.to_string());
+        MarkSeen::Fresh
+    }
 
-        if !meta.seen.insert(message_nonce.to_string()) {
-            return MarkSeen::Replay;
+    /// Claim an `(identity_key, initial_nonce)` pair for `initialRequest` replay
+    /// protection (BRC-31 conformance vector .14, TS `SessionManager.ts:294-336`).
+    ///
+    /// Returns `true` if this `(identity_key, initial_nonce)` is fresh and has now
+    /// been claimed, or `false` if it was already claimed within the active TTL
+    /// window (replay). Bounded globally to [`MAX_INITIAL_REQUEST_NONCES_GLOBAL`]
+    /// and per identity to [`MAX_INITIAL_REQUEST_NONCES_PER_IDENTITY`].
+    pub fn claim_initial_request_nonce(
+        &mut self,
+        identity_key: &str,
+        initial_nonce: &str,
+        now_ms: u64,
+    ) -> bool {
+        self.prune_expired_initial_request_nonces(now_ms);
+
+        let key = (identity_key.to_string(), initial_nonce.to_string());
+        if let Some(&seen_at) = self.initial_request_nonces.get(&key) {
+            if now_ms.saturating_sub(seen_at) <= self.idle_ttl_ms {
+                return false;
+            }
+            self.initial_request_nonces.remove(&key);
         }
-        meta.order.push_back(message_nonce.to_string());
-        while meta.order.len() > cap {
-            if let Some(old) = meta.order.pop_front() {
-                meta.seen.remove(&old);
+
+        // Enforce per-identity cap (evict oldest for this identity if needed).
+        let per_id = self
+            .initial_request_per_identity
+            .entry(identity_key.to_string())
+            .or_default();
+        while per_id.len() >= MAX_INITIAL_REQUEST_NONCES_PER_IDENTITY {
+            let Some(oldest_nonce) = per_id.pop_front() else {
+                break;
+            };
+            self.initial_request_nonces
+                .remove(&(identity_key.to_string(), oldest_nonce));
+        }
+
+        // Enforce global cap (evict oldest globally if needed).
+        while self.initial_request_nonces.len() >= MAX_INITIAL_REQUEST_NONCES_GLOBAL {
+            let Some(oldest_key) = self.initial_request_order.pop_front() else {
+                break;
+            };
+            if self.initial_request_nonces.remove(&oldest_key).is_some() {
+                if let Some(queue) = self.initial_request_per_identity.get_mut(&oldest_key.0) {
+                    if let Some(pos) = queue.iter().position(|n| n == &oldest_key.1) {
+                        queue.remove(pos);
+                    }
+                    if queue.is_empty() {
+                        self.initial_request_per_identity.remove(&oldest_key.0);
+                    }
+                }
             }
         }
-        MarkSeen::Fresh
+
+        self.initial_request_nonces.insert(key.clone(), now_ms);
+        self.initial_request_order.push_back(key);
+        self.initial_request_per_identity
+            .entry(identity_key.to_string())
+            .or_default()
+            .push_back(initial_nonce.to_string());
+        true
+    }
+
+    fn prune_expired_initial_request_nonces(&mut self, now_ms: u64) {
+        let ttl = self.idle_ttl_ms;
+        while let Some(front) = self.initial_request_order.front() {
+            match self.initial_request_nonces.get(front) {
+                Some(&seen_at) if now_ms.saturating_sub(seen_at) <= ttl => break,
+                _ => {
+                    if let Some(expired_key) = self.initial_request_order.pop_front() {
+                        self.initial_request_nonces.remove(&expired_key);
+                        if let Some(queue) =
+                            self.initial_request_per_identity.get_mut(&expired_key.0)
+                        {
+                            if let Some(pos) = queue.iter().position(|n| n == &expired_key.1) {
+                                queue.remove(pos);
+                            }
+                            if queue.is_empty() {
+                                self.initial_request_per_identity.remove(&expired_key.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Evict every session idle longer than the configured TTL, freeing each
@@ -418,6 +572,7 @@ impl SessionManager {
     /// Intended to be called on the low-frequency handshake path (not the hot
     /// verify path), which bounds memory without serializing message verifies.
     pub fn reap_idle(&mut self, now_ms: u64) -> Vec<String> {
+        self.prune_expired_initial_request_nonces(now_ms);
         let ttl = self.idle_ttl_ms;
         let expired: Vec<String> = self
             .session_meta
@@ -436,9 +591,7 @@ impl SessionManager {
 
     /// Return the number of remembered message nonces for caller diagnostics.
     ///
-    /// Returns 0 if the session has no replay metadata. This is read-only:
-    /// [`SessionManager::mark_message_seen`] enforces the configured FIFO cap
-    /// during insertion, without requiring a caller to monitor this count.
+    /// Returns 0 if the session has no replay metadata.
     pub fn seen_nonce_count(&self, session_nonce: &str) -> usize {
         self.session_meta
             .get(session_nonce)
@@ -532,9 +685,9 @@ mod tests {
         let s = mgr.get_session_by_identifier("nonce1").unwrap();
         assert_eq!(s.session_nonce, "nonce1");
 
-        // TS chooses the latest timestamp and retains insertion order on a tie.
+        // Identity lookup prefers authenticated sessions over unauthenticated ones.
         let best = mgr.get_session_by_identifier("id_key_A").unwrap();
-        assert_eq!(best.session_nonce, "nonce1");
+        assert_eq!(best.session_nonce, "nonce2");
     }
 
     #[test]
@@ -734,27 +887,31 @@ mod tests {
         );
     }
 
-    /// The per-session seen-set is bounded: it never exceeds the cap, and the
-    /// oldest nonce is FIFO-evicted (documents the finite replay window).
+    /// The per-session seen-set is bounded and fails closed at cap rather than
+    /// FIFO-evicting older nonces (prevents sliding-window replay bypass).
     #[test]
     fn test_seen_set_is_bounded_by_cap() {
         let cap = 4;
         let mut mgr = SessionManager::with_config(DEFAULT_SESSION_IDLE_TTL_MS, cap);
         mgr.add_session(make_session("sess1", "id_key_A", true));
 
-        for i in 0..6 {
+        for i in 0..cap {
             let n = format!("m{i}");
             assert_eq!(mgr.mark_message_seen("sess1", &n, 1_000), MarkSeen::Fresh);
         }
         // Memory is bounded to `cap`.
         assert_eq!(mgr.seen_nonce_count("sess1"), cap);
-        // The most recent `cap` nonces are still remembered (replay caught).
+        // Existing nonces are still recognized as replays.
         assert_eq!(
-            mgr.mark_message_seen("sess1", "m5", 1_000),
+            mgr.mark_message_seen("sess1", "m0", 1_000),
             MarkSeen::Replay
         );
-        // The oldest (m0, m1) fell out of the window (FIFO eviction).
-        assert_eq!(mgr.mark_message_seen("sess1", "m0", 1_000), MarkSeen::Fresh);
+        // Any additional fresh nonce beyond cap fails closed with CapExceeded.
+        assert_eq!(
+            mgr.mark_message_seen("sess1", "m4", 1_000),
+            MarkSeen::CapExceeded
+        );
+        assert_eq!(mgr.seen_nonce_count("sess1"), cap);
     }
 
     #[test]

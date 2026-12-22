@@ -71,18 +71,12 @@ pub struct PaymentErrorLogEntry {
     pub message: String,
 }
 
-/// Per-attempt payment state carried through the 402 retry loop.
+/// Payment state carried through the 402 retry loop.
 ///
-/// ## Intentional divergence from TS SDK
-///
-/// The TS SDK can reuse an existing `PaymentRetryContext` across retries via
-/// `isPaymentContextCompatible` (AuthFetch.ts:625-636), which means the **same
-/// transaction** is re-broadcast on a second 402 — a latent double-spend risk.
-///
-/// Rust implementation: we **never** reuse a `PaymentRetryContext` across
-/// retries.  `create_payment_context` is called fresh on every loop iteration,
-/// producing a distinct transaction each time.  This struct records the most
-/// recently created context for logging / error surfacing only.
+/// Created once per 402 flow using two-phase `no_send: true` preparation and
+/// reused across compatible retries (including stale-session recovery) so a
+/// single request never mints and broadcasts multiple payment transactions
+/// (P0-6, matching TS SDK PR #1540).
 #[derive(Clone, Debug)]
 pub struct PaymentRetryContext {
     /// Satoshis required by the server on the last 402 response.
@@ -254,6 +248,9 @@ struct AuthPeer<W: WalletInterface> {
 pub struct AuthFetch<W: WalletInterface + Clone + 'static> {
     wallet: W,
     certificates_to_request: Option<RequestedCertificateSet>,
+    /// Optional per-response body cap forwarded to newly constructed
+    /// `SimplifiedHTTPTransport` instances (P1-1).
+    max_response_bytes: Option<usize>,
     /// Per-base-URL peers, each behind an `Arc` so the hot path can clone the
     /// handle out from under a brief read lock and operate lock-free
     /// thereafter. The outer `RwLock` only guards the map structure (insert on
@@ -267,6 +264,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         AuthFetch {
             wallet,
             certificates_to_request: None,
+            max_response_bytes: None,
             peers: RwLock::new(HashMap::new()),
         }
     }
@@ -274,6 +272,18 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
     /// Set certificate types to request from servers during handshake.
     pub fn set_requested_certificates(&mut self, requested: RequestedCertificateSet) {
         self.certificates_to_request = Some(requested);
+    }
+
+    /// Set the maximum response body size (in bytes) enforced by newly created
+    /// HTTP transports.
+    pub fn set_max_response_bytes(&mut self, max_bytes: usize) {
+        self.max_response_bytes = Some(max_bytes);
+    }
+
+    /// Builder variant of [`Self::set_max_response_bytes`].
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = Some(max_bytes);
+        self
     }
 
     /// Send an authenticated HTTP request to the given URL.
@@ -306,22 +316,41 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         headers: Option<HashMap<String, String>>,
         options: FetchOptions,
     ) -> Result<AuthFetchResponse, AuthError> {
+        let response = self
+            .fetch_with_stale_session_recovery(url, method, body.clone(), headers.clone())
+            .await?;
+
+        if response.status == 402 {
+            return self
+                .handle_402_and_retry(url, method, body, headers, response, options)
+                .await;
+        }
+
+        Ok(response)
+    }
+
+    /// Execute a single logical request with bounded stale-session recovery.
+    ///
+    /// Shared by both the initial request and paid 402 retries so a server
+    /// restart between 402 and retry re-handshakes while preserving the exact
+    /// same `x-bsv-payment` transaction (P0-6).
+    async fn fetch_with_stale_session_recovery(
+        &self,
+        url: &str,
+        method: &str,
+        body: Option<Vec<u8>>,
+        headers: Option<HashMap<String, String>>,
+    ) -> Result<AuthFetchResponse, AuthError> {
         let base_url = extract_base_url(url)?;
 
         // Stale-session recovery, mirroring TS SDK AuthFetch.ts:268-283.
-        // A stale session (server restarted, or our own idle TTL reaped the
-        // session client-side) surfaces as a local `SessionNotFound` or an
-        // unsigned 401 from a previously-authenticated peer. Recover by
-        // evicting the cached peer — which discards its SessionManager and
-        // handshake gate — so the next attempt performs a fresh handshake.
-        // Bounded like TS `retryCounter ??= 3`.
         let mut retries_left: Option<u32> = None;
-        let response = loop {
+        loop {
             match self
                 .do_fetch_once(url, method, body.clone(), headers.clone())
                 .await
             {
-                Ok(response) => break response,
+                Ok(response) => return Ok(response),
                 Err(e) => {
                     let identity_known = {
                         let peers = self.peers.read().await;
@@ -340,21 +369,10 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                         ));
                     }
                     // TS parity: `delete this.peers[baseURL]` (AuthFetch.ts:277).
-                    // Dropping the AuthPeer drops its Peer + SessionManager, so
-                    // the stale session cannot be picked up again; the peer's
-                    // dispatcher task exits when its channel sender is dropped.
                     self.peers.write().await.remove(&base_url);
                 }
             }
-        };
-
-        if response.status == 402 {
-            return self
-                .handle_402_and_retry(url, method, body, headers, response, options)
-                .await;
         }
-
-        Ok(response)
     }
 
     // -----------------------------------------------------------------------
@@ -549,17 +567,11 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
     // 402 Payment Required handling
     // -----------------------------------------------------------------------
 
-    /// Handle a 402 Payment Required response by building a BSV payment and
-    /// retrying the request.
-    ///
-    /// ## Intentional divergence from TS SDK
-    ///
-    /// The TS SDK `handlePaymentAndRetry` (AuthFetch.ts:514-623) contains a
-    /// latent bug: when `isPaymentContextCompatible` returns `true` (same
-    /// satoshis / server key / prefix on the second 402), it re-broadcasts the
-    /// **same transaction**, risking a double-spend.  This implementation
-    /// **always calls `create_payment_context` afresh on every loop iteration**,
-    /// ensuring a fresh transaction and derivation suffix each time.
+    /// Handle a 402 Payment Required response using two-phase payment safety
+    /// (`no_send: true` → pre-validate wire framing → `abort_action` on prep
+    /// error → `send_with` commit) and reusing the exact same
+    /// [`PaymentRetryContext`] across compatible retries and stale-session
+    /// recovery so a single request never double-spends user funds (P0-6).
     async fn handle_402_and_retry(
         &self,
         url: &str,
@@ -569,86 +581,213 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         first_402: AuthFetchResponse,
         options: FetchOptions,
     ) -> Result<AuthFetchResponse, AuthError> {
+        use crate::wallet::error::WalletError;
+        use crate::wallet::interfaces::{AbortActionArgs, CreateActionArgs, CreateActionOptions};
+
+        // Never automatically mint a replacement payment if the caller already
+        // attached an x-bsv-payment header (case-insensitive) and got 402.
+        if original_headers
+            .as_ref()
+            .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("x-bsv-payment")))
+        {
+            return Err(AuthError::Payment(
+                "server returned 402 for a request that already included an x-bsv-payment header"
+                    .to_string(),
+            ));
+        }
+
         let base_url = extract_base_url(url)?;
+        let path = extract_path(url);
+        let query = extract_query(url);
         let max_attempts = options
             .payment_retry_attempts
             .unwrap_or(DEFAULT_PAYMENT_RETRY_ATTEMPTS)
             .max(1);
 
-        // The server identity key is cached from the handshake.
-        let server_identity_key = {
-            let peers = self.peers.read().await;
-            match peers.get(&base_url) {
-                Some(p) => p.identity_key.read().await.clone(),
-                None => None,
+        // Prefer the verified sender key on the 402 response itself, falling
+        // back to the cached peer identity key.
+        let server_identity_key = match first_402.server_identity_key.clone() {
+            Some(key) if !key.is_empty() => key,
+            _ => {
+                let peers = self.peers.read().await;
+                match peers.get(&base_url) {
+                    Some(p) => p.identity_key.read().await.clone(),
+                    None => None,
+                }
+                .ok_or_else(|| {
+                    AuthError::Payment("no server identity key cached for base URL".to_string())
+                })?
             }
-        }
-        .ok_or_else(|| {
-            AuthError::Payment("no server identity key cached for base URL".to_string())
-        })?;
+        };
+
+        // Validate initial 402 payment headers before calling the wallet.
+        validate_payment_version(&first_402)?;
+        let satoshis = parse_satoshis_required(&first_402)?;
+        let derivation_prefix = parse_derivation_prefix(&first_402)?;
 
         let mut errors: Vec<PaymentErrorLogEntry> = Vec::new();
-        // The 402 response we will parse payment headers from on each loop iteration.
-        let mut last_402 = first_402;
+        let mut prepared_payment: Option<(PaymentRetryContext, HashMap<String, String>)> = None;
 
         for attempt in 1..=max_attempts {
-            // Validate payment version header (must equal PAYMENT_VERSION).
-            validate_payment_version(&last_402)?;
-            let satoshis = parse_satoshis_required(&last_402)?;
-            let derivation_prefix = parse_derivation_prefix(&last_402)?;
-
-            // Always create a fresh context — never reuse a transaction.
-            let ctx_result = self
-                .create_payment_context(
-                    url,
-                    satoshis,
-                    &server_identity_key,
-                    &derivation_prefix,
-                    attempt,
-                    max_attempts,
-                )
-                .await;
-
-            let ctx = match ctx_result {
-                Ok(c) => c,
-                Err(e) => {
-                    let entry = make_error_entry(attempt, &e.to_string());
-                    errors.push(entry);
-                    if attempt == max_attempts {
-                        return Err(build_payment_failure(url, attempt, max_attempts, &errors));
+            // Prepare and commit the payment transaction AT MOST ONCE.
+            // Once created, the exact same context & header are reused across
+            // all retries (transport glitches, timeouts, stale sessions, or
+            // identical-terms 402 responses).
+            if prepared_payment.is_none() {
+                let created = match self
+                    .create_payment_context(
+                        url,
+                        satoshis,
+                        &server_identity_key,
+                        &derivation_prefix,
+                        attempt,
+                        max_attempts,
+                    )
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errors.push(make_error_entry(attempt, &e.to_string()));
+                        if attempt == max_attempts {
+                            return Err(build_payment_failure(
+                                url,
+                                attempt,
+                                max_attempts,
+                                &errors,
+                            ));
+                        }
+                        tokio::time::sleep(payment_retry_delay(attempt)).await;
+                        continue;
                     }
-                    tokio::time::sleep(payment_retry_delay(attempt)).await;
-                    continue;
+                };
+
+                // Assemble x-bsv-payment header (camelCase keys — must match TS wire format).
+                let pay_json = serde_json::json!({
+                    "derivationPrefix": created.ctx.derivation_prefix,
+                    "derivationSuffix": created.ctx.derivation_suffix,
+                    "transaction": created.ctx.transaction_base64,
+                })
+                .to_string();
+
+                // Strip any case-insensitive x-bsv-payment key defensively before inserting.
+                let mut retry_headers = original_headers.clone().unwrap_or_default();
+                retry_headers.retain(|k, _| !k.eq_ignore_ascii_case("x-bsv-payment"));
+                retry_headers.insert("x-bsv-payment".to_string(), pay_json.clone());
+
+                // Phase 1b: Pre-validate wire limits and request serialization BEFORE
+                // committing or transmitting the payment transaction.
+                let prevalidation = if pay_json.len() > MAX_AUTH_RESPONSE_PAYMENT_HEADER_VALUE_BYTES
+                {
+                    Err(AuthError::Payment(format!(
+                        "x-bsv-payment header size {} exceeds maximum allowed {} bytes",
+                        pay_json.len(),
+                        MAX_AUTH_RESPONSE_PAYMENT_HEADER_VALUE_BYTES
+                    )))
+                } else {
+                    serialize_request(&[0u8; 32], method, &path, &query, &retry_headers, &body)
+                        .map(|_| ())
+                };
+
+                if let Err(prep_err) = prevalidation {
+                    if let Some(reference) = created.abort_reference {
+                        let _ = self
+                            .wallet
+                            .abort_action(AbortActionArgs { reference }, None)
+                            .await;
+                    }
+                    return Err(AuthError::Payment(format!(
+                        "payment request pre-validation failed before broadcast: {}",
+                        prep_err
+                    )));
                 }
-            };
 
-            // Assemble x-bsv-payment header (camelCase keys — must match TS wire format).
-            let pay_json = serde_json::json!({
-                "derivationPrefix": ctx.derivation_prefix,
-                "derivationSuffix": ctx.derivation_suffix,
-                "transaction": ctx.transaction_base64,
-            })
-            .to_string();
+                // Phase 2: Commit/broadcast the `no_send: true` transaction via `send_with`
+                // when the wallet supplied a txid. If a minimal wallet returns
+                // `NotImplemented`, continue because the server internalizes the
+                // AtomicBEEF directly from `x-bsv-payment`.
+                if let Some(txid) = created.txid {
+                    let send_with_res = self
+                        .wallet
+                        .create_action(
+                            CreateActionArgs {
+                                description: format!("Broadcast payment for request to {}", base_url),
+                                input_beef: None,
+                                inputs: Some(Vec::new()),
+                                outputs: None,
+                                lock_time: None,
+                                version: None,
+                                labels: Some(Vec::new()),
+                                options: Some(CreateActionOptions {
+                                    send_with: Some(vec![txid]),
+                                    ..Default::default()
+                                }),
+                                reference: None,
+                            },
+                            None,
+                        )
+                        .await;
+                    match send_with_res {
+                        Ok(_) | Err(WalletError::NotImplemented(_)) => {}
+                        Err(err) => {
+                            if let Some(reference) = created.abort_reference {
+                                let _ = self
+                                    .wallet
+                                    .abort_action(AbortActionArgs { reference }, None)
+                                    .await;
+                            }
+                            return Err(AuthError::from(err));
+                        }
+                    }
+                }
 
-            let mut retry_headers = original_headers.clone().unwrap_or_default();
-            retry_headers.insert("x-bsv-payment".to_string(), pay_json);
+                prepared_payment = Some((created.ctx, retry_headers));
+            }
 
-            // Retry the request with the payment header attached.
+            let (ctx, retry_headers) = prepared_payment
+                .as_ref()
+                .expect("prepared_payment initialized above");
+
+            // Route paid retries through stale-session recovery so a server
+            // restart re-handshakes while reusing the exact same payment header.
             match self
-                .do_fetch_once(url, method, body.clone(), Some(retry_headers))
+                .fetch_with_stale_session_recovery(
+                    url,
+                    method,
+                    body.clone(),
+                    Some(retry_headers.clone()),
+                )
                 .await
             {
                 Ok(r) if r.status != 402 => {
-                    // Success (or a non-402 error code — pass through to caller).
                     return Ok(r);
                 }
                 Ok(r_402) => {
-                    // Server returned 402 again.
+                    // Verify payment requirements did not change mid-retry;
+                    // never silently mint a replacement transaction for new terms.
+                    validate_payment_version(&r_402)?;
+                    let next_satoshis = parse_satoshis_required(&r_402)?;
+                    let next_prefix = parse_derivation_prefix(&r_402)?;
+                    let next_server_key = r_402
+                        .server_identity_key
+                        .as_deref()
+                        .filter(|k| !k.is_empty())
+                        .unwrap_or(&server_identity_key);
+                    if !is_payment_context_compatible(
+                        ctx,
+                        next_satoshis,
+                        next_server_key,
+                        &next_prefix,
+                    ) {
+                        return Err(AuthError::Payment(
+                            "payment requirements changed during retry; refusing to mint a replacement transaction"
+                                .to_string(),
+                        ));
+                    }
+
                     errors.push(make_error_entry(
                         attempt,
                         "server returned 402 again after payment",
                     ));
-                    last_402 = r_402;
                     if attempt == max_attempts {
                         return Err(build_payment_failure(url, attempt, max_attempts, &errors));
                     }
@@ -675,9 +814,9 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         ))
     }
 
-    /// Build a `PaymentRetryContext` for a single payment attempt.
+    /// Build a prepared payment action (`no_send: true`) for a 402 retry sequence.
     ///
-    /// Mirrors `createPaymentContext` in TS SDK AuthFetch.ts:638-681.
+    /// Mirrors `createPaymentContext` in TS SDK AuthFetch.ts (PR #1540).
     async fn create_payment_context(
         &self,
         url: &str,
@@ -686,13 +825,15 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         derivation_prefix: &str,
         attempt: u32,
         max_attempts: u32,
-    ) -> Result<PaymentRetryContext, AuthError> {
+    ) -> Result<PreparedPaymentAction, AuthError> {
         use crate::auth::utils::nonce::create_nonce;
         use crate::script::templates::ScriptTemplateLock;
         use crate::wallet::interfaces::{
             CreateActionArgs, CreateActionOptions, CreateActionOutput, GetPublicKeyArgs,
         };
-        use crate::wallet::types::{BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol};
+        use crate::wallet::types::{
+            BooleanDefaultFalse, BooleanDefaultTrue, Counterparty, CounterpartyType, Protocol,
+        };
 
         // 1. Create a fresh derivation suffix nonce.
         let derivation_suffix = create_nonce(&self.wallet).await?;
@@ -700,7 +841,6 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         // 2. Derive the payment public key.
         //    protocolID: [2, "3241645161d8"],  keyID: "{prefix} {suffix}",
         //    counterparty: serverIdentityKey
-        //    (mirrors TS getPublicKey call at AuthFetch.ts:647-651)
         let server_pubkey =
             crate::primitives::public_key::PublicKey::from_string(server_identity_key)
                 .map_err(AuthError::from)?;
@@ -732,8 +872,6 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         let derived_pubkey = derived_pubkey_result.public_key;
 
         // 3. Build P2PKH locking script bytes from the derived public key.
-        //    TS: new P2PKH().lock(PublicKey.fromString(derivedPublicKey).toAddress()).toHex()
-        //    Rust: build from pubkey hash → raw bytes (serde hex-encodes on the wire).
         let hash_vec = derived_pubkey.to_hash();
         let mut hash = [0u8; 20];
         hash.copy_from_slice(&hash_vec);
@@ -741,7 +879,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         let lock_script = p2pkh
             .lock()
             .map_err(|e| AuthError::Payment(format!("P2PKH lock failed: {}", e)))?;
-        let locking_script_bytes = lock_script.to_binary(); // Vec<u8>
+        let locking_script_bytes = lock_script.to_binary();
 
         // 4. Build customInstructions JSON (camelCase, must match TS wire shape).
         let custom_instructions = serde_json::json!({
@@ -751,8 +889,8 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         })
         .to_string();
 
-        // 5. Create the payment action via the wallet.
-        //    description mirrors TS `Payment for request to ${new URL(url).origin}`.
+        // 5. Phase 1: Create the payment action with `no_send: true` so it is not
+        //    broadcast before wire serialization and size limits are verified.
         let description = format!("Payment for request to {}", extract_base_url(url)?);
 
         let create_result = self
@@ -774,6 +912,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
                     version: None,
                     labels: Some(Vec::new()),
                     options: Some(CreateActionOptions {
+                        no_send: BooleanDefaultFalse(Some(true)),
                         // randomizeOutputs: false — must match TS to get deterministic TXID
                         randomize_outputs: BooleanDefaultTrue(Some(false)),
                         ..Default::default()
@@ -784,6 +923,12 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             )
             .await
             .map_err(AuthError::from)?;
+
+        let abort_reference = create_result
+            .signable_transaction
+            .as_ref()
+            .map(|st| st.reference.clone());
+        let txid = create_result.txid;
 
         let tx_bytes = create_result.tx.ok_or_else(|| {
             AuthError::Payment(
@@ -814,16 +959,20 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
             .map_err(AuthError::from)?;
         let client_identity_key = client_identity_key_result.public_key.to_der_hex();
 
-        Ok(PaymentRetryContext {
-            satoshis_required,
-            transaction_base64,
-            derivation_prefix: derivation_prefix.to_string(),
-            derivation_suffix,
-            server_identity_key: server_identity_key.to_string(),
-            client_identity_key,
-            attempts: attempt,
-            max_attempts,
-            errors: Vec::new(),
+        Ok(PreparedPaymentAction {
+            ctx: PaymentRetryContext {
+                satoshis_required,
+                transaction_base64,
+                derivation_prefix: derivation_prefix.to_string(),
+                derivation_suffix,
+                server_identity_key: server_identity_key.to_string(),
+                client_identity_key,
+                attempts: attempt,
+                max_attempts,
+                errors: Vec::new(),
+            },
+            txid,
+            abort_reference,
         })
     }
 
@@ -842,7 +991,7 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
         // Create a new SimplifiedHTTPTransport for this base URL. Keep a clone
         // of the `Arc<dyn Transport>` so AuthPeer can send general messages
         // directly (outside the peer mutex).
-        let transport = create_http_transport(base_url)?;
+        let transport = create_http_transport(base_url, self.max_response_bytes)?;
         let transport_for_peer = transport.clone();
 
         // Create a new Peer
@@ -965,6 +1114,30 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
     }
 }
 
+/// Internal result of phase-1 (`no_send: true`) payment creation.
+struct PreparedPaymentAction {
+    ctx: PaymentRetryContext,
+    txid: Option<String>,
+    abort_reference: Option<Vec<u8>>,
+}
+
+/// Returns `true` iff a subsequent 402 response carries identical payment
+/// requirements (satoshis, server identity key, derivation prefix) so the
+/// already-created `PaymentRetryContext` may be safely reused without
+/// minting a replacement transaction (P0-6).
+fn is_payment_context_compatible(
+    ctx: &PaymentRetryContext,
+    satoshis_required: u64,
+    server_identity_key: &str,
+    derivation_prefix: &str,
+) -> bool {
+    ctx.satoshis_required == satoshis_required
+        && ctx
+            .server_identity_key
+            .eq_ignore_ascii_case(server_identity_key)
+        && ctx.derivation_prefix == derivation_prefix
+}
+
 // ---------------------------------------------------------------------------
 // Stale-session recovery helpers
 // ---------------------------------------------------------------------------
@@ -972,19 +1145,21 @@ impl<W: WalletInterface + Clone + 'static> AuthFetch<W> {
 /// Classify whether a fetch error indicates a stale session, mirroring the TS
 /// `isStaleSession` detection (AuthFetch.ts:268-272):
 ///
-/// - any local `SessionNotFound` (TS matches the message
-///   `'Session not found for nonce'` — the Rust variant is a superset that
-///   also covers idle-expired sessions refused by the TTL-aware reuse path);
-/// - a transport error whose message carries the normalized stale marker
-///   (matched case-insensitively so cross-stack casing drift cannot break
-///   self-healing);
-/// - an unsigned HTTP 401 (`without valid BSV authentication`) from a peer
-///   whose identity key we had already learned — i.e. a server that
-///   previously authenticated us but no longer recognises the session (TS
-///   additionally requires `peerToUse.identityKey != null && status === 401`).
+/// - any local `SessionNotFound`;
+/// - an unsigned HTTP response (`AuthError::HttpStatus`) whose body contains
+///   `"session not found for nonce"` (case-insensitively) OR whose status is
+///   401 from a peer whose identity key we had already learned (P1-2);
+/// - a legacy `TransportError` carrying the normalized stale marker or
+///   unsigned HTTP 401 wording.
 fn is_stale_session_error(err: &AuthError, identity_known: bool) -> bool {
     match err {
         AuthError::SessionNotFound(_) => true,
+        AuthError::HttpStatus { status, body, .. } => {
+            if body.to_lowercase().contains("session not found for nonce") {
+                return true;
+            }
+            identity_known && *status == 401
+        }
         AuthError::TransportError(msg) => {
             if msg.to_lowercase().contains("session not found for nonce") {
                 return true;
@@ -1233,6 +1408,13 @@ fn extract_query(url: &str) -> String {
 // Request/Response serialization
 // ---------------------------------------------------------------------------
 
+/// BRC-104 response payload deserializer bounds (P1-5).
+const MAX_AUTH_RESPONSE_HEADERS: usize = 512;
+const MAX_AUTH_RESPONSE_HEADER_KEY_BYTES: usize = 1024;
+const MAX_AUTH_RESPONSE_HEADER_VALUE_BYTES: usize = 32 * 1024;
+const MAX_AUTH_RESPONSE_PAYMENT_HEADER_VALUE_BYTES: usize = 256 * 1024;
+const MAX_AUTH_RESPONSE_TOTAL_HEADER_BYTES: usize = 256 * 1024;
+
 /// Serialize an HTTP request into the BRC-103 general message payload format.
 ///
 /// Format (matching TS SDK AuthFetch.serializeRequest):
@@ -1242,8 +1424,8 @@ fn extract_query(url: &str) -> String {
 /// - varint + bytes: query (or varint(-1) if empty)
 /// - varint: number of headers
 /// - for each header: varint + key bytes, varint + value bytes
-/// - varint + bytes: body (or varint(-1) if no body)
-fn serialize_request(
+/// - varint + bytes: body (or varint(-1) if absent or empty, per BRC-104 / P0-1)
+pub fn serialize_request(
     nonce: &[u8],
     method: &str,
     path: &str,
@@ -1293,13 +1475,13 @@ fn serialize_request(
         buf.extend_from_slice(value_bytes);
     }
 
-    // Body
+    // Body (P0-1: treat empty `Some(vec![])` identically to `None` -> varint(-1))
     match body {
-        Some(b) => {
+        Some(b) if !b.is_empty() => {
             write_varint_num(&mut buf, b.len() as i64);
             buf.extend_from_slice(b);
         }
-        None => {
+        _ => {
             write_varint_num(&mut buf, -1);
         }
     }
@@ -1367,58 +1549,146 @@ fn signable_request_headers(
     Ok(included)
 }
 
+fn read_checked_response_slice<'a>(
+    data: &'a [u8],
+    pos: &mut usize,
+    raw_len: i64,
+    max_len: usize,
+    field: &str,
+) -> Result<&'a [u8], AuthError> {
+    if raw_len < 0 {
+        return Err(AuthError::SerializationError(format!(
+            "negative length varint for response {field}"
+        )));
+    }
+    let len = usize::try_from(raw_len)
+        .map_err(|_| AuthError::SerializationError(format!("length overflow for response {field}")))?;
+    if len > max_len {
+        return Err(AuthError::SerializationError(format!(
+            "response {field} length {len} exceeds maximum allowed {max_len} bytes"
+        )));
+    }
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| AuthError::SerializationError(format!("offset overflow reading response {field}")))?;
+    if end > data.len() {
+        return Err(AuthError::SerializationError(format!(
+            "response {field} extends past data"
+        )));
+    }
+    let slice = &data[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
 /// Deserialize a response payload from the BRC-103 general message format.
 ///
 /// Format (matching TS SDK AuthFetch response deserialization):
-/// - varint: status code
+/// - varint: status code (`100..=599`)
 /// - varint: number of headers
 /// - for each header: varint + key bytes, varint + value bytes
-/// - varint: body length
+/// - varint: body length (`-1` or `0` for empty)
 /// - body bytes
-fn deserialize_response(data: &[u8]) -> Result<AuthFetchResponse, AuthError> {
-    let mut pos = 0;
+///
+/// Enforces overflow-safe checked arithmetic, strict UTF-8, HTTP status range,
+/// header/field size limits, and exact trailing-byte exhaustion (P1-5).
+pub fn deserialize_response(data: &[u8]) -> Result<AuthFetchResponse, AuthError> {
+    let mut pos = 0usize;
 
     // Status code
-    let status = read_varint_num(data, &mut pos)? as u16;
+    let status_raw = read_varint_num(data, &mut pos)?;
+    if !(100..=599).contains(&status_raw) {
+        return Err(AuthError::SerializationError(format!(
+            "invalid HTTP status code in response payload: {status_raw}"
+        )));
+    }
+    let status = status_raw as u16;
 
     // Headers
-    let num_headers = read_varint_num(data, &mut pos)?;
-    let mut headers = HashMap::new();
-    for _ in 0..num_headers {
-        let key_len = read_varint_num(data, &mut pos)? as usize;
-        if pos + key_len > data.len() {
-            return Err(AuthError::SerializationError(
-                "response header key extends past data".to_string(),
-            ));
+    let num_headers_raw = read_varint_num(data, &mut pos)?;
+    let num_headers: usize = if num_headers_raw == -1 {
+        0
+    } else if num_headers_raw < 0 {
+        return Err(AuthError::SerializationError(format!(
+            "negative header count in response payload: {num_headers_raw}"
+        )));
+    } else {
+        let n = usize::try_from(num_headers_raw).map_err(|_| {
+            AuthError::SerializationError("response header count overflow".to_string())
+        })?;
+        if n > MAX_AUTH_RESPONSE_HEADERS {
+            return Err(AuthError::SerializationError(format!(
+                "response header count {n} exceeds maximum allowed {MAX_AUTH_RESPONSE_HEADERS}"
+            )));
         }
-        let key = String::from_utf8_lossy(&data[pos..pos + key_len]).to_string();
-        pos += key_len;
+        n
+    };
 
-        let val_len = read_varint_num(data, &mut pos)? as usize;
-        if pos + val_len > data.len() {
-            return Err(AuthError::SerializationError(
-                "response header value extends past data".to_string(),
-            ));
+    let mut headers = HashMap::with_capacity(num_headers.min(32));
+    let mut total_header_bytes = 0usize;
+    for _ in 0..num_headers {
+        let key_len = read_varint_num(data, &mut pos)?;
+        let key_bytes = read_checked_response_slice(
+            data,
+            &mut pos,
+            key_len,
+            MAX_AUTH_RESPONSE_HEADER_KEY_BYTES,
+            "header key",
+        )?;
+        let key = std::str::from_utf8(key_bytes)
+            .map_err(|_| {
+                AuthError::SerializationError("invalid UTF-8 in response header key".to_string())
+            })?
+            .to_string();
+
+        let val_len = read_varint_num(data, &mut pos)?;
+        let val_cap = if key.eq_ignore_ascii_case("x-bsv-payment") {
+            MAX_AUTH_RESPONSE_PAYMENT_HEADER_VALUE_BYTES
+        } else {
+            MAX_AUTH_RESPONSE_HEADER_VALUE_BYTES
+        };
+        let val_bytes =
+            read_checked_response_slice(data, &mut pos, val_len, val_cap, "header value")?;
+        let value = std::str::from_utf8(val_bytes)
+            .map_err(|_| {
+                AuthError::SerializationError("invalid UTF-8 in response header value".to_string())
+            })?
+            .to_string();
+
+        total_header_bytes = total_header_bytes
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(value.len()))
+            .ok_or_else(|| {
+                AuthError::SerializationError("response total header bytes overflow".to_string())
+            })?;
+        if total_header_bytes > MAX_AUTH_RESPONSE_TOTAL_HEADER_BYTES {
+            return Err(AuthError::SerializationError(format!(
+                "response headers total size exceeds maximum allowed {MAX_AUTH_RESPONSE_TOTAL_HEADER_BYTES} bytes"
+            )));
         }
-        let value = String::from_utf8_lossy(&data[pos..pos + val_len]).to_string();
-        pos += val_len;
 
         headers.insert(key, value);
     }
 
     // Body
     let body_len = read_varint_num(data, &mut pos)?;
-    let body = if body_len > 0 {
-        let body_len = body_len as usize;
-        if pos + body_len > data.len() {
-            return Err(AuthError::SerializationError(
-                "response body extends past data".to_string(),
-            ));
-        }
-        data[pos..pos + body_len].to_vec()
-    } else {
+    let body = if body_len == -1 || body_len == 0 {
         Vec::new()
+    } else if body_len < -1 {
+        return Err(AuthError::SerializationError(format!(
+            "invalid negative response body length: {body_len}"
+        )));
+    } else {
+        let remaining = data.len().saturating_sub(pos);
+        read_checked_response_slice(data, &mut pos, body_len, remaining, "body")?.to_vec()
     };
+
+    if pos != data.len() {
+        return Err(AuthError::SerializationError(format!(
+            "response payload has {} unexpected trailing bytes",
+            data.len() - pos
+        )));
+    }
 
     Ok(AuthFetchResponse {
         status,
@@ -1472,28 +1742,37 @@ fn read_varint_num(data: &[u8], pos: &mut usize) -> Result<i64, AuthError> {
     *pos += 1;
     match first {
         0xfd => {
-            if *pos + 2 > data.len() {
+            let end = pos.checked_add(2).ok_or_else(|| {
+                AuthError::SerializationError("varint 2-byte offset overflow".to_string())
+            })?;
+            if end > data.len() {
                 return Err(AuthError::SerializationError(
                     "varint 2-byte value truncated".to_string(),
                 ));
             }
             let val = u16::from_le_bytes([data[*pos], data[*pos + 1]]);
-            *pos += 2;
+            *pos = end;
             Ok(val as i64)
         }
         0xfe => {
-            if *pos + 4 > data.len() {
+            let end = pos.checked_add(4).ok_or_else(|| {
+                AuthError::SerializationError("varint 4-byte offset overflow".to_string())
+            })?;
+            if end > data.len() {
                 return Err(AuthError::SerializationError(
                     "varint 4-byte value truncated".to_string(),
                 ));
             }
             let val =
                 u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
-            *pos += 4;
+            *pos = end;
             Ok(val as i64)
         }
         0xff => {
-            if *pos + 8 > data.len() {
+            let end = pos.checked_add(8).ok_or_else(|| {
+                AuthError::SerializationError("varint 8-byte offset overflow".to_string())
+            })?;
+            if end > data.len() {
                 return Err(AuthError::SerializationError(
                     "varint 8-byte value truncated".to_string(),
                 ));
@@ -1508,7 +1787,7 @@ fn read_varint_num(data: &[u8], pos: &mut usize) -> Result<i64, AuthError> {
                 data[*pos + 6],
                 data[*pos + 7],
             ]);
-            *pos += 8;
+            *pos = end;
             Ok(val as i64)
         }
         _ => Ok(first as i64),
@@ -1516,14 +1795,20 @@ fn read_varint_num(data: &[u8], pos: &mut usize) -> Result<i64, AuthError> {
 }
 
 // ---------------------------------------------------------------------------
-// Transport factory (creates SimplifiedHTTPTransport stub)
+// Transport factory
 // ---------------------------------------------------------------------------
 
-/// Create an HTTP transport for the given base URL.
-fn create_http_transport(base_url: &str) -> Result<Arc<dyn Transport>, AuthError> {
-    Ok(Arc::new(
-        crate::auth::transports::http::SimplifiedHTTPTransport::new(base_url),
-    ))
+/// Create an HTTP transport for the given base URL, forwarding any configured
+/// per-response body cap (P1-1).
+fn create_http_transport(
+    base_url: &str,
+    max_response_bytes: Option<usize>,
+) -> Result<Arc<dyn Transport>, AuthError> {
+    let mut transport = crate::auth::transports::http::SimplifiedHTTPTransport::new(base_url);
+    if let Some(limit) = max_response_bytes {
+        transport.set_max_response_bytes(limit);
+    }
+    Ok(Arc::new(transport))
 }
 
 // ---------------------------------------------------------------------------

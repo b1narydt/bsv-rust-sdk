@@ -393,6 +393,76 @@ impl Drop for HandshakeWaiterRegistration {
     }
 }
 
+type HandshakeCompletionMap = HashMap<String, watch::Sender<bool>>;
+
+/// Owns a per-session handshake completion barrier (`rust-authsocket#6`).
+/// Signals `true` and removes the map entry on drop so waiting inbound frames
+/// (such as an immediate `certificateResponse` arriving right after `initialResponse`)
+/// are always unblocked whether the handshake succeeds, fails, or is cancelled.
+struct HandshakeCompletionRegistration {
+    waiters: Arc<StdMutex<HandshakeCompletionMap>>,
+    session_nonce: String,
+    sender: watch::Sender<bool>,
+}
+
+impl HandshakeCompletionRegistration {
+    fn signal(&self) {
+        self.sender.send_replace(true);
+    }
+}
+
+impl Drop for HandshakeCompletionRegistration {
+    fn drop(&mut self) {
+        self.sender.send_replace(true);
+        let mut waiters = self
+            .waiters
+            .lock()
+            .expect("handshake completion waiters lock poisoned");
+        waiters.remove(&self.session_nonce);
+    }
+}
+
+/// Cleans up a leaked preliminary unauthenticated session if `initiate_handshake`
+/// fails or is cancelled before `complete_handshake` promotes it (P1-3).
+struct PendingHandshakeSessionGuard {
+    session_manager: Arc<RwLock<SessionManager>>,
+    session_nonce: String,
+    armed: bool,
+}
+
+impl PendingHandshakeSessionGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingHandshakeSessionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut mgr) = self.session_manager.try_write() {
+            if mgr
+                .get_session(&self.session_nonce)
+                .is_some_and(|s| !s.is_authenticated)
+            {
+                mgr.remove_session(&self.session_nonce);
+            }
+        } else {
+            let mgr = self.session_manager.clone();
+            let nonce = self.session_nonce.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let mut guard = mgr.write().await;
+                    if guard.get_session(&nonce).is_some_and(|s| !s.is_authenticated) {
+                        guard.remove_session(&nonce);
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Owns exactly one waiter registration. Dropping a timeout/cancelled future
 /// removes only that registration; it cannot close a signal still used by a
 /// concurrent waiter on the same session.
@@ -507,6 +577,114 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, AuthError> {
     Ok(result)
 }
 
+/// Extract the exact verbatim JSON byte slice of a top-level object member.
+///
+/// Used by [`Peer::dispatch_raw_json_message`] so certificate request and
+/// response signatures can be verified against the exact wire JSON key order
+/// and formatting produced by remote peers (e.g., TS `JSON.stringify` or Go
+/// `encoding/json`) rather than re-serialized Rust struct bytes.
+fn extract_raw_json_member(raw_json: &[u8], target_key: &str) -> Option<Vec<u8>> {
+    fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    }
+
+    fn scan_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start) != Some(&b'"') {
+            return None;
+        }
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => {
+                    i += 2;
+                }
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    fn scan_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let first = *bytes.get(start)?;
+        match first {
+            b'"' => scan_string_end(bytes, start),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut i = start;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'"' => {
+                            i = scan_string_end(bytes, i)?;
+                            continue;
+                        }
+                        b'{' | b'[' => {
+                            depth += 1;
+                        }
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => {
+                let mut i = start;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']')
+                {
+                    i += 1;
+                }
+                if i > start {
+                    Some(i)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    let mut i = skip_ws(raw_json, 0);
+    if raw_json.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+
+    loop {
+        i = skip_ws(raw_json, i);
+        if raw_json.get(i) == Some(&b'}') {
+            return None;
+        }
+        let key_start = i;
+        let key_end = scan_string_end(raw_json, key_start)?;
+        let key: String = serde_json::from_slice(&raw_json[key_start..key_end]).ok()?;
+        i = skip_ws(raw_json, key_end);
+        if raw_json.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(raw_json, i + 1);
+        let val_start = i;
+        let val_end = scan_value_end(raw_json, val_start)?;
+        if key == target_key {
+            return Some(raw_json[val_start..val_end].to_vec());
+        }
+        i = skip_ws(raw_json, val_end);
+        match raw_json.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
 fn parse_public_key(hex: &str) -> Result<crate::primitives::public_key::PublicKey, AuthError> {
     crate::primitives::public_key::PublicKey::from_string(hex).map_err(AuthError::from)
 }
@@ -584,6 +762,10 @@ pub struct PeerInner<W: WalletInterface> {
     /// The receive task routes initial responses directly to the initiating
     /// call. This map never stores completed responses.
     handshake_waiters: Arc<StdMutex<HandshakeWaiterMap>>,
+    /// Per-session handshake completion barrier so inbound frames arriving right
+    /// after `initialResponse` wait until `complete_handshake` promotes the session
+    /// instead of racing with `NotAuthenticated` (`rust-authsocket#6`).
+    handshake_completion_waiters: Arc<StdMutex<HandshakeCompletionMap>>,
     handshake_waiter_id: AtomicU64,
     general_dispatch_workers: StdMutex<HashMap<String, GeneralDispatchWorker>>,
     general_dispatch_worker_id: AtomicU64,
@@ -704,6 +886,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
             background_error_tx,
             background_error_rx: StdMutex::new(Some(background_error_rx)),
             handshake_waiters: Arc::new(StdMutex::new(HashMap::new())),
+            handshake_completion_waiters: Arc::new(StdMutex::new(HashMap::new())),
             handshake_waiter_id: AtomicU64::new(0),
             general_dispatch_workers: StdMutex::new(HashMap::new()),
             general_dispatch_worker_id: AtomicU64::new(0),
@@ -1573,6 +1756,17 @@ impl<W: WalletInterface + 'static> Peer<W> {
             }
         }
         {
+            let mut completion_waiters = self
+                .handshake_completion_waiters
+                .lock()
+                .expect("handshake completion waiters lock poisoned");
+            for session_nonce in session_nonces {
+                if let Some(tx) = completion_waiters.remove(session_nonce) {
+                    tx.send_replace(true);
+                }
+            }
+        }
+        {
             let mut workers = self
                 .general_dispatch_workers
                 .lock()
@@ -1917,7 +2111,28 @@ impl<W: WalletInterface + 'static> Peer<W> {
         identity_key: &str,
         certificates: Vec<VerifiableCertificate>,
     ) -> Result<(), AuthError> {
-        let session = self.get_authenticated_session(identity_key).await?;
+        // Prefer an existing authenticated session; if none exists yet, allow
+        // answering on an active responder session (created by `handle_initial_request`
+        // with `!peer_nonce.is_empty()`) so listener-mode servers can answer an
+        // `initialRequest`'s `requestedCertificates` without triggering a spurious
+        // reverse handshake. `get_active_session` always ranks authenticated sessions
+        // above unauthenticated responder sessions (P0-3).
+        let canonical_key = if identity_key.is_empty() {
+            String::new()
+        } else {
+            parse_public_key(identity_key)?.to_der_hex()
+        };
+        let existing_session = {
+            let now = now_ms();
+            let mgr = self.session_manager.read().await;
+            mgr.get_active_session(&canonical_key, now)
+                .filter(|s| s.is_authenticated || !s.peer_nonce.is_empty())
+                .cloned()
+        };
+        let session = match existing_session {
+            Some(s) => s,
+            None => self.get_authenticated_session(&canonical_key).await?,
+        };
         self.send_certificate_response_for_session(&session, certificates)
             .await
     }
@@ -2032,23 +2247,49 @@ impl<W: WalletInterface + 'static> Peer<W> {
     /// The peer identity key this session authenticated, looked up by the
     /// session nonce we issued (`yourNonce` on inbound frames).
     ///
-    /// Returns `None` when no live session holds that nonce. Never initiates a
-    /// handshake and never blocks on one — this is a pure read.
-    ///
-    /// Exists so a caller can bind an inbound frame to the identity the
-    /// *session* authenticated rather than to the `identityKey` the frame
-    /// carries. `process_certificate_response` verifies against the frame's own
-    /// `identityKey` for signature compatibility. Responses containing a
-    /// Standalone certificate responses require an already authenticated
-    /// session before any proof can be admitted. Zero-field proofs additionally
-    /// require the verified frame identity to match that session.
+    /// Returns `None` when no live authenticated session holds that nonce. Never
+    /// initiates a handshake and never blocks on one — this is a pure read.
     pub async fn session_peer_identity_for(&self, session_nonce: &str) -> Option<String> {
         self.session_manager
             .read()
             .await
             .get_active_session(session_nonce, now_ms())
+            .filter(|session| session.is_authenticated)
             .map(|session| session.peer_identity_key.clone())
             .filter(|identity_key| !identity_key.is_empty())
+    }
+
+    /// Wait briefly for an in-flight locally initiated handshake to finish
+    /// promoting its session (`rust-authsocket#6`). No-op if no handshake is
+    /// currently in-flight for `session_nonce`.
+    async fn wait_for_in_flight_handshake(&self, session_nonce: &str) {
+        let rx = {
+            let waiters = self
+                .handshake_completion_waiters
+                .lock()
+                .expect("handshake completion waiters lock poisoned");
+            waiters.get(session_nonce).map(|tx| tx.subscribe())
+        };
+        if let Some(mut rx) = rx {
+            if !*rx.borrow() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    rx.wait_for(|completed| *completed),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Signal any inbound frames waiting on `session_nonce`'s handshake barrier.
+    fn signal_handshake_completion(&self, session_nonce: &str) {
+        let waiters = self
+            .handshake_completion_waiters
+            .lock()
+            .expect("handshake completion waiters lock poisoned");
+        if let Some(tx) = waiters.get(session_nonce) {
+            tx.send_replace(true);
+        }
     }
 
     /// Initiate a BRC-103 handshake with the given peer.
@@ -2079,22 +2320,51 @@ impl<W: WalletInterface + 'static> Peer<W> {
             let mut mgr = self.session_manager.write().await;
             let now = now_ms();
             let mut reaped = mgr.reap_idle(now);
-            reaped.extend(mgr.add_session_capped(
-                PeerSession {
-                    session_nonce: session_nonce.clone(),
-                    peer_identity_key: identity_key.to_string(),
-                    peer_nonce: String::new(),
-                    is_authenticated: false,
-                    requested_certificates: requested_certificates.clone(),
-                    certificates_required,
-                    certificates_validated: !certificates_required,
-                },
-                now,
-                MAX_SESSIONS,
-            ));
+            let evicted = mgr
+                .try_add_session_capped(
+                    PeerSession {
+                        session_nonce: session_nonce.clone(),
+                        peer_identity_key: identity_key.to_string(),
+                        peer_nonce: String::new(),
+                        is_authenticated: false,
+                        requested_certificates: requested_certificates.clone(),
+                        certificates_required,
+                        certificates_validated: !certificates_required,
+                    },
+                    now,
+                    MAX_SESSIONS,
+                )
+                .ok_or_else(|| {
+                    AuthError::AuthFailed(
+                        "session capacity reached with authenticated sessions".to_string(),
+                    )
+                })?;
+            reaped.extend(evicted);
             reaped
         };
         self.cleanup_reaped_sessions(&reaped).await;
+
+        // Guard removes the preliminary unauthenticated session if this future
+        // fails, times out, or is cancelled before `complete_handshake` promotes it.
+        let mut pending_session_guard = PendingHandshakeSessionGuard {
+            session_manager: self.session_manager.clone(),
+            session_nonce: session_nonce.clone(),
+            armed: true,
+        };
+
+        // Register completion barrier so inbound frames arriving right after
+        // `initialResponse` wait until `complete_handshake` finishes promoting
+        // the session (`rust-authsocket#6`).
+        let (completion_tx, _completion_rx) = watch::channel(false);
+        self.handshake_completion_waiters
+            .lock()
+            .expect("handshake completion waiters lock poisoned")
+            .insert(session_nonce.clone(), completion_tx.clone());
+        let completion_guard = HandshakeCompletionRegistration {
+            waiters: self.handshake_completion_waiters.clone(),
+            session_nonce: session_nonce.clone(),
+            sender: completion_tx,
+        };
 
         let identity_key_str = self.get_identity_public_key().await?;
 
@@ -2133,7 +2403,14 @@ impl<W: WalletInterface + 'static> Peer<W> {
         };
 
         // Send the request
-        self.transport.send(initial_request).await?;
+        if let Err(err) = self.transport.send(initial_request).await {
+            self.session_manager
+                .write()
+                .await
+                .remove_session(&session_nonce);
+            pending_session_guard.disarm();
+            return Err(err);
+        }
 
         // Registered Layer-1 divergence: TS waits indefinitely; Rust bounds an
         // unanswered handshake. The background receiver remains available to
@@ -2141,13 +2418,48 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let response = match tokio::time::timeout(Duration::from_secs(30), response_rx).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
+                self.session_manager
+                    .write()
+                    .await
+                    .remove_session(&session_nonce);
+                pending_session_guard.disarm();
                 return Err(AuthError::TransportNotConnected(
                     "handshake response waiter closed".to_string(),
-                ))
+                ));
             }
-            Err(_) => return Err(AuthError::Timeout("handshake timeout".to_string())),
+            Err(_) => {
+                self.session_manager
+                    .write()
+                    .await
+                    .remove_session(&session_nonce);
+                pending_session_guard.disarm();
+                return Err(AuthError::Timeout("handshake timeout".to_string()));
+            }
         };
-        self.complete_handshake(&session_nonce, response).await
+        let result = self.complete_handshake(&session_nonce, response).await;
+        match result {
+            Ok(session) => {
+                pending_session_guard.disarm();
+                completion_guard.signal();
+                Ok(session)
+            }
+            Err(err) => {
+                // Only remove if still unauthenticated; if transport authentication
+                // succeeded and certificate validation later failed, drop guard
+                // does not clobber an authenticated session, or keep existing behavior.
+                {
+                    let mut mgr = self.session_manager.write().await;
+                    if mgr
+                        .get_session(&session_nonce)
+                        .is_some_and(|s| !s.is_authenticated)
+                    {
+                        mgr.remove_session(&session_nonce);
+                    }
+                }
+                pending_session_guard.disarm();
+                Err(err)
+            }
+        }
     }
 
     /// Complete a handshake after receiving the initialResponse.
@@ -2156,6 +2468,13 @@ impl<W: WalletInterface + 'static> Peer<W> {
         session_nonce: &str,
         response: AuthMessage,
     ) -> Result<PeerSession, AuthError> {
+        if response.version != AUTH_VERSION {
+            return Err(AuthError::InvalidMessage(format!(
+                "unsupported auth version in initialResponse: {}, expected: {}",
+                response.version, AUTH_VERSION
+            )));
+        }
+
         // Verify the nonce was created by us
         let valid_nonce = verify_nonce(&self.wallet, session_nonce).await?;
         if !valid_nonce {
@@ -2165,7 +2484,13 @@ impl<W: WalletInterface + 'static> Peer<W> {
             )));
         }
 
-        let peer_nonce = response.initial_nonce.clone().unwrap_or_default();
+        let peer_nonce = response
+            .initial_nonce
+            .clone()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                AuthError::InvalidMessage("missing or empty initialNonce in initialResponse".into())
+            })?;
         let pending_session = self
             .session_manager
             .read()
@@ -2241,32 +2566,62 @@ impl<W: WalletInterface + 'static> Peer<W> {
         // Update session to authenticated
         let mut session = PeerSession {
             session_nonce: session_nonce.to_string(),
-            peer_identity_key: canonical_peer_identity,
-            peer_nonce,
+            peer_identity_key: canonical_peer_identity.clone(),
+            peer_nonce: peer_nonce.clone(),
             is_authenticated: true,
             requested_certificates: requested_certificates.clone(),
             certificates_required,
             certificates_validated: !certificates_required,
         };
 
-        // Write lock: promote the session to authenticated, refresh its activity
-        // timestamp, and opportunistically reap idle sessions.
+        // Write lock: claim peer_nonce against replay, promote session to
+        // authenticated, refresh activity timestamp, and reap idle sessions.
         let reaped = {
             let mut mgr = self.session_manager.write().await;
+            let now = now_ms();
+            match mgr.mark_message_seen(session_nonce, &peer_nonce, now) {
+                MarkSeen::Fresh => {}
+                MarkSeen::Replay => {
+                    return Err(AuthError::ReplayDetected(format!(
+                        "replayed initialResponse nonce from {}",
+                        canonical_peer_identity
+                    )));
+                }
+                MarkSeen::SessionGone => {
+                    return Err(AuthError::SessionNotFound(format!(
+                        "session evicted during handshake for nonce: {}",
+                        session_nonce
+                    )));
+                }
+                MarkSeen::CapExceeded => {
+                    mgr.remove_session(session_nonce);
+                    return Err(AuthError::SessionNotFound(format!(
+                        "session replay cache exhausted for nonce: {}",
+                        session_nonce
+                    )));
+                }
+            }
             if !mgr.update_session(session_nonce, session.clone()) {
                 return Err(AuthError::SessionNotFound(format!(
                     "session evicted during handshake for nonce: {}",
                     session_nonce
                 )));
             }
-            let now = now_ms();
             mgr.touch(session_nonce, now);
             mgr.reap_idle(now)
         };
         self.cleanup_reaped_sessions(&reaped).await;
+        // Wake any inbound frames (e.g., immediate `certificateResponse`) that
+        // arrived while `complete_handshake` was finishing signature verification.
+        self.signal_handshake_completion(session_nonce);
 
         if certificates_required {
             if let Some(ref certs) = response.certificates {
+                let authorizer = self
+                    .certificate_authorizer
+                    .read()
+                    .expect("certificate authorizer lock poisoned")
+                    .clone();
                 if !certs.is_empty() {
                     let certificates_valid = match validate_certificates(
                         &self.wallet,
@@ -2282,20 +2637,20 @@ impl<W: WalletInterface + 'static> Peer<W> {
                     if !certificates_valid {
                         let reason = format!(
                             "initialResponse certificate validation failed from: {}",
-                            response.identity_key
+                            canonical_peer_identity
                         );
                         return Err(AuthError::CertificateValidation(reason));
                     }
 
-                    let authorizer = self
-                        .certificate_authorizer
-                        .read()
-                        .expect("certificate authorizer lock poisoned")
-                        .clone();
                     self.authorize_and_finish_certificate_exchange(&mut session, certs, authorizer)
                         .await?;
 
-                    self.fire_certificates_received_listeners(&response.identity_key, certs)
+                    self.fire_certificates_received_listeners(&canonical_peer_identity, certs)
+                        .await?;
+                } else if authorizer.is_some() {
+                    // P1-6: Mirror process_certificate_response empty-batch authorizer
+                    // semantics on initialResponse when certificates == Some(&[]).
+                    self.authorize_and_finish_certificate_exchange(&mut session, certs, authorizer)
                         .await?;
                 }
             }
@@ -2304,28 +2659,17 @@ impl<W: WalletInterface + 'static> Peer<W> {
         // Handle certificate requests from peer embedded in the
         // initialResponse (TS Peer.ts:653-684). Same branching as the
         // standalone certificateRequest path.
-        //
-        // Registered Layer-1 divergence (#23): TS releases handshake waiters
-        // before answering this embedded request, allowing the caller's general
-        // frame to race ahead. Rust deliberately completes and sends the proof
-        // first so every conforming receiver sees certificates before the first
-        // general frame and never needs to defer that frame.
         if let Some(ref requested) = response.requested_certificates {
             if !requested.certifiers.is_empty() {
-                // Observer channel: non-blocking. If no one has taken the
-                // receiver (or the buffer is full), drop silently rather
-                // than stall dispatch.
                 let _ = self
                     .certificate_request_tx
-                    .try_send((response.identity_key.clone(), requested.clone()));
+                    .try_send((canonical_peer_identity.clone(), requested.clone()));
 
                 if self.has_certificate_request_listeners() {
-                    self.fire_certificate_request_listeners(&response.identity_key, requested);
+                    self.fire_certificate_request_listeners(&canonical_peer_identity, requested);
                 } else {
-                    let verifier_pubkey = parse_public_key(&response.identity_key)?;
                     let verifiable =
-                        get_verifiable_certificates(&self.wallet, requested, &verifier_pubkey)
-                            .await?;
+                        get_verifiable_certificates(&self.wallet, requested, &peer_pubkey).await?;
                     // TS suppresses this post-handshake standalone response
                     // when no certificate matched (its nonce-race guard).
                     if !verifiable.is_empty() {
@@ -2339,12 +2683,30 @@ impl<W: WalletInterface + 'static> Peer<W> {
         Ok(session)
     }
 
-    /// Dispatch an incoming message based on its type.
     /// Dispatch a single incoming auth message directly.
     ///
     /// This is useful for server middleware or tests that already own one
     /// decoded frame. Transport-delivered frames are dispatched automatically.
     pub async fn dispatch_message(&self, msg: AuthMessage) -> Result<(), AuthError> {
+        self.dispatch_message_with_raw(msg, None).await
+    }
+
+    /// Dispatch a raw JSON-encoded incoming auth message, preserving the exact
+    /// wire JSON bytes of `requestedCertificates` / `certificates` for signature
+    /// verification (P1-6: interoperates with peers whose JSON field ordering
+    /// differs from Rust's struct declaration order).
+    pub async fn dispatch_raw_json_message(&self, raw_json: &[u8]) -> Result<(), AuthError> {
+        let msg: AuthMessage = serde_json::from_slice(raw_json).map_err(|e| {
+            AuthError::SerializationError(format!("failed to parse AuthMessage JSON: {e}"))
+        })?;
+        self.dispatch_message_with_raw(msg, Some(raw_json)).await
+    }
+
+    async fn dispatch_message_with_raw(
+        &self,
+        msg: AuthMessage,
+        raw_json: Option<&[u8]>,
+    ) -> Result<(), AuthError> {
         if msg.version != AUTH_VERSION {
             return Err(AuthError::InvalidMessage(format!(
                 "unsupported auth version: {}, expected: {}",
@@ -2358,10 +2720,27 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 self.route_initial_response(msg);
                 Ok(())
             }
-            MessageType::CertificateRequest => self.process_certificate_request(msg).await,
-            MessageType::CertificateResponse => self.process_certificate_response(msg).await,
+            MessageType::CertificateRequest => {
+                let raw_field =
+                    raw_json.and_then(|raw| extract_raw_json_member(raw, "requestedCertificates"));
+                self.process_certificate_request_with_raw(msg, raw_field.as_deref())
+                    .await
+            }
+            MessageType::CertificateResponse => {
+                let raw_field =
+                    raw_json.and_then(|raw| extract_raw_json_member(raw, "certificates"));
+                self.process_certificate_response_with_raw(msg, raw_field.as_deref())
+                    .await
+            }
             MessageType::General => self.dispatch_general_message(msg).await,
         }
+    }
+
+    /// True if an inbound signed frame may be verified against this session:
+    /// either already authenticated, or a responder session (`!peer_nonce.is_empty()`)
+    /// awaiting the initiator's first signature-verified follow-up frame.
+    fn session_accepts_signed_inbound(session: &PeerSession) -> bool {
+        session.is_authenticated || !session.peer_nonce.is_empty()
     }
 
     /// Dispatch-path certificate gate.
@@ -2378,6 +2757,21 @@ impl<W: WalletInterface + 'static> Peer<W> {
             )));
         }
         let (mut session, peer_pubkey) = self.resolve_general_message_session(&msg).await?;
+        if !Self::session_accepts_signed_inbound(&session)
+            && !Self::certificate_validation_is_pending(&session)
+        {
+            self.wait_for_in_flight_handshake(&session.session_nonce)
+                .await;
+            if let Some(updated) = self
+                .session_manager
+                .read()
+                .await
+                .get_active_session(&session.session_nonce, now_ms())
+                .cloned()
+            {
+                session = updated;
+            }
+        }
         if Self::certificate_validation_is_pending(&session) {
             // A pending initiating session is not promoted until the caller's
             // handshake task finishes signature/certificate validation. Verify
@@ -2398,7 +2792,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
                         session.session_nonce
                     ))
                 })?;
-            if !session.is_authenticated {
+            if !Self::session_accepts_signed_inbound(&session) {
                 return Err(AuthError::NotAuthenticated(format!(
                     "session not authenticated for nonce: {}",
                     session.session_nonce
@@ -2407,7 +2801,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
             self.mark_general_message_seen(&msg, &session).await?;
             return self.deliver_general_message(msg);
         }
-        if !session.is_authenticated {
+        if !Self::session_accepts_signed_inbound(&session) {
             return Err(AuthError::NotAuthenticated(format!(
                 "session not authenticated for nonce: {}",
                 session.session_nonce
@@ -2418,19 +2812,11 @@ impl<W: WalletInterface + 'static> Peer<W> {
     }
 
     /// Process an inbound `certificateRequest` message.
-    ///
-    /// Mirrors TS SDK `Peer.processCertificateRequest`:
-    /// 1. Verify `yourNonce` was created by us.
-    /// 2. Look up the session for that nonce.
-    /// 3. Verify the signature over `JSON.stringify(requestedCertificates)`
-    ///    (counterparty = peer identity key, keyID = "{nonce} {sessionNonce}").
-    /// 4. If `requestedCertificates.certifiers` is non-empty, either fire
-    ///    registered listeners OR auto-respond via the wallet.
-    ///
-    /// The observer channel is notified in all cases (even when no certifiers
-    /// are requested or when verification fails) *only* for the non-failure
-    /// path, matching the existing observer semantics.
-    async fn process_certificate_request(&self, msg: AuthMessage) -> Result<(), AuthError> {
+    async fn process_certificate_request_with_raw(
+        &self,
+        msg: AuthMessage,
+        raw_requested_json: Option<&[u8]>,
+    ) -> Result<(), AuthError> {
         let your_nonce = msg.your_nonce.as_deref().ok_or_else(|| {
             AuthError::InvalidMessage("missing yourNonce in certificateRequest".to_string())
         })?;
@@ -2457,7 +2843,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
         // 2. Look up session (brief read lock; clone out before crypto await).
         //    TTL-honoring so a stale/captured `yourNonce` stops resolving.
         let now = now_ms();
-        let session = self
+        let mut session = self
             .session_manager
             .read()
             .await
@@ -2467,19 +2853,53 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 AuthError::SessionNotFound(format!("Session not found for nonce: {}", your_nonce))
             })?;
 
+        if !Self::session_accepts_signed_inbound(&session) {
+            self.wait_for_in_flight_handshake(your_nonce).await;
+            session = self
+                .session_manager
+                .read()
+                .await
+                .get_active_session(your_nonce, now_ms())
+                .cloned()
+                .ok_or_else(|| {
+                    AuthError::SessionNotFound(format!(
+                        "Session not found for nonce: {}",
+                        your_nonce
+                    ))
+                })?;
+            if !Self::session_accepts_signed_inbound(&session) {
+                return Err(AuthError::NotAuthenticated(
+                    "certificate request requires an authenticated session".to_string(),
+                ));
+            }
+        }
+
+        // P0-5: Unconditionally bind msg.identity_key to the session's peer identity
+        // BEFORE signature verification, replay marking, or listener dispatch.
+        let claimed_pubkey = parse_public_key(&msg.identity_key)?;
+        let peer_pubkey = parse_public_key(&session.peer_identity_key)?;
+        if claimed_pubkey != peer_pubkey {
+            return Err(AuthError::InvalidMessage(format!(
+                "certificateRequest identity_key {} does not match session peer {}",
+                msg.identity_key, session.peer_identity_key
+            )));
+        }
+
         // 3. Verify signature over JSON.stringify(requestedCertificates)
         let requested = msg.requested_certificates.as_ref().ok_or_else(|| {
             AuthError::InvalidMessage("missing requestedCertificates in certificateRequest".into())
         })?;
 
-        let sign_data = serde_json::to_vec(requested).map_err(|e| {
-            AuthError::SerializationError(format!(
-                "failed to serialize requestedCertificates for verification: {}",
-                e
-            ))
-        })?;
+        let sign_data = match raw_requested_json {
+            Some(raw) => raw.to_vec(),
+            None => serde_json::to_vec(requested).map_err(|e| {
+                AuthError::SerializationError(format!(
+                    "failed to serialize requestedCertificates for verification: {}",
+                    e
+                ))
+            })?,
+        };
         let key_id = format!("{} {}", msg_nonce, session.session_nonce);
-        let peer_pubkey = parse_public_key(&session.peer_identity_key)?;
 
         let verify_result = self
             .wallet
@@ -2495,7 +2915,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
                     key_id,
                     counterparty: Counterparty {
                         counterparty_type: CounterpartyType::Other,
-                        public_key: Some(peer_pubkey),
+                        public_key: Some(peer_pubkey.clone()),
                     },
                     for_self: None,
                     privileged: false,
@@ -2513,34 +2933,44 @@ impl<W: WalletInterface + 'static> Peer<W> {
             )));
         }
 
-        // Anti-replay gate (after signature verification, before dispatch).
-        // Shares the per-session seen-set with general messages, keyed on the
-        // fresh per-message nonce. Brief synchronous write lock, no `.await` held.
-        match self.session_manager.write().await.mark_message_seen(
-            &session.session_nonce,
-            msg_nonce,
-            now,
-        ) {
-            MarkSeen::Fresh => {}
-            MarkSeen::Replay => {
-                return Err(AuthError::ReplayDetected(format!(
-                    "duplicate certificateRequest nonce on session from {}",
-                    msg.identity_key
-                )));
-            }
-            MarkSeen::SessionGone => {
-                return Err(AuthError::SessionNotFound(format!(
-                    "session evicted during verify for nonce: {}",
-                    your_nonce
-                )));
+        // Anti-replay gate + responder promotion (after signature verification).
+        {
+            let mut mgr = self.session_manager.write().await;
+            match mgr.mark_message_seen(&session.session_nonce, msg_nonce, now) {
+                MarkSeen::Fresh => {
+                    if let Some(s) = mgr.get_session_mut(&session.session_nonce) {
+                        if !s.is_authenticated && !s.peer_nonce.is_empty() {
+                            s.is_authenticated = true;
+                            session.is_authenticated = true;
+                        }
+                    }
+                }
+                MarkSeen::Replay => {
+                    return Err(AuthError::ReplayDetected(format!(
+                        "duplicate certificateRequest nonce on session from {}",
+                        session.peer_identity_key
+                    )));
+                }
+                MarkSeen::SessionGone => {
+                    return Err(AuthError::SessionNotFound(format!(
+                        "session evicted during verify for nonce: {}",
+                        your_nonce
+                    )));
+                }
+                MarkSeen::CapExceeded => {
+                    mgr.remove_session(&session.session_nonce);
+                    return Err(AuthError::SessionNotFound(format!(
+                        "session replay cache capacity reached for nonce: {}",
+                        your_nonce
+                    )));
+                }
             }
         }
 
-        // Observer channel: non-blocking. Separate from handler listeners;
-        // fire-and-forget if no consumer / buffer full.
+        // Observer channel: non-blocking. Use canonical verified session identity.
         let _ = self
             .certificate_request_tx
-            .try_send((msg.identity_key.clone(), requested.clone()));
+            .try_send((session.peer_identity_key.clone(), requested.clone()));
 
         // 4. Decide handler vs auto-response path
         if requested.certifiers.is_empty() {
@@ -2548,33 +2978,23 @@ impl<W: WalletInterface + 'static> Peer<W> {
         }
 
         if self.has_certificate_request_listeners() {
-            // Handler mode: delegate to registered listeners and stop.
-            self.fire_certificate_request_listeners(&msg.identity_key, requested);
+            // Handler mode: delegate to registered listeners using verified session identity.
+            self.fire_certificate_request_listeners(&session.peer_identity_key, requested);
             return Ok(());
         }
 
-        // Auto-response path: mirror TS fallback — fetch + send. Use the
-        // session we already resolved to avoid re-entering
-        // `get_authenticated_session` (which would cycle through handshake).
-        let verifier_pubkey = parse_public_key(&msg.identity_key)?;
-        let verifiable =
-            get_verifiable_certificates(&self.wallet, requested, &verifier_pubkey).await?;
+        // Auto-response path: use verified session peer_pubkey.
+        let verifiable = get_verifiable_certificates(&self.wallet, requested, &peer_pubkey).await?;
         self.send_certificate_response_for_session(&session, verifiable)
             .await
     }
 
     /// Process an inbound `certificateResponse` message.
-    ///
-    /// Mirrors TS SDK `Peer.processCertificateResponse` and the sibling
-    /// `process_certificate_request` path:
-    /// 1. Verify `yourNonce` was created by us.
-    /// 2. Look up the active session for that nonce.
-    /// 3. Verify the signature over `JSON.stringify(certificates)`.
-    /// 4. Require an authenticated session; for a retained zero-field request,
-    ///    also require the verified frame identity to match that session.
-    /// 5. Apply the per-message replay gate.
-    /// 6. Validate non-empty certificate sets before notifying consumers.
-    async fn process_certificate_response(&self, msg: AuthMessage) -> Result<(), AuthError> {
+    async fn process_certificate_response_with_raw(
+        &self,
+        msg: AuthMessage,
+        raw_certificates_json: Option<&[u8]>,
+    ) -> Result<(), AuthError> {
         let your_nonce = msg.your_nonce.as_deref().ok_or_else(|| {
             AuthError::InvalidMessage("missing yourNonce in certificateResponse".to_string())
         })?;
@@ -2599,7 +3019,9 @@ impl<W: WalletInterface + 'static> Peer<W> {
         }
 
         // 2. Look up session (brief read lock; clone out before crypto await).
-        //    TTL-honoring so a stale/captured `yourNonce` stops resolving.
+        //    If an initiator handshake is actively completing on `your_nonce`,
+        //    await its completion barrier before checking authentication state
+        //    (`rust-authsocket#6`).
         let now = now_ms();
         let mut session = self
             .session_manager
@@ -2610,45 +3032,53 @@ impl<W: WalletInterface + 'static> Peer<W> {
             .ok_or_else(|| {
                 AuthError::SessionNotFound(format!("Session not found for nonce: {}", your_nonce))
             })?;
-        if !session.is_authenticated {
-            return Err(AuthError::NotAuthenticated(
-                "certificate response requires an authenticated session".to_string(),
-            ));
+        if !Self::session_accepts_signed_inbound(&session) {
+            self.wait_for_in_flight_handshake(your_nonce).await;
+            session = self
+                .session_manager
+                .read()
+                .await
+                .get_active_session(your_nonce, now_ms())
+                .cloned()
+                .ok_or_else(|| {
+                    AuthError::SessionNotFound(format!(
+                        "Session not found for nonce: {}",
+                        your_nonce
+                    ))
+                })?;
+            if !Self::session_accepts_signed_inbound(&session) {
+                return Err(AuthError::NotAuthenticated(
+                    "certificate response requires an authenticated session".to_string(),
+                ));
+            }
         }
 
-        // 3. Verify signature over JSON.stringify(certificates). TS 2.4.1
-        // rejects an absent key indirectly: JSON.stringify(undefined) yields
-        // `undefined`, and converting that to bytes throws. Match the rejection
-        // explicitly instead of inventing an empty-byte preimage.
+        // P0-5: Unconditionally bind msg.identity_key to session.peer_identity_key
+        // BEFORE signature verification, replay marking, or certificate validation
+        // (matches current TS Peer.ts #requireMatchingSessionIdentity).
+        let claimed_pubkey = parse_public_key(&msg.identity_key)?;
+        let peer_pubkey = parse_public_key(&session.peer_identity_key)?;
+        if claimed_pubkey != peer_pubkey {
+            return Err(AuthError::InvalidMessage(format!(
+                "certificateResponse identity_key {} does not match session peer {}",
+                msg.identity_key, session.peer_identity_key
+            )));
+        }
+
+        // 3. Verify signature over JSON.stringify(certificates).
         let certificates = msg.certificates.as_ref().ok_or_else(|| {
             AuthError::InvalidMessage("missing certificates in certificateResponse".to_string())
         })?;
-        let sign_data = serde_json::to_vec(certificates).map_err(|e| {
-            AuthError::SerializationError(format!(
-                "failed to serialize certificates for verification: {}",
-                e
-            ))
-        })?;
+        let sign_data = match raw_certificates_json {
+            Some(raw) => raw.to_vec(),
+            None => serde_json::to_vec(certificates).map_err(|e| {
+                AuthError::SerializationError(format!(
+                    "failed to serialize certificates for verification: {}",
+                    e
+                ))
+            })?,
+        };
         let key_id = format!("{} {}", msg_nonce, session.session_nonce);
-        // DELIBERATE, VERIFIED TS PARITY — do not "fix" this to
-        // `session.peer_identity_key`.
-        //
-        // TS 2.4.1 is asymmetric here and we mirror it exactly:
-        //   processCertificateRequest  -> counterparty: peerSession.peerIdentityKey
-        //   processCertificateResponse -> counterparty: message.identityKey
-        //
-        // So this path authenticates the signature against the identity the
-        // *frame* claims, not the identity the session established. A response
-        // bearing a different identityKey than the session authenticated will
-        // verify here if it is correctly self-signed. That is upstream
-        // behaviour; no verified issue tracker is recorded for this legacy seam.
-        //
-        // Preserve this signature counterparty and wire preimage. The newly
-        // supported metadata-only path additionally binds the verified identity
-        // to an authenticated session below, before replay marking or acceptance.
-        // Legacy nonempty-proof responses still require the consumer's stronger
-        // binding via `session_peer_identity_for`; that legacy seam remains unchanged.
-        let peer_pubkey = parse_public_key(&msg.identity_key)?;
 
         let verify_result = self
             .wallet
@@ -2678,53 +3108,41 @@ impl<W: WalletInterface + 'static> Peer<W> {
         if !verify_result.valid {
             return Err(AuthError::InvalidSignature(format!(
                 "Unable to verify certificate response signature for peer: {}",
-                msg.identity_key
+                session.peer_identity_key
             )));
         }
 
-        // Zero-field proofs have no verifier-specific keyring. Before they can
-        // authorize this nonce-selected session (or change its replay cache),
-        // bind the verified frame identity to the authenticated session peer.
-        // Inspect every actual type in mixed batches using only our retained
-        // request; neither an empty keyring nor the sender's request is authority.
-        let includes_metadata_proof =
-            session
-                .requested_certificates
-                .as_ref()
-                .is_some_and(|requested| {
-                    certificates.iter().any(|certificate| {
-                        requested
-                            .get(&base64_encode(&certificate.cert_type.0))
-                            .is_some_and(Vec::is_empty)
-                    })
-                });
-        if includes_metadata_proof && parse_public_key(&session.peer_identity_key)? != peer_pubkey {
-            return Err(AuthError::CertificateValidation(
-                "metadata certificate response identity does not match authenticated session"
-                    .to_string(),
-            ));
-        }
-
-        // Anti-replay gate (after signature verification, before validation and
-        // dispatch). Shares the per-session seen-set with general messages and
-        // certificate requests.
-        match self.session_manager.write().await.mark_message_seen(
-            &session.session_nonce,
-            msg_nonce,
-            now,
-        ) {
-            MarkSeen::Fresh => {}
-            MarkSeen::Replay => {
-                return Err(AuthError::ReplayDetected(format!(
-                    "duplicate certificateResponse nonce on session from {}",
-                    msg.identity_key
-                )));
-            }
-            MarkSeen::SessionGone => {
-                return Err(AuthError::SessionNotFound(format!(
-                    "session evicted during verify for nonce: {}",
-                    your_nonce
-                )));
+        // Anti-replay gate + responder promotion (after signature verification).
+        {
+            let mut mgr = self.session_manager.write().await;
+            match mgr.mark_message_seen(&session.session_nonce, msg_nonce, now) {
+                MarkSeen::Fresh => {
+                    if let Some(s) = mgr.get_session_mut(&session.session_nonce) {
+                        if !s.is_authenticated && !s.peer_nonce.is_empty() {
+                            s.is_authenticated = true;
+                            session.is_authenticated = true;
+                        }
+                    }
+                }
+                MarkSeen::Replay => {
+                    return Err(AuthError::ReplayDetected(format!(
+                        "duplicate certificateResponse nonce on session from {}",
+                        session.peer_identity_key
+                    )));
+                }
+                MarkSeen::SessionGone => {
+                    return Err(AuthError::SessionNotFound(format!(
+                        "session evicted during verify for nonce: {}",
+                        your_nonce
+                    )));
+                }
+                MarkSeen::CapExceeded => {
+                    mgr.remove_session(&session.session_nonce);
+                    return Err(AuthError::SessionNotFound(format!(
+                        "session replay cache capacity reached for nonce: {}",
+                        your_nonce
+                    )));
+                }
             }
         }
 
@@ -2738,9 +3156,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
             )));
         }
         if !certs.is_empty() {
-            // Validate against the exact request this session advertised. The
-            // mutable Peer default may have changed since the handshake, and an
-            // inbound requestedCertificates field is controlled by the sender.
+            // Validate against the exact request this session advertised.
             let certificates_valid = match validate_certificates(
                 &self.wallet,
                 &certs,
@@ -2755,7 +3171,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
             if !certificates_valid {
                 let reason = format!(
                     "certificateResponse certificate validation failed from: {}",
-                    msg.identity_key
+                    session.peer_identity_key
                 );
                 return Err(AuthError::CertificateValidation(reason));
             }
@@ -2766,36 +3182,16 @@ impl<W: WalletInterface + 'static> Peer<W> {
             .read()
             .expect("certificate authorizer lock poisoned")
             .clone();
-        // A configured authorizer owns every proof batch on a session that
-        // still requires certificates, the empty batch included: a peer that
-        // holds no certificate answers the request with `[]`, and whether that
-        // peer is admitted is the application's decision (certificate-less
-        // admission against a record the application holds). Without an
-        // authorizer an empty batch changes nothing, as in TS: the gate stays
-        // pending and only a later non-empty response can close it.
         let empty_batch_for_authorizer = certs.is_empty()
             && authorizer.is_some()
             && Self::certificate_validation_is_pending(&session);
         if !certs.is_empty() || empty_batch_for_authorizer {
-            if authorizer.is_some() {
-                // A policy decision is authority, so unlike the legacy
-                // observer-only path it must be bound to the identity that the
-                // handshake authenticated, not merely the self-signed frame.
-                if parse_public_key(&session.peer_identity_key)? != peer_pubkey {
-                    return Err(AuthError::CertificateValidation(
-                        "certificate authorization identity does not match authenticated session"
-                            .to_string(),
-                    ));
-                }
-            }
             self.authorize_and_finish_certificate_exchange(&mut session, &certs, authorizer)
                 .await?;
         }
 
-        // TS notifies listeners unconditionally, including `[]`, and awaits
-        // each listener sequentially. This is lossless backpressure rather than
-        // a bounded channel whose receiver may never be claimed.
-        self.fire_certificates_received_listeners(&msg.identity_key, &certs)
+        // Notify listeners using the canonical verified session identity.
+        self.fire_certificates_received_listeners(&session.peer_identity_key, &certs)
             .await?;
 
         Ok(())
@@ -2803,7 +3199,10 @@ impl<W: WalletInterface + 'static> Peer<W> {
 
     /// Handle an incoming initialRequest message.
     ///
-    /// Creates a session, signs a response, and sends the initialResponse back.
+    /// Creates an unauthenticated responder session (promoted on the peer's first
+    /// signature-verified follow-up frame, matching TS Peer.ts:880-891), signs a
+    /// response, sends `initialResponse` FIRST, and then notifies any registered
+    /// certificate-request listeners (`rust-authsocket#6`).
     async fn handle_initial_request(&self, msg: AuthMessage) -> Result<(), AuthError> {
         let peer_initial_nonce = msg.initial_nonce.as_deref().ok_or_else(|| {
             AuthError::InvalidMessage("missing initialNonce in initialRequest".to_string())
@@ -2815,6 +3214,18 @@ impl<W: WalletInterface + 'static> Peer<W> {
             ));
         }
         let peer_pubkey = parse_public_key(&msg.identity_key)?;
+        let canonical_peer_identity = peer_pubkey.to_der_hex();
+
+        // P1-3 / BRC-31 conformance vector .14: reject replayed initialRequest nonces.
+        {
+            let mut mgr = self.session_manager.write().await;
+            let now = now_ms();
+            if !mgr.claim_initial_request_nonce(&canonical_peer_identity, peer_initial_nonce, now) {
+                return Err(AuthError::ReplayDetected(format!(
+                    "replayed initialRequest nonce from {canonical_peer_identity}"
+                )));
+            }
+        }
 
         // Create our session nonce
         let session_nonce = create_nonce(&self.wallet).await?;
@@ -2826,9 +3237,10 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let requested_certificates_on_wire =
             Some(requested_certificates.clone().unwrap_or_default());
 
-        // Add session (authenticated -- responder trusts after signature
-        // verification). Write lock. Touch for the idle-reaping baseline and
-        // opportunistically reap idle sessions on this handshake path.
+        // P0-2 / P0-3: The initialRequest has no requester signature. Store the
+        // responder session with `is_authenticated: false` until the requester
+        // proves control of `canonical_peer_identity` on a signed follow-up frame,
+        // and NEVER evict an authenticated session to admit an unauthenticated one.
         let reaped = {
             let certificates_required = requested_certificates
                 .as_ref()
@@ -2836,43 +3248,48 @@ impl<W: WalletInterface + 'static> Peer<W> {
             let mut mgr = self.session_manager.write().await;
             let now = now_ms();
             let mut reaped = mgr.reap_idle(now);
-            reaped.extend(mgr.add_session_capped(
-                PeerSession {
-                    session_nonce: session_nonce.clone(),
-                    peer_identity_key: peer_pubkey.to_der_hex(),
-                    peer_nonce: peer_initial_nonce.to_string(),
-                    is_authenticated: true,
-                    requested_certificates: requested_certificates.clone(),
-                    certificates_required,
-                    certificates_validated: !certificates_required,
-                },
-                now,
-                MAX_SESSIONS,
-            ));
+            let evicted = mgr
+                .try_add_session_capped(
+                    PeerSession {
+                        session_nonce: session_nonce.clone(),
+                        peer_identity_key: canonical_peer_identity.clone(),
+                        peer_nonce: peer_initial_nonce.to_string(),
+                        is_authenticated: false,
+                        requested_certificates: requested_certificates.clone(),
+                        certificates_required,
+                        certificates_validated: !certificates_required,
+                    },
+                    now,
+                    MAX_SESSIONS,
+                )
+                .ok_or_else(|| {
+                    AuthError::AuthFailed(
+                        "session capacity reached with authenticated sessions".to_string(),
+                    )
+                })?;
+            reaped.extend(evicted);
             reaped
         };
         self.cleanup_reaped_sessions(&reaped).await;
 
-        // If the peer requested certificates in their initialRequest, resolve
-        // them here so we can embed the response in the single-round-trip
-        // initialResponse (TS Peer.ts:509-528). Listener mode notifies the
-        // handler and leaves `certificates_to_include` as None — the handler
-        // can issue a separate certificateResponse if needed.
+        // If the peer requested certificates in their initialRequest:
+        // - In auto-response mode (no listeners), resolve certificates now to embed
+        //   them directly in the single-round-trip `initialResponse`.
+        // - In listener mode, defer firing listeners until AFTER `initialResponse`
+        //   has been sent on the transport (`rust-authsocket#6`) so any standalone
+        //   `certificateResponse` sent by the listener cannot arrive before
+        //   `initialResponse`.
         let mut certificates_to_include: Option<Vec<VerifiableCertificate>> = None;
-        if let Some(ref requested) = msg.requested_certificates {
-            if !requested.certifiers.is_empty() {
-                // Observer channel: non-blocking fire-and-forget.
-                let _ = self
-                    .certificate_request_tx
-                    .try_send((msg.identity_key.clone(), requested.clone()));
-
-                if self.has_certificate_request_listeners() {
-                    self.fire_certificate_request_listeners(&msg.identity_key, requested);
-                } else {
-                    let verifiable =
-                        get_verifiable_certificates(&self.wallet, requested, &peer_pubkey).await?;
-                    certificates_to_include = Some(verifiable);
-                }
+        let has_cert_request = msg
+            .requested_certificates
+            .as_ref()
+            .is_some_and(|requested| !requested.certifiers.is_empty());
+        let has_listeners = self.has_certificate_request_listeners();
+        if has_cert_request && !has_listeners {
+            if let Some(ref requested) = msg.requested_certificates {
+                let verifiable =
+                    get_verifiable_certificates(&self.wallet, requested, &peer_pubkey).await?;
+                certificates_to_include = Some(verifiable);
             }
         }
 
@@ -2938,26 +3355,25 @@ impl<W: WalletInterface + 'static> Peer<W> {
             signature: Some(sig_result.signature),
         };
 
-        self.transport.send(response).await
+        self.transport.send(response).await?;
+
+        // Notify observer channel and certificate-request listeners AFTER
+        // `initialResponse` has been transmitted (`rust-authsocket#6`).
+        if has_cert_request {
+            if let Some(ref requested) = msg.requested_certificates {
+                let _ = self
+                    .certificate_request_tx
+                    .try_send((canonical_peer_identity.clone(), requested.clone()));
+                if has_listeners {
+                    self.fire_certificate_request_listeners(&canonical_peer_identity, requested);
+                }
+            }
+        }
+
+        Ok(())
     }
 
-    /// Verify an incoming general message without any side effects on the
-    /// transport or event channels.
-    ///
-    /// This is the **lock-free, `&self` hot path** intended for the HTTP
-    /// server middleware: it verifies the BRC-103 nonce + signature against the
-    /// authenticated session and returns. It:
-    ///
-    /// - takes only a brief `session_manager.read()` lock (cloning the session
-    ///   out before the wallet crypto await — the read lock is never held
-    ///   across `.await`), so N concurrent verifies on one session proceed
-    ///   without contention;
-    /// - does **not** touch the transport receiver or handshake response map;
-    /// - does **not** push to the `general_message` channel (the server path
-    ///   only needs the verification result, not the decoded payload).
-    ///
-    /// Callable on `&Peer` (and thus on `Arc<Peer<W>>`), enabling concurrent
-    /// in-flight general messages on a single authenticated session.
+    /// Resolve and validate session bindings for an incoming general message.
     async fn resolve_general_message_session(
         &self,
         msg: &AuthMessage,
@@ -2977,9 +3393,6 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let peer_pubkey = parse_public_key(&msg.identity_key)?;
         let canonical_peer_identity = peer_pubkey.to_der_hex();
 
-        // Every honest sender mints a fresh 32-byte per-message nonce; a message
-        // without one cannot be replay-protected, so reject it outright (stricter
-        // than the TS reference, wire-compatible since TS always sets it).
         let msg_nonce = msg.nonce.as_deref().unwrap_or("");
         if msg_nonce.is_empty() {
             return Err(AuthError::InvalidMessage(format!(
@@ -2988,9 +3401,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
             )));
         }
 
-        // Verify session exists AND is not idle-expired. Brief read lock — clone
-        // out before crypto. Honoring the TTL here means a stale/captured
-        // `yourNonce` stops resolving a live session once the idle window lapses.
+        // Verify session exists AND is not idle-expired.
         let now = now_ms();
         let session = self
             .session_manager
@@ -3002,13 +3413,6 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 AuthError::SessionNotFound(format!("Session not found for nonce: {}", your_nonce))
             })?;
 
-        // TS parity (Peer.processGeneralMessage verifies against
-        // peerSession.peerIdentityKey): the general message must come from the
-        // peer bound to THIS session during the handshake — not merely from
-        // whoever the message claims to be. Without this, a captured `yourNonce`
-        // could carry a message signed by a different (attacker-held) key and
-        // still verify against that claimed key. Bind to the session peer, like
-        // the certificate-request/response paths already do.
         if canonical_peer_identity != session.peer_identity_key {
             return Err(AuthError::InvalidMessage(format!(
                 "general message identity_key {} does not match session peer {}",
@@ -3020,11 +3424,18 @@ impl<W: WalletInterface + 'static> Peer<W> {
     }
 
     pub async fn verify_general_message(&self, msg: AuthMessage) -> Result<(), AuthError> {
+        // P1-3: Enforce current-version general message envelope.
+        if msg.version != AUTH_VERSION || msg.message_type != MessageType::General {
+            return Err(AuthError::InvalidMessage(format!(
+                "verify_general_message requires version {} general message, got version {} type {:?}",
+                AUTH_VERSION, msg.version, msg.message_type
+            )));
+        }
         let your_nonce = msg.your_nonce.as_deref().ok_or_else(|| {
             AuthError::InvalidMessage("missing yourNonce in general message".to_string())
         })?;
         let (session, peer_pubkey) = self.resolve_general_message_session(&msg).await?;
-        if !session.is_authenticated {
+        if !Self::session_accepts_signed_inbound(&session) {
             return Err(AuthError::NotAuthenticated(format!(
                 "session not authenticated for nonce: {}",
                 your_nonce
@@ -3047,11 +3458,6 @@ impl<W: WalletInterface + 'static> Peer<W> {
 
     /// Verify an HTTP general request while distinguishing certificate policy
     /// refusal from malformed, forged, replayed, or session-mismatched input.
-    ///
-    /// Unlike [`Peer::verify_general_message`], this method completes signature
-    /// verification and atomically replay-marks an authentic request before it
-    /// reports the certificate gate. Only that path can mint the opaque refusal
-    /// capability consumed by [`Peer::sign_certificate_refusal`].
     pub async fn verify_general_message_for_http(
         &self,
         msg: AuthMessage,
@@ -3083,7 +3489,7 @@ impl<W: WalletInterface + 'static> Peer<W> {
                 )
             })?;
         let (session, peer_pubkey) = self.resolve_general_message_session(&msg).await?;
-        if !session.is_authenticated {
+        if !Self::session_accepts_signed_inbound(&session) {
             return Err(AuthError::NotAuthenticated(format!(
                 "session not authenticated for nonce: {}",
                 your_nonce
@@ -3094,9 +3500,8 @@ impl<W: WalletInterface + 'static> Peer<W> {
             .await?;
         self.mark_general_message_seen(&msg, &session).await?;
 
-        // Re-read after the replay commit. Authorization may have completed
-        // during signature verification; a stale pre-crypto clone must not
-        // manufacture a refusal capability for an already-authorized session.
+        // Re-read after the replay commit (which also promoted responder sessions
+        // to `is_authenticated = true`).
         let current = self
             .session_manager
             .read()
@@ -3132,12 +3537,6 @@ impl<W: WalletInterface + 'static> Peer<W> {
 
     /// Sign the deterministic certificate refusal corresponding to one already
     /// authenticated HTTP request.
-    ///
-    /// The opaque capability is consumed, bound to one exact live session and
-    /// BRC-104 request ID, and rejected if the gate state changed. The serialized
-    /// BRC-104 response payload must begin with that same request ID, so a
-    /// capability cannot be redirected to a different request. Normal response
-    /// signing remains certificate-gated via [`Peer::create_general_message`].
     pub async fn sign_certificate_refusal(
         &self,
         refusal: VerifiedCertificateRefusal,
@@ -3254,18 +3653,16 @@ impl<W: WalletInterface + 'static> Peer<W> {
         let msg_nonce = msg.nonce.as_deref().unwrap_or("");
         let now = now_ms();
 
-        // Anti-replay gate (AFTER signature verification, so the seen-set is
-        // never poisoned by unauthenticated input; BEFORE dispatch). Brief
-        // synchronous write lock — no `.await` is held while it is taken, so the
-        // lock-free hot path is not serialized across crypto. The check-and-
-        // insert is atomic, so concurrent verifies of the SAME captured message
-        // resolve to exactly one acceptance and the rest are rejected.
-        match self.session_manager.write().await.mark_message_seen(
-            &session.session_nonce,
-            msg_nonce,
-            now,
-        ) {
-            MarkSeen::Fresh => {}
+        // Anti-replay gate + responder promotion (AFTER signature verification).
+        let mut mgr = self.session_manager.write().await;
+        match mgr.mark_message_seen(&session.session_nonce, msg_nonce, now) {
+            MarkSeen::Fresh => {
+                if let Some(s) = mgr.get_session_mut(&session.session_nonce) {
+                    if !s.is_authenticated && !s.peer_nonce.is_empty() {
+                        s.is_authenticated = true;
+                    }
+                }
+            }
             MarkSeen::Replay => {
                 return Err(AuthError::ReplayDetected(format!(
                     "duplicate general message nonce on session from {}",
@@ -3275,6 +3672,13 @@ impl<W: WalletInterface + 'static> Peer<W> {
             MarkSeen::SessionGone => {
                 return Err(AuthError::SessionNotFound(format!(
                     "session evicted during verify for nonce: {}",
+                    your_nonce
+                )));
+            }
+            MarkSeen::CapExceeded => {
+                mgr.remove_session(&session.session_nonce);
+                return Err(AuthError::SessionNotFound(format!(
+                    "session replay cache capacity reached for nonce: {}",
                     your_nonce
                 )));
             }
@@ -7878,7 +8282,7 @@ mod tests {
 
         let initial_response = signed_initial_response(
             &response_wallet,
-            response_identity,
+            response_identity.clone(),
             &requester_identity,
             requester_session_nonce.clone(),
             Some(vec![certificate]),
@@ -7894,12 +8298,22 @@ mod tests {
                 if message.contains("does not match pending session peer")),
             "a response from an identity that was not dialed must be rejected: {result:?}"
         );
-        let pending = requester
-            .session_by_identifier(&requester_session_nonce)
-            .await
-            .expect("rejected replacement leaves the pending session intact");
-        assert_eq!(pending.peer_identity_key, early_sender_identity);
-        assert!(!pending.is_authenticated);
+        // P1-3: failed initiate_handshake cleans up the preliminary unauthenticated
+        // session and must never admit a session for the mismatched response identity.
+        assert!(
+            requester
+                .session_by_identifier(&requester_session_nonce)
+                .await
+                .is_none(),
+            "failed initiate_handshake must clean up its preliminary session"
+        );
+        assert!(
+            requester
+                .session_by_identifier(&response_identity)
+                .await
+                .is_none(),
+            "rejected replacement must not create a session for response_identity"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9741,6 +10155,10 @@ mod tests {
             session.certificates_required = true;
             session.certificates_validated = false;
             session.is_authenticated = authenticated;
+            if !authenticated {
+                // Model an unauthenticated pending initiator session (no peer_nonce yet).
+                session.peer_nonce.clear();
+            }
         }
         let before_seen = verifier
             .session_manager
@@ -9760,10 +10178,10 @@ mod tests {
         .await;
         let result = bounded(verifier.dispatch_message(response)).await;
         let after = verifier.session_by_identifier(&nonce).await.unwrap();
-        if metadata && (!matching || !authenticated) {
+        if !matching || !authenticated {
             assert!(
                 result.is_err(),
-                "metadata response accepted: result={result:?}, validated={}, listeners={}",
+                "certificate response with mismatched identity or pending session accepted: result={result:?}, validated={}, listeners={}",
                 after.certificates_validated,
                 events.lock().unwrap().len()
             );
@@ -9815,8 +10233,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metadata_session_binding_preserves_legacy_nonempty_frame_identity_parity() {
-        // Legacy frame-identity behavior remains a consumer binding requirement;
-        // this test limits the new runtime check to metadata-only acceptance.
+        // P0-5: certificateResponse now unconditionally binds msg.identity_key
+        // to session.peer_identity_key for both metadata-only and disclosed-field
+        // responses, rejecting spoofed frame identities before decryption/replay.
         metadata_session_binding_case(false, false, false, true).await;
     }
 
