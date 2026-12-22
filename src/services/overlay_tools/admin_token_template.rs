@@ -262,8 +262,10 @@ impl OverlayAdminTokenTemplate {
                 "Discovery advertisement signature length is invalid".to_string(),
             ));
         }
-        let signature = crate::primitives::signature::Signature::from_der(sig_bytes)
-            .map_err(|e| ServicesError::Overlay(format!("Invalid advertisement DER signature: {e}")))?;
+        let signature =
+            crate::primitives::signature::Signature::from_der(sig_bytes).map_err(|e| {
+                ServicesError::Overlay(format!("Invalid advertisement DER signature: {e}"))
+            })?;
 
         let identity_pubkey = crate::primitives::public_key::PublicKey::from_string(
             &template.identity_key,
@@ -390,7 +392,10 @@ fn extract_output_from_beef(
 /// Enforces credential-free HTTPS URLs without query/fragment/non-root path
 /// and rejects loopback/private/link-local hosts unless `allow_http` is true
 /// (for `Network::Local`).
-pub(crate) fn validate_overlay_host_url(raw: &str, allow_http: bool) -> Result<String, ServicesError> {
+pub(crate) fn validate_overlay_host_url(
+    raw: &str,
+    allow_http: bool,
+) -> Result<String, ServicesError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return Err(ServicesError::Http(format!(
@@ -432,7 +437,10 @@ pub(crate) fn validate_overlay_host_url(raw: &str, allow_http: bool) -> Result<S
 /// Returns true if a hostname or IP literal targets localhost, loopback,
 /// private RFC1918/ULA, link-local, or unspecified addresses.
 pub(crate) fn is_disallowed_public_host(host: &str) -> bool {
-    let lower = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let lower = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     if lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")

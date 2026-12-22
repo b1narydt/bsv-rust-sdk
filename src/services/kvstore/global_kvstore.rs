@@ -60,7 +60,9 @@ fn validate_tags(tags: &[String]) -> Result<(), ServicesError> {
     Ok(())
 }
 
-fn tx_input_outpoint(input: &crate::transaction::TransactionInput) -> Result<String, ServicesError> {
+fn tx_input_outpoint(
+    input: &crate::transaction::TransactionInput,
+) -> Result<String, ServicesError> {
     let txid = if let Some(ref s) = input.source_txid {
         s.to_ascii_lowercase()
     } else if let Some(ref src_tx) = input.source_transaction {
@@ -170,7 +172,12 @@ impl<W: WalletInterface> GlobalKvStore<W> {
             broadcaster_resolver,
         )?;
 
-        Ok(Self::new_with_overlay(wallet, config, resolver, broadcaster))
+        Ok(Self::new_with_overlay(
+            wallet,
+            config,
+            resolver,
+            broadcaster,
+        ))
     }
 
     /// Create a new GlobalKvStore with custom overlay `LookupResolver` and `TopicBroadcaster`.
@@ -215,7 +222,9 @@ impl<W: WalletInterface> GlobalKvStore<W> {
                 self.config.originator.as_deref(),
             )
             .await
-            .map_err(|e| ServicesError::KvStore(format!("getPublicKey(identityKey) failed: {e}")))?;
+            .map_err(|e| {
+                ServicesError::KvStore(format!("getPublicKey(identityKey) failed: {e}"))
+            })?;
         Ok((result.public_key.to_der_hex(), result.public_key.to_der()))
     }
 
@@ -242,15 +251,12 @@ impl<W: WalletInterface> GlobalKvStore<W> {
                         token.txid
                     ))
                 })?;
-            let out = tx
-                .outputs
-                .get(token.output_index as usize)
-                .ok_or_else(|| {
-                    ServicesError::KvStore(format!(
-                        "Existing KVStore token output index {} out of bounds",
-                        token.output_index
-                    ))
-                })?;
+            let out = tx.outputs.get(token.output_index as usize).ok_or_else(|| {
+                ServicesError::KvStore(format!(
+                    "Existing KVStore token output index {} out of bounds",
+                    token.output_index
+                ))
+            })?;
             merged.merge_beef(&beef).map_err(|e| {
                 ServicesError::KvStore(format!("Failed to merge existing KVStore BEEFs: {e}"))
             })?;
@@ -374,7 +380,9 @@ impl<W: WalletInterface> GlobalKvStore<W> {
                     self.config.originator.as_deref(),
                 )
                 .await
-                .map_err(|e| ServicesError::KvStore(format!("Failed to sign KVStore action: {e}")))?;
+                .map_err(|e| {
+                    ServicesError::KvStore(format!("Failed to sign KVStore action: {e}"))
+                })?;
 
             let tx_bytes = signed.tx.ok_or_else(|| {
                 ServicesError::KvStore("Wallet sign_action did not return tx bytes".into())
@@ -798,7 +806,9 @@ impl<W: WalletInterface> GlobalKvStore<W> {
 
         // Decode PushDrop script properly (supports both LockPosition::Before and After).
         let decoded = push_drop::decode(&output.locking_script)
-            .or_else(|_| push_drop::decode_with_position(&output.locking_script, LockPosition::After))
+            .or_else(|_| {
+                push_drop::decode_with_position(&output.locking_script, LockPosition::After)
+            })
             .map_err(|e| ServicesError::KvStore(format!("invalid PushDrop script: {e}")))?;
         let fields = &decoded.fields;
 

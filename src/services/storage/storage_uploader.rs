@@ -163,7 +163,9 @@ pub fn build_upload_headers(
             ServicesError::Storage(format!("invalid required header name '{raw_name}': {e}"))
         })?;
         let header_value = HeaderValue::from_str(raw_val).map_err(|e| {
-            ServicesError::Storage(format!("invalid required header value for '{raw_name}': {e}"))
+            ServicesError::Storage(format!(
+                "invalid required header value for '{raw_name}': {e}"
+            ))
         })?;
         if header_name == CONTENT_TYPE {
             has_content_type = true;
@@ -397,10 +399,7 @@ impl<W: WalletInterface + Clone + 'static> StorageUploader<W> {
                         if !is_err {
                             if let Some(amount) = val.get("quote").and_then(|v| v.as_u64()) {
                                 if amount <= MAX_SATOSHIS {
-                                    quotes.push(ProviderCostQuote {
-                                        host: base,
-                                        amount,
-                                    });
+                                    quotes.push(ProviderCostQuote { host: base, amount });
                                 }
                             }
                         }

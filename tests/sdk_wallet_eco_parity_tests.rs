@@ -30,7 +30,9 @@ use bsv::wallet::types::{
 };
 use bsv::wallet::validation::{validate_encrypt_args, validate_list_outputs_args};
 
-async fn wallet_identity_key(wallet: &dyn WalletInterface) -> bsv::primitives::public_key::PublicKey {
+async fn wallet_identity_key(
+    wallet: &dyn WalletInterface,
+) -> bsv::primitives::public_key::PublicKey {
     wallet
         .get_public_key(
             GetPublicKeyArgs {
@@ -115,7 +117,10 @@ fn p0_3_p1_1_wallet_serializer_roundtrip_and_truncated_input_safety() {
         outs[0].tags.as_deref(),
         Some(&["tag-1".to_string(), "tag-2".to_string()][..])
     );
-    assert_eq!(outs[0].custom_instructions.as_deref(), Some("{\"k\":\"v\"}"));
+    assert_eq!(
+        outs[0].custom_instructions.as_deref(),
+        Some("{\"k\":\"v\"}")
+    );
 
     // Truncated bytes must return Err, never panic or OOM.
     assert!(deserialize_create_action_args(&bytes[..bytes.len() / 2]).is_err());
@@ -353,9 +358,8 @@ async fn p1_10_brc77_signed_message_wallet_and_expected_signer() {
     assert_eq!(verified_signer.to_der(), alice_pub.to_der());
 
     // Expected signer matches Alice (raw key helper) -> ok.
-    let verified_raw =
-        verify_with_expected_signer(&signed, msg, Some(&bob_key), Some(&alice_pub))
-            .expect("expected signer match");
+    let verified_raw = verify_with_expected_signer(&signed, msg, Some(&bob_key), Some(&alice_pub))
+        .expect("expected signer match");
     assert_eq!(verified_raw.to_der(), alice_pub.to_der());
 
     // Expected signer is Mallory (wrong signer) -> rejected BEFORE recipient check!
@@ -400,7 +404,10 @@ mod serde_parity {
             counterparty_type: CounterpartyType::Self_,
             public_key: None,
         };
-        assert_eq!(serde_json::to_value(&cp_self).unwrap(), serde_json::json!("self"));
+        assert_eq!(
+            serde_json::to_value(&cp_self).unwrap(),
+            serde_json::json!("self")
+        );
 
         let cp_anyone = Counterparty {
             counterparty_type: CounterpartyType::Anyone,
@@ -767,11 +774,9 @@ mod network_parity {
                 .remove(&args.reference)
                 .ok_or_else(|| WalletError::InvalidParameter("unknown reference".into()))?;
             for (idx, spend) in args.spends {
-                let inp = pending
-                    .tx
-                    .inputs
-                    .get_mut(idx as usize)
-                    .ok_or_else(|| WalletError::InvalidParameter("input idx out of bounds".into()))?;
+                let inp = pending.tx.inputs.get_mut(idx as usize).ok_or_else(|| {
+                    WalletError::InvalidParameter("input idx out of bounds".into())
+                })?;
                 inp.unlocking_script = Some(UnlockingScript::from_binary(&spend.unlocking_script));
                 if let Some(seq) = spend.sequence_number {
                     inp.sequence = seq;
@@ -852,7 +857,8 @@ mod network_parity {
             }
 
             let mut beef_bytes = None;
-            if matches!(args.include, Some(OutputInclude::EntireTransactions)) && !matched.is_empty()
+            if matches!(args.include, Some(OutputInclude::EntireTransactions))
+                && !matched.is_empty()
             {
                 let mut beef = Beef::new(BEEF_V2);
                 for u in &matched {
@@ -1063,7 +1069,10 @@ mod network_parity {
             })
         }
 
-        async fn get_height(&self, _originator: Option<&str>) -> Result<GetHeightResult, WalletError> {
+        async fn get_height(
+            &self,
+            _originator: Option<&str>,
+        ) -> Result<GetHeightResult, WalletError> {
             Ok(GetHeightResult { height: 850_000 })
         }
 
@@ -1072,7 +1081,9 @@ mod network_parity {
             _args: GetHeaderArgs,
             _originator: Option<&str>,
         ) -> Result<GetHeaderResult, WalletError> {
-            Ok(GetHeaderResult { header: vec![0; 80] })
+            Ok(GetHeaderResult {
+                header: vec![0; 80],
+            })
         }
 
         async fn get_network(
@@ -1122,18 +1133,16 @@ mod network_parity {
         assert_eq!(verified.topic_or_service, "tm_parity");
 
         // HTTP rejected unless allow_http = true.
-        assert!(
-            OverlayAdminTokenTemplate::lock_canonical(
-                &host_wallet,
-                None,
-                "SHIP",
-                "http://overlay.example.com",
-                "tm_parity",
-                false,
-            )
-            .await
-            .is_err()
-        );
+        assert!(OverlayAdminTokenTemplate::lock_canonical(
+            &host_wallet,
+            None,
+            "SHIP",
+            "http://overlay.example.com",
+            "tm_parity",
+            false,
+        )
+        .await
+        .is_err());
 
         // Tampering with the advertised domain in the PushDrop script fails ECDSA verification.
         let mut bad_bytes = script.to_binary();
@@ -1279,9 +1288,8 @@ mod network_parity {
             .await
             .to_der_hex();
 
-        let module =
-            Brc29RemittanceModule::new_strict(Brc29RemittanceModuleConfig::default())
-                .expect("strict BRC-29");
+        let module = Brc29RemittanceModule::new_strict(Brc29RemittanceModuleConfig::default())
+            .expect("strict BRC-29");
         let terms = Brc29OptionTerms {
             amount_satoshis: 1000,
             payee: payee_pub.clone(),
@@ -1345,7 +1353,13 @@ mod network_parity {
             logger: None,
         };
         let outcome = module
-            .accept_settlement("thread-1", Some(&invoice), &forged_artifact, &payer_pub, &ctx)
+            .accept_settlement(
+                "thread-1",
+                Some(&invoice),
+                &forged_artifact,
+                &payer_pub,
+                &ctx,
+            )
             .await
             .expect("accept_settlement should return Terminate, not panic");
         assert!(
@@ -1446,7 +1460,10 @@ mod network_parity {
     #[tokio::test]
     async fn p0_8_p1_9_contacts_manager_end_to_end_pushdrop_crud() {
         let wallet = Arc::new(MockEcosystemWallet::new());
-        let alice_key = PrivateKey::from_random().unwrap().to_public_key().to_der_hex();
+        let alice_key = PrivateKey::from_random()
+            .unwrap()
+            .to_public_key()
+            .to_der_hex();
 
         let cm = ContactsManager::new(wallet.clone(), None);
         let contact = Contact {
@@ -1565,7 +1582,10 @@ mod network_parity {
             Some("hello")
         );
 
-        let outpoint_2 = store.set("greeting", "world").await.expect("set 2 overwrite");
+        let outpoint_2 = store
+            .set("greeting", "world")
+            .await
+            .expect("set 2 overwrite");
         assert_ne!(outpoint_1, outpoint_2);
         assert_eq!(
             store.get("greeting", None).await.unwrap().as_deref(),
@@ -1664,12 +1684,10 @@ mod network_parity {
             skip: None,
             sort_order: None,
         };
-        assert!(
-            store
-                .get(&too_many_tags, KvStoreGetOptions::default())
-                .await
-                .is_err()
-        );
+        assert!(store
+            .get(&too_many_tags, KvStoreGetOptions::default())
+            .await
+            .is_err());
 
         let overlong_tag = KvStoreQuery {
             key: None,
@@ -1681,12 +1699,10 @@ mod network_parity {
             skip: None,
             sort_order: None,
         };
-        assert!(
-            store
-                .get(&overlong_tag, KvStoreGetOptions::default())
-                .await
-                .is_err()
-        );
+        assert!(store
+            .get(&overlong_tag, KvStoreGetOptions::default())
+            .await
+            .is_err());
 
         // 1. Set creates a real PushDrop token and broadcasts it to tm_kvstore.
         let outpoint = store

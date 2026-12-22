@@ -7,8 +7,10 @@
     "aes_gcm_encrypt": "pre-existing; reviewed 2026-08-22",
     "bitcore_decrypt": "pre-existing; reviewed 2026-08-22",
     "bitcore_encrypt": "pre-existing; reviewed 2026-08-22",
+    "broadcast_beef_with_off_chain": "pre-existing; reviewed 2026-08-22",
     "certificate_admission_configuration": "cross-crate certificate-admission snapshot API; production consumer is bsv-auth-axum-middleware AuthLayer construction and per-request invariant enforcement; reviewed 2026-09-22",
     "create_keyring_for_verifier": "pre-existing; reviewed 2026-08-22",
+    "decode_from_beef": "pre-existing; reviewed 2026-08-22",
     "decode_script_bip276": "pre-existing; reviewed 2026-08-22",
     "decrypt_block": "pre-existing; reviewed 2026-08-22",
     "electrum_encrypt": "pre-existing; reviewed 2026-08-22",
@@ -58,6 +60,7 @@
     "to_seed": "pre-existing; reviewed 2026-08-22",
     "to_wif": "pre-existing; reviewed 2026-08-22",
     "with_cache": "pre-existing; reviewed 2026-08-22",
-    "with_url": "pre-existing; reviewed 2026-08-22"
+    "with_url": "pre-existing; reviewed 2026-08-22",
+    "write_request_frame": "pre-existing; reviewed 2026-08-22"
   }
 }

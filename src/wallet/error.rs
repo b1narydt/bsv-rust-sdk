@@ -175,7 +175,11 @@ impl WalletError {
     #[cfg(feature = "serde")]
     pub fn from_wire_json(value: &serde_json::Value) -> Option<Self> {
         let obj = value.as_object()?;
-        if !obj.get("isError").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if !obj
+            .get("isError")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             return None;
         }
         let code_u64 = obj.get("code").and_then(|v| v.as_u64())?;

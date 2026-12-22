@@ -313,15 +313,12 @@ impl LookupResolver {
                     let code = status.as_u16();
                     // 4xx responses (except 408 Request Timeout and 429 Too Many Requests)
                     // are treated as neutral rather than host failures (TS LookupResolver parity).
-                    let should_penalize =
-                        code == 408 || code == 429 || !(400..500).contains(&code);
+                    let should_penalize = code == 408 || code == 429 || !(400..500).contains(&code);
                     if should_penalize {
                         let mut rep = self.reputation.write().await;
                         rep.record_failure(host, Some(&format!("HTTP {code}")));
                     }
-                    return Err(ServicesError::Http(format!(
-                        "Lookup failed: HTTP {status}"
-                    )));
+                    return Err(ServicesError::Http(format!("Lookup failed: HTTP {status}")));
                 }
 
                 let content_type = response
@@ -416,9 +413,7 @@ impl LookupResolver {
 
             let context_length_u64 = read_varint_u64(data, &mut pos)?;
             let context_length = usize::try_from(context_length_u64).map_err(|_| {
-                ServicesError::Serialization(
-                    "binary response: context length overflow".to_string(),
-                )
+                ServicesError::Serialization("binary response: context length overflow".to_string())
             })?;
             if context_length > MAX_LOOKUP_CONTEXT_BYTES {
                 return Err(ServicesError::Serialization(format!(

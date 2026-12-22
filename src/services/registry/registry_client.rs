@@ -34,7 +34,9 @@ use crate::wallet::types::{
 };
 use crate::wallet::WalletInterface;
 
-fn tx_input_outpoint(input: &crate::transaction::TransactionInput) -> Result<String, ServicesError> {
+fn tx_input_outpoint(
+    input: &crate::transaction::TransactionInput,
+) -> Result<String, ServicesError> {
     let txid = if let Some(ref s) = input.source_txid {
         s.to_ascii_lowercase()
     } else if let Some(ref src_tx) = input.source_transaction {
@@ -190,9 +192,7 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
                 },
                 resolver,
             )
-            .map_err(|e| {
-                ServicesError::Registry(format!("Failed to create broadcaster: {}", e))
-            })?;
+            .map_err(|e| ServicesError::Registry(format!("Failed to create broadcaster: {}", e)))?;
             broadcaster.broadcast_beef(tx_bytes).await
         };
 
@@ -325,10 +325,7 @@ impl<W: WalletInterface + ?Sized> RegistryClient<W> {
                 Err(err) => {
                     let _ = self
                         .wallet
-                        .abort_action(
-                            AbortActionArgs { reference },
-                            self.originator.as_deref(),
-                        )
+                        .abort_action(AbortActionArgs { reference }, self.originator.as_deref())
                         .await;
                     return Err(err);
                 }

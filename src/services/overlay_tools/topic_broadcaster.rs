@@ -844,14 +844,13 @@ fn validate_instruction_indices(indices: &[u32], label: &str) -> Result<(), Serv
 /// AtomicBEEF wrapper) for SHIP `/submit`.
 #[allow(clippy::result_large_err)]
 fn normalize_beef_for_ship(beef: &[u8]) -> Result<(String, Vec<u8>), BroadcastFailure> {
-    let parsed = Beef::from_binary(&mut std::io::Cursor::new(beef)).map_err(|e| {
-        BroadcastFailure {
+    let parsed =
+        Beef::from_binary(&mut std::io::Cursor::new(beef)).map_err(|e| BroadcastFailure {
             status: 0,
             code: "ERR_BEEF_PARSE".to_string(),
             description: format!("Failed to parse BEEF: {e}"),
             ..Default::default()
-        }
-    })?;
+        })?;
 
     let txid = parsed
         .atomic_txid
