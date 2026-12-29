@@ -2199,3 +2199,86 @@ test_args_vector!(
         partial: None,
     }
 );
+
+#[test]
+fn test_list_outputs_empty_custom_instructions_presence() {
+    let result = ListOutputsResult {
+        total_outputs: 2,
+        beef: None,
+        outputs: vec![
+            Output {
+                satoshis: 1000,
+                locking_script: None,
+                spendable: true,
+                custom_instructions: Some(String::new()),
+                tags: None,
+                outpoint: OUTPOINT_STR.to_string(),
+                labels: None,
+            },
+            Output {
+                satoshis: 2000,
+                locking_script: None,
+                spendable: false,
+                custom_instructions: None,
+                tags: None,
+                outpoint: OUTPOINT_STR.to_string(),
+                labels: None,
+            },
+        ],
+    };
+
+    let wire = list_outputs::serialize_list_outputs_result_with_encoding(&result, true).unwrap();
+    let decoded = list_outputs::deserialize_list_outputs_result_with_encoding(&wire, true).unwrap();
+    assert_eq!(decoded.outputs[0].custom_instructions.as_deref(), Some(""));
+    assert_eq!(decoded.outputs[1].custom_instructions, None);
+    assert!(decoded.outputs[0].spendable);
+    assert!(!decoded.outputs[1].spendable);
+}
+
+#[test]
+fn test_list_actions_empty_basket_and_custom_instructions_presence() {
+    let result = ListActionsResult {
+        total_actions: 1,
+        actions: vec![Action {
+            txid: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_string(),
+            satoshis: 500,
+            status: ActionStatus::Completed,
+            is_outgoing: true,
+            description: "empty optional fields".to_string(),
+            labels: None,
+            version: 1,
+            lock_time: 0,
+            inputs: None,
+            outputs: Some(vec![
+                ActionOutput {
+                    satoshis: 500,
+                    locking_script: None,
+                    spendable: true,
+                    custom_instructions: Some(String::new()),
+                    tags: vec![],
+                    output_index: 0,
+                    output_description: "empty present".to_string(),
+                    basket: Some(String::new()),
+                },
+                ActionOutput {
+                    satoshis: 250,
+                    locking_script: None,
+                    spendable: false,
+                    custom_instructions: None,
+                    tags: vec![],
+                    output_index: 1,
+                    output_description: "absent".to_string(),
+                    basket: None,
+                },
+            ]),
+        }],
+    };
+
+    let wire = list_actions::serialize_list_actions_result(&result).unwrap();
+    let decoded = list_actions::deserialize_list_actions_result(&wire).unwrap();
+    let outputs = decoded.actions[0].outputs.as_ref().unwrap();
+    assert_eq!(outputs[0].basket.as_deref(), Some(""));
+    assert_eq!(outputs[0].custom_instructions.as_deref(), Some(""));
+    assert_eq!(outputs[1].basket, None);
+    assert_eq!(outputs[1].custom_instructions, None);
+}

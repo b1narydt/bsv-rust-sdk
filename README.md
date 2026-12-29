@@ -118,8 +118,16 @@ Full benchmark report: [`Rust-vs-TS-performance.md`](Rust-vs-TS-performance.md)
 
 | Feature | Description |
 |---------|-------------|
-| `network` | Enables async HTTP/WebSocket functionality via tokio, reqwest, and tungstenite. Required for `HttpWalletJson`, `LookupResolver`, `TopicBroadcaster`, and other network-dependent types. |
-| *(default)* | Pure cryptography and data structures. No async runtime, no network I/O. |
+| *(default)* | Pure cryptography, script interpreter, transaction/BEEF/SPV, BRC-100 wallet & BRC-103 peer state machine. `#![forbid(unsafe_code)]`, zero async runtime or network I/O required. |
+| `serde` | Enables `serde::Serialize` / `serde::Deserialize` derives across wallet, auth, transaction, and service types. |
+| `network` | Enables async HTTP/WebSocket functionality via `tokio`, `reqwest`, and `tokio-tungstenite` (implies `serde`). Required for `AuthFetch`, `SimplifiedHTTPTransport`, `WebSocketTransport`, `HttpWalletJson`, `HttpWalletWire`, `LookupResolver`, `TopicBroadcaster`, `StorageDownloader`, `StorageUploader`, `GlobalKvStore`, `RemittanceManager`, and broadcasters/chaintrackers. |
+| `wasm-js` | Enables WebAssembly CSPRNG support via `getrandom/js` for `wasm32-unknown-unknown` targets. |
+
+## Security
+
+This crate enforces `#![forbid(unsafe_code)]`, zeroizes secret key material (`PrivateKey`, `SymmetricKey`, `BigNumber`, `ExtendedKey`, `Mnemonic`, `MasterCertificate`, and key-derivation caches) on drop, uses constant-time primitives (`subtle`) for secret comparisons and AES-GCM/CBC verification, enforces strict RFC 4648 base64 and fail-closed SPV verification, and ships hardened HTTP/WebSocket defaults (no automatic redirects, bounded streaming reads, timeouts, and dial-time SSRF protection).
+
+See [SECURITY.md](SECURITY.md) for the full threat model, security guarantees, and vulnerability disclosure policy.
 
 ## Minimum Supported Rust Version
 

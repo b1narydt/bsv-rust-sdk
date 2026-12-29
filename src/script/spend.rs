@@ -4,9 +4,13 @@
 //! spending transaction satisfies its locking conditions. Implements the
 //! full BSV opcode set including restored and Chronicle 2026 opcodes.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use crate::script::error::ScriptError;
 use crate::script::locking_script::LockingScript;
 use crate::script::op::Op;
+use crate::script::script::Script;
 use crate::script::unlocking_script::UnlockingScript;
 use crate::transaction::transaction_input::TransactionInput;
 use crate::transaction::transaction_output::TransactionOutput;
@@ -16,6 +20,15 @@ const DEFAULT_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 
 /// Maximum number of opcodes that can be executed before aborting.
 const MAX_OPS: usize = 100_000;
+
+/// Pre-Genesis consensus limits (enforced when explicit `verify_flags` omit
+/// `UTXO_AFTER_GENESIS` / `UTXO_AFTER_CHRONICLE`).
+pub(crate) const MAX_SCRIPT_ELEMENT_SIZE_BEFORE_GENESIS: usize = 520;
+const MAX_SCRIPT_SIZE_BEFORE_GENESIS: usize = 10_000;
+const MAX_OPS_BEFORE_GENESIS: usize = 500;
+const MAX_STACK_ITEMS_BEFORE_GENESIS: usize = 1_000;
+pub(crate) const MAX_SCRIPT_NUM_LENGTH_AFTER_GENESIS: usize = 750_000;
+pub(crate) const MAX_SCRIPT_NUM_LENGTH_AFTER_CHRONICLE: usize = 32_000_000;
 
 /// Parameters for constructing a Spend interpreter instance.
 pub struct SpendParams {
@@ -56,13 +69,14 @@ pub struct Spend {
     pub(crate) transaction_lock_time: u32,
     pub(crate) transaction_sequence: u32,
     pub(crate) other_inputs: Vec<TransactionInput>,
-    pub(crate) other_outputs: Vec<TransactionOutput>,
+    pub(crate) other_outputs: Arc<Vec<TransactionOutput>>,
     pub(crate) input_index: usize,
 
     // Execution state
     pub(crate) stack: Vec<Vec<u8>>,
     pub(crate) alt_stack: Vec<Vec<u8>>,
     pub(crate) if_stack: Vec<bool>,
+    pub(crate) else_stack: Vec<bool>,
     pub(crate) context: ScriptContext,
     pub(crate) program_counter: usize,
     pub(crate) last_code_separator: Option<usize>,
@@ -79,11 +93,13 @@ pub struct Spend {
     pub(crate) stack_mem: usize,
     pub(crate) alt_stack_mem: usize,
 
-    // Mode
+    // Mode & explicit verification flags
     pub(crate) is_relaxed_override: bool,
+    pub(crate) verify_flags: Option<HashSet<String>>,
 
-    // Operations counter (prevents runaway scripts)
+    // Operations counters (prevents runaway scripts + pre-Genesis 500-op cap)
     pub(crate) ops_count: usize,
+    pub(crate) executed_op_count: usize,
 }
 
 impl Spend {
@@ -99,11 +115,12 @@ impl Spend {
             transaction_lock_time: params.transaction_lock_time,
             transaction_sequence: params.transaction_sequence,
             other_inputs: params.other_inputs,
-            other_outputs: params.other_outputs,
+            other_outputs: Arc::new(params.other_outputs),
             input_index: params.input_index,
             stack: Vec::new(),
             alt_stack: Vec::new(),
             if_stack: Vec::new(),
+            else_stack: Vec::new(),
             context: ScriptContext::Unlocking,
             program_counter: 0,
             last_code_separator: None,
@@ -112,52 +129,139 @@ impl Spend {
             stack_mem: 0,
             alt_stack_mem: 0,
             is_relaxed_override: false,
+            verify_flags: None,
             ops_count: 0,
+            executed_op_count: 0,
         }
     }
 
-    /// Run full script evaluation: unlocking then locking.
+    /// Replace `other_outputs` with a shared `Arc` slice so multi-input
+    /// verification avoids cloning every output for every input.
+    pub(crate) fn with_shared_outputs(mut self, outputs: Arc<Vec<TransactionOutput>>) -> Self {
+        self.other_outputs = outputs;
+        self
+    }
+
+    /// Set explicit comma-separated script verification flags (e.g.
+    /// `"P2SH,STRICTENC,SIGHASH_FORKID,UTXO_AFTER_GENESIS"`), matching TS
+    /// `Spend`'s `verifyFlags`.
+    pub fn set_verify_flags(&mut self, flags: &str) {
+        let parsed: HashSet<String> = flags
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "NONE")
+            .map(str::to_string)
+            .collect();
+        self.verify_flags = Some(parsed);
+    }
+
+    /// Run a single script phase (`Unlocking` or `Locking`) from PC 0 to end.
+    fn run_script_phase(&mut self, context: ScriptContext) -> Result<(), ScriptError> {
+        self.context = context;
+        self.program_counter = 0;
+        self.if_stack.clear();
+        self.else_stack.clear();
+        self.returning_from_conditional = false;
+        self.alt_stack.clear();
+        self.alt_stack_mem = 0;
+        self.last_code_separator = None;
+
+        if self.has_explicit_flags() && !self.is_after_genesis() {
+            let script_len = match context {
+                ScriptContext::Unlocking => self.unlocking_script.to_binary().len(),
+                ScriptContext::Locking => self.locking_script.to_binary().len(),
+            };
+            if script_len > MAX_SCRIPT_SIZE_BEFORE_GENESIS {
+                return Err(ScriptError::InvalidScript(format!(
+                    "Script size exceeds {MAX_SCRIPT_SIZE_BEFORE_GENESIS} bytes."
+                )));
+            }
+        }
+
+        loop {
+            let done = self.step()?;
+            if done {
+                break;
+            }
+        }
+
+        if !self.if_stack.is_empty() {
+            let msg = match context {
+                ScriptContext::Unlocking => {
+                    "Every OP_IF, OP_NOTIF, or OP_ELSE must be terminated with OP_ENDIF prior to the end of the unlocking script."
+                }
+                ScriptContext::Locking => "unbalanced IF/ENDIF",
+            };
+            return Err(ScriptError::InvalidScript(msg.to_string()));
+        }
+        self.if_stack.clear();
+        self.else_stack.clear();
+        self.alt_stack.clear();
+        self.alt_stack_mem = 0;
+        self.last_code_separator = None;
+        Ok(())
+    }
+
+    /// Run full script evaluation: unlocking then locking (and P2SH redeem
+    /// script when `P2SH` is active and pre-Genesis).
     ///
     /// Returns true if the spend is valid (top of stack is truthy after evaluation).
     pub fn validate(&mut self) -> Result<bool, ScriptError> {
-        // Phase 1: Execute unlocking script
-        self.context = ScriptContext::Unlocking;
-        self.program_counter = 0;
-        loop {
-            let done = self.step()?;
-            if done {
-                break;
-            }
-        }
+        self.stack.clear();
+        self.stack_mem = 0;
+        self.ops_count = 0;
+        self.executed_op_count = 0;
 
-        // After unlocking script, verify push-only if not relaxed
-        if !self.is_relaxed() && !self.unlocking_script.is_push_only() {
+        // Verify push-only on unlocking script when SIGPUSHONLY is enforced
+        if self.should_enforce_sig_push_only() && !self.unlocking_script.is_push_only() {
             return Err(ScriptError::PushOnlyViolation);
         }
 
+        let should_evaluate_p2sh = self.has_flag("P2SH")
+            && !self.is_after_genesis()
+            && Self::is_p2sh_locking_script(&self.locking_script);
+
+        if should_evaluate_p2sh && !self.unlocking_script.is_push_only() {
+            return Err(ScriptError::PushOnlyViolation);
+        }
+
+        // Phase 1: Execute unlocking script
+        self.run_script_phase(ScriptContext::Unlocking)?;
+        let mut stack_after_unlocking = if should_evaluate_p2sh {
+            self.stack.clone()
+        } else {
+            Vec::new()
+        };
+
         // Phase 2: Execute locking script
-        self.context = ScriptContext::Locking;
-        self.program_counter = 0;
-        self.last_code_separator = None;
-        // Reset deferred-termination flag at script-context boundary (matches
-        // ts-sdk Spend.ts:618 and go-sdk runScript reset semantics).
-        self.returning_from_conditional = false;
-        loop {
-            let done = self.step()?;
-            if done {
-                break;
-            }
+        self.run_script_phase(ScriptContext::Locking)?;
+
+        // Check result after locking script
+        if self.stack.is_empty() || !Self::stack_to_bool(self.stack.last().unwrap()) {
+            return Ok(false);
         }
 
-        // Check if_stack is empty (balanced IF/ENDIF)
-        if !self.if_stack.is_empty() {
-            return Err(ScriptError::InvalidScript(
-                "unbalanced IF/ENDIF".to_string(),
-            ));
+        // Phase 3 (optional): Pre-Genesis P2SH redeem script evaluation
+        if should_evaluate_p2sh {
+            let redeem_bytes = stack_after_unlocking.pop().ok_or_else(|| {
+                ScriptError::InvalidScript(
+                    "P2SH evaluation requires a redeem script on the stack.".to_string(),
+                )
+            })?;
+            self.stack = stack_after_unlocking;
+            self.stack_mem = self.stack.iter().map(Vec::len).sum();
+            let redeem_script = Script::from_binary(&redeem_bytes);
+            let original_locking = std::mem::replace(
+                &mut self.locking_script,
+                LockingScript::from_script(redeem_script),
+            );
+            let phase_res = self.run_script_phase(ScriptContext::Locking);
+            self.locking_script = original_locking;
+            phase_res?;
         }
 
-        // Enforce clean stack if not relaxed: exactly 1 item remaining
-        if !self.is_relaxed() && self.stack.len() != 1 {
+        // Enforce clean stack when required: exactly 1 item remaining
+        if self.should_enforce_clean_stack() && self.stack.len() != 1 {
             return Err(ScriptError::CleanStackViolation);
         }
 
@@ -166,7 +270,6 @@ impl Spend {
             return Ok(false);
         }
 
-        // SAFETY: guarded by is_empty() check above which returns early
         let top = self.stack.last().unwrap();
         Ok(Self::stack_to_bool(top))
     }
@@ -176,68 +279,170 @@ impl Spend {
     /// Returns true if the current script phase is complete, false if more
     /// chunks remain.
     pub fn step(&mut self) -> Result<bool, ScriptError> {
-        let chunks = match self.context {
-            ScriptContext::Unlocking => self.unlocking_script.chunks(),
-            ScriptContext::Locking => self.locking_script.chunks(),
+        let chunks_len = match self.context {
+            ScriptContext::Unlocking => self.unlocking_script.chunks().len(),
+            ScriptContext::Locking => self.locking_script.chunks().len(),
         };
 
         // Check if we've reached the end of the current script
-        if self.program_counter >= chunks.len() {
-            match self.context {
-                ScriptContext::Unlocking => {
-                    // Signal to validate() that unlocking is done
-                    return Ok(true);
-                }
-                ScriptContext::Locking => {
-                    return Ok(true);
+        if self.program_counter >= chunks_len {
+            return Ok(true);
+        }
+
+        let chunk = match self.context {
+            ScriptContext::Unlocking => {
+                self.unlocking_script.chunks()[self.program_counter].clone()
+            }
+            ScriptContext::Locking => self.locking_script.chunks()[self.program_counter].clone(),
+        };
+        let op = chunk.op;
+        let op_byte = chunk.op_byte;
+
+        // A push that runs past the end of its script is malformed, executed or not (ts-sdk Spend).
+        if Self::push_is_truncated(&chunk) {
+            let ctx = match self.context {
+                ScriptContext::Unlocking => "UnlockingScript",
+                ScriptContext::Locking => "LockingScript",
+            };
+            return Err(ScriptError::InvalidScript(format!(
+                "Malformed push data in {ctx} at pc={}.",
+                self.program_counter
+            )));
+        }
+
+        // Pre-Genesis 520-byte push size limit applies whether executed or not (Spend.ts:803).
+        if let Some(max_push) = self.max_push_size() {
+            if let Some(ref data) = chunk.data {
+                if data.len() > max_push {
+                    return Err(ScriptError::InvalidScript(format!(
+                        "Data push > {max_push} bytes (pc={}).",
+                        self.program_counter
+                    )));
                 }
             }
         }
 
-        let chunk = chunks[self.program_counter].clone();
-        let op = chunk.op;
+        // Pre-Genesis disabled Chronicle opcodes fail even in unexecuted branches (Spend.ts:811-823).
+        if self.has_explicit_flags()
+            && !self.is_after_genesis()
+            && !self.is_after_chronicle()
+            && matches!(op, Op::Op2Mul | Op::Op2Div | Op::OpVerIf | Op::OpVerNotIf)
+        {
+            return Err(ScriptError::InvalidOpcode(op_byte));
+        }
 
         // Script execution is suspended when either (a) we're in a FALSE
         // branch of an open IF, or (b) an OP_RETURN inside an open IF set
-        // the `returning_from_conditional` flag. In both cases, only the
-        // structural ops (IF/NOTIF/ELSE/ENDIF/VERIF/VERNOTIF) execute; all
-        // other opcodes are skipped. Mirrors ts-sdk Spend.ts:641
-        // `isScriptExecuting = !returningFromConditional && !ifStack.includes(false)`.
+        // the `returning_from_conditional` flag.
         let in_exec = self.if_stack.iter().all(|&v| v) && !self.returning_from_conditional;
+
+        // Pre-Genesis op count: counts executed non-push opcodes (> OP_16) (Spend.ts:834-844).
+        // Note: in Spend.ts, #countExecutedOpcode runs whenever `in_exec` and `op_byte > OP_16`.
+        if in_exec && op_byte > Op::Op16.to_byte() {
+            self.executed_op_count += 1;
+            if self.has_explicit_flags()
+                && !self.is_after_genesis()
+                && self.executed_op_count > MAX_OPS_BEFORE_GENESIS
+            {
+                return Err(ScriptError::InvalidScript(format!(
+                    "Script executed more than {MAX_OPS_BEFORE_GENESIS} opcodes."
+                )));
+            }
+        }
+
+        // Pre-Chronicle opcode gating when explicit verify_flags are set (Spend.ts:846-887).
+        if self.has_explicit_flags() && !self.is_after_chronicle() {
+            if in_exec
+                && matches!(
+                    op,
+                    Op::OpSubstr | Op::OpLeft | Op::OpRight | Op::OpLShiftNum | Op::OpRShiftNum
+                )
+            {
+                if self.has_flag("DISCOURAGE_UPGRADABLE_NOPS") {
+                    return Err(ScriptError::InvalidOpcode(op_byte));
+                }
+                self.program_counter += 1;
+                return Ok(false);
+            }
+            if (in_exec || !self.is_after_genesis())
+                && matches!(op, Op::Op2Mul | Op::Op2Div | Op::OpVerIf | Op::OpVerNotIf)
+            {
+                return Err(ScriptError::InvalidOpcode(op_byte));
+            }
+            if in_exec && op == Op::OpVer {
+                return Err(ScriptError::InvalidOpcode(op_byte));
+            }
+            if !in_exec && self.is_after_genesis() && matches!(op, Op::OpVerIf | Op::OpVerNotIf) {
+                self.program_counter += 1;
+                return Ok(false);
+            }
+        }
 
         if !in_exec {
             // In a FALSE branch or post-OP_RETURN: only process structural ops.
             match op {
                 Op::OpIf | Op::OpNotIf | Op::OpVerIf | Op::OpVerNotIf => {
-                    // Nested IF inside false branch: push false to if_stack
                     self.if_stack.push(false);
+                    self.else_stack.push(false);
                 }
                 Op::OpElse => {
-                    if let Some(last) = self.if_stack.last_mut() {
-                        *last = !*last;
-                    } else {
+                    if self.if_stack.is_empty() {
                         return Err(ScriptError::InvalidScript(
                             "OP_ELSE without OP_IF".to_string(),
                         ));
+                    }
+                    if self.has_explicit_flags()
+                        && self.is_after_genesis()
+                        && self.else_stack.last() == Some(&true)
+                    {
+                        return Err(ScriptError::InvalidScript(
+                            "OP_ELSE may only be used once for each OP_IF or OP_NOTIF after Genesis."
+                                .to_string(),
+                        ));
+                    }
+                    if let Some(e) = self.else_stack.last_mut() {
+                        *e = true;
+                    }
+                    if let Some(last) = self.if_stack.last_mut() {
+                        *last = !*last;
                     }
                 }
                 Op::OpEndIf => {
                     self.if_stack.pop().ok_or_else(|| {
                         ScriptError::InvalidScript("OP_ENDIF without OP_IF".to_string())
                     })?;
+                    self.else_stack.pop();
                 }
                 _ => {
                     // Skip all other opcodes in false branch
                 }
             }
             self.program_counter += 1;
-            // Once OP_ENDIF has closed the last open IF after a deferred
-            // OP_RETURN, jump to end-of-script (TS Spend.ts:1435-1436).
             if self.returning_from_conditional && self.if_stack.is_empty() {
-                self.program_counter = chunks.len();
+                self.program_counter = chunks_len;
                 self.returning_from_conditional = false;
             }
             return Ok(false);
+        }
+
+        // Discouraged upgradable NOPs (Spend.ts:889-909)
+        if self.has_flag("DISCOURAGE_UPGRADABLE_NOPS") {
+            let inactive_cltv = op == Op::OpNop2
+                && (!self.has_flag("CHECKLOCKTIMEVERIFY") || self.is_after_genesis());
+            let inactive_csv = op == Op::OpNop3
+                && (!self.has_flag("CHECKSEQUENCEVERIFY") || self.is_after_genesis());
+            if matches!(op, Op::OpNop1 | Op::OpNop9 | Op::OpNop10) || inactive_cltv || inactive_csv
+            {
+                return Err(ScriptError::InvalidOpcode(op_byte));
+            }
+        }
+
+        // A data push that is not minimally encoded fails when MINIMALDATA is active.
+        if self.should_enforce_minimal_data() && op_byte <= 0x4e && !Self::is_minimal_push(&chunk) {
+            return Err(ScriptError::InvalidScript(format!(
+                "This data is not minimally-encoded. (PC: {})",
+                self.program_counter
+            )));
         }
 
         // Guard against runaway scripts
@@ -252,7 +457,53 @@ impl Spend {
         self.execute_opcode(op, &chunk)?;
         self.program_counter += 1;
 
+        // Pre-Genesis stack + altstack item limit (Spend.ts:960-966)
+        if self.has_explicit_flags()
+            && !self.is_after_genesis()
+            && self.stack.len() + self.alt_stack.len() > MAX_STACK_ITEMS_BEFORE_GENESIS
+        {
+            return Err(ScriptError::InvalidScript(format!(
+                "Stack item count has exceeded {MAX_STACK_ITEMS_BEFORE_GENESIS}."
+            )));
+        }
+
         Ok(false)
+    }
+
+    fn is_p2sh_locking_script(script: &LockingScript) -> bool {
+        let chunks = script.chunks();
+        chunks.len() == 3
+            && chunks[0].op == Op::OpHash160
+            && chunks[1].op_byte == 20
+            && chunks[1].data.as_ref().is_some_and(|d| d.len() == 20)
+            && chunks[2].op == Op::OpEqual
+    }
+
+    /// ts-sdk isChunkMinimalPushHelper.
+    fn is_minimal_push(chunk: &crate::script::script_chunk::ScriptChunk) -> bool {
+        let data = match &chunk.data {
+            None => return true,
+            Some(d) => d,
+        };
+        let op = chunk.op_byte;
+        match data.len() {
+            0 => op == 0x00,
+            1 if (1..=16).contains(&data[0]) => op == 0x50 + data[0],
+            1 if data[0] == 0x81 => op == 0x4f,
+            n if n <= 75 => op as usize == n,
+            n if n <= 255 => op == 0x4c,
+            n if n <= 65535 => op == 0x4d,
+            _ => true,
+        }
+    }
+
+    /// Whether a parsed push chunk carries fewer bytes than its opcode declares (the script ended inside it).
+    /// The parser records the declared length in `declared_len` for PUSHDATA1/2/4.
+    fn push_is_truncated(chunk: &crate::script::script_chunk::ScriptChunk) -> bool {
+        match chunk.declared_len {
+            Some(n) => chunk.data.as_ref().map_or(0, |d| d.len()) != n,
+            None => false,
+        }
     }
 
     /// Whether the interpreter is in relaxed mode.
@@ -267,6 +518,126 @@ impl Spend {
     /// Override the relaxed mode flag.
     pub fn set_relaxed_override(&mut self, v: bool) {
         self.is_relaxed_override = v;
+    }
+
+    pub(crate) fn has_explicit_flags(&self) -> bool {
+        self.verify_flags.is_some()
+    }
+
+    pub(crate) fn has_flag(&self, flag: &str) -> bool {
+        self.verify_flags
+            .as_ref()
+            .is_some_and(|flags| flags.contains(flag))
+    }
+
+    pub(crate) fn is_after_genesis(&self) -> bool {
+        if self.has_explicit_flags() {
+            self.has_flag("UTXO_AFTER_GENESIS") || self.has_flag("UTXO_AFTER_CHRONICLE")
+        } else {
+            self.is_relaxed()
+        }
+    }
+
+    pub(crate) fn is_after_chronicle(&self) -> bool {
+        if self.has_explicit_flags() {
+            self.has_flag("UTXO_AFTER_CHRONICLE")
+        } else {
+            self.is_relaxed()
+        }
+    }
+
+    pub(crate) fn enforce_non_malleability(&self) -> bool {
+        !(self.has_flag("CHRONICLE") && self.transaction_version > 1)
+    }
+
+    pub(crate) fn should_enforce_minimal_data(&self) -> bool {
+        if self.has_explicit_flags() {
+            self.has_flag("MINIMALDATA") && self.enforce_non_malleability()
+        } else {
+            !self.is_relaxed()
+        }
+    }
+
+    pub(crate) fn should_enforce_low_s(&self) -> bool {
+        if self.has_explicit_flags() {
+            self.has_flag("LOW_S") && self.enforce_non_malleability()
+        } else {
+            !self.is_relaxed()
+        }
+    }
+
+    pub(crate) fn should_enforce_null_dummy(&self) -> bool {
+        if self.has_explicit_flags() {
+            self.has_flag("NULLDUMMY") && self.enforce_non_malleability()
+        } else {
+            !self.is_relaxed()
+        }
+    }
+
+    pub(crate) fn should_enforce_sig_push_only(&self) -> bool {
+        if self.has_explicit_flags() {
+            self.has_flag("SIGPUSHONLY") && self.enforce_non_malleability()
+        } else {
+            !self.is_relaxed()
+        }
+    }
+
+    pub(crate) fn should_enforce_clean_stack(&self) -> bool {
+        if self.has_explicit_flags() {
+            self.has_flag("CLEANSTACK") && self.enforce_non_malleability()
+        } else {
+            !self.is_relaxed()
+        }
+    }
+
+    pub(crate) fn should_enforce_der_signatures(&self) -> bool {
+        if self.has_explicit_flags() {
+            self.has_flag("DERSIG")
+                || self.has_flag("STRICTENC")
+                || self.has_flag("LOW_S")
+                || self.has_flag("SIGHASH_FORKID")
+        } else {
+            true
+        }
+    }
+
+    pub(crate) fn should_enforce_strict_encoding(&self) -> bool {
+        if self.has_explicit_flags() {
+            self.has_flag("STRICTENC") || self.has_flag("SIGHASH_FORKID")
+        } else {
+            true
+        }
+    }
+
+    pub(crate) fn sighash_forkid_enabled(&self) -> bool {
+        !self.has_explicit_flags() || self.has_flag("SIGHASH_FORKID")
+    }
+
+    pub(crate) fn script_num_max_size(&self) -> Option<usize> {
+        if self.has_explicit_flags() {
+            if !self.is_after_genesis() {
+                Some(4)
+            } else if self.is_after_chronicle() {
+                Some(MAX_SCRIPT_NUM_LENGTH_AFTER_CHRONICLE)
+            } else {
+                Some(MAX_SCRIPT_NUM_LENGTH_AFTER_GENESIS)
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn max_push_size(&self) -> Option<usize> {
+        if self.has_explicit_flags() && !self.is_after_genesis() {
+            Some(MAX_SCRIPT_ELEMENT_SIZE_BEFORE_GENESIS)
+        } else {
+            None
+        }
+    }
+
+    /// Read-only view of the main evaluation stack.
+    pub fn stack(&self) -> &[Vec<u8>] {
+        &self.stack
     }
 }
 
@@ -1011,8 +1382,11 @@ mod tests {
 
     #[test]
     fn test_op_checksig_empty_sig_fails() {
-        // Empty signature should push false
-        let mut spend = make_relaxed_spend("0 01", "OP_CHECKSIG");
+        // Empty signature should push false (with a well-formed public key: strict key encoding applies)
+        let mut spend = make_relaxed_spend(
+            "0 0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "OP_CHECKSIG",
+        );
         spend.validate().unwrap();
         // Empty sig -> pushes false
         assert_eq!(spend.stack, vec![Vec::<u8>::new()]);
@@ -1045,7 +1419,7 @@ mod tests {
         });
 
         let scope = SIGHASH_ALL | SIGHASH_FORKID;
-        let preimage = spend.sighash_preimage(&locking_script.0, scope);
+        let preimage = spend.sighash_preimage(&locking_script.0, scope, false);
         let private_key = PrivateKey::from_hex("1").unwrap();
         let signature = ecdsa_sign(&hash256(&preimage), private_key.bn(), true).unwrap();
         let checksig_signature = TransactionSignature::new(signature, scope).to_checksig_format();
@@ -1075,17 +1449,54 @@ mod tests {
     }
 
     #[test]
-    fn test_op_disabled_2mul() {
-        let mut spend = make_spend("OP_1", "OP_2MUL");
-        let result = spend.validate();
-        assert!(matches!(result, Err(ScriptError::DisabledOpcode(_))));
+    fn test_undefined_opcode_is_invalid_when_executed() {
+        // 0xe0 is above OP_NOP10: invalid when executed, skipped in an unexecuted branch
+        let mut spend = make_relaxed_spend("OP_1", "OP_DROP OP_TRUE");
+        spend.locking_script = LockingScript::from_binary(&[0xe0, 0x51]);
+        assert!(matches!(
+            spend.validate(),
+            Err(ScriptError::InvalidOpcode(0xe0))
+        ));
+        let mut spend = make_relaxed_spend("OP_1", "OP_DROP OP_TRUE");
+        spend.locking_script = LockingScript::from_binary(&[0x00, 0x63, 0xe0, 0x68, 0x51]);
+        assert!(spend.validate().unwrap());
     }
 
     #[test]
-    fn test_op_disabled_2div() {
-        let mut spend = make_spend("OP_1", "OP_2DIV");
-        let result = spend.validate();
-        assert!(matches!(result, Err(ScriptError::DisabledOpcode(_))));
+    fn test_op_2mul() {
+        // 3 * 2 == 6
+        let mut spend = make_relaxed_spend("OP_3", "OP_2MUL OP_6 OP_EQUAL");
+        assert!(spend.validate().unwrap());
+    }
+
+    #[test]
+    fn test_op_2div() {
+        // 7 / 2 == 3, and -7 / 2 == -3 (truncated toward zero)
+        let mut spend = make_relaxed_spend("OP_7", "OP_2DIV OP_3 OP_EQUAL");
+        assert!(spend.validate().unwrap());
+        let mut spend = make_relaxed_spend("87", "OP_2DIV 83 OP_EQUAL");
+        assert!(spend.validate().unwrap());
+    }
+
+    #[test]
+    fn test_checkmultisig_counts_use_the_whole_number() {
+        // 21 keys and no signatures: valid (the key limit is INT_MAX, not 20)
+        let mut lock = vec![0x00, 0x00];
+        lock.extend([0x00; 21]);
+        lock.extend([0x01, 0x15, 0xae]);
+        let mut spend = make_relaxed_spend("OP_1", "OP_DROP OP_TRUE");
+        spend.locking_script = LockingScript::from_binary(&lock);
+        assert!(spend.validate().unwrap());
+        // 2^64 keys is out of range, not 0 keys
+        let mut spend = make_relaxed_spend("OP_1", "OP_DROP OP_TRUE");
+        spend.locking_script =
+            LockingScript::from_binary(&[0x00, 0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xae]);
+        assert!(spend.validate().is_err());
+        // 2^64 signatures against 1 key is out of range, not 0 signatures
+        let mut spend = make_relaxed_spend("OP_1", "OP_DROP OP_TRUE");
+        spend.locking_script =
+            LockingScript::from_binary(&[0x00, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 0x51, 0xae]);
+        assert!(spend.validate().is_err());
     }
 
     // =================================================================
@@ -1258,17 +1669,7 @@ mod tests {
     }
 
     fn hex_decode(hex: &str) -> Result<Vec<u8>, ()> {
-        if !hex.len().is_multiple_of(2) {
-            return Err(());
-        }
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        for i in (0..hex.len()).step_by(2) {
-            match u8::from_str_radix(&hex[i..i + 2], 16) {
-                Ok(b) => bytes.push(b),
-                Err(_) => return Err(()),
-            }
-        }
-        Ok(bytes)
+        crate::primitives::utils::from_hex(hex).map_err(|_| ())
     }
 
     #[test]
@@ -1458,7 +1859,7 @@ mod tests {
             input_index: 1,
         });
 
-        let preimage = spend.sighash_preimage(&locking.0, 0x41);
+        let preimage = spend.sighash_preimage(&locking.0, 0x41, false);
 
         // Verify the structural invariant: hashPrevouts (bytes 4..36) must
         // hash [input0_outpoint, input1_outpoint] in original tx order, not

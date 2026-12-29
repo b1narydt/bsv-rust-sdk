@@ -9,7 +9,7 @@
 
 use crate::wallet::error::WalletError;
 use crate::wallet::interfaces::*;
-use crate::wallet::serializer::frame::{read_result_frame, write_request_frame, RequestFrame};
+use crate::wallet::serializer::frame::{read_result_frame, try_write_request_frame, RequestFrame};
 use crate::wallet::substrates::wallet_wire_calls::WalletWireCall;
 use crate::wallet::substrates::WalletWire;
 
@@ -32,11 +32,11 @@ impl<W: WalletWire> WalletWireTransceiver<W> {
         originator: Option<&str>,
         params: Vec<u8>,
     ) -> Result<Vec<u8>, WalletError> {
-        let frame = write_request_frame(&RequestFrame {
+        let frame = try_write_request_frame(&RequestFrame {
             call: call as u8,
             originator: originator.unwrap_or("").to_string(),
             params,
-        });
+        })?;
 
         let result = self.wire.transmit_to_wallet(&frame).await?;
         read_result_frame(&result)
@@ -158,14 +158,17 @@ impl<W: WalletWire> WalletInterface for WalletWireTransceiver<W> {
         internalize_action::deserialize_internalize_action_result
     );
 
-    impl_wire_method!(
-        list_outputs,
-        ListOutputs,
-        ListOutputsArgs,
-        ListOutputsResult,
-        list_outputs::serialize_list_outputs_args,
-        list_outputs::deserialize_list_outputs_result
-    );
+    async fn list_outputs(
+        &self,
+        args: ListOutputsArgs,
+        originator: Option<&str>,
+    ) -> Result<ListOutputsResult, WalletError> {
+        let data = list_outputs::serialize_list_outputs_args_with_encoding(&args, true)?;
+        let resp = self
+            .transmit(WalletWireCall::ListOutputs, originator, data)
+            .await?;
+        list_outputs::deserialize_list_outputs_result_with_encoding(&resp, true)
+    }
 
     impl_wire_method!(
         relinquish_output,

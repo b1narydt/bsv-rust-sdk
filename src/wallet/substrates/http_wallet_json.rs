@@ -7,8 +7,27 @@
 //! Translated from Go SDK wallet/substrates/http_wallet_json.go.
 //! Only available with the "network" feature.
 
+use std::time::Duration;
+
 use crate::wallet::error::WalletError;
 use crate::wallet::interfaces::*;
+
+/// Default request timeout for HTTPWalletJSON calls (30s).
+const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum permitted HTTPWalletJSON response size (64 MiB).
+const MAX_WALLET_JSON_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Normalize an originator string into an HTTP `Origin` header value
+/// matching TS `toOriginHeader(originator, 'http')`.
+pub(crate) fn to_origin_header(originator: &str) -> String {
+    let trimmed = originator.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        format!("http://{}", trimmed.trim_end_matches('/'))
+    }
+}
 
 /// HTTP JSON transport for wallet interface.
 ///
@@ -29,11 +48,13 @@ impl HttpWalletJson {
         let url = if base_url.is_empty() {
             "http://localhost:3321".to_string()
         } else {
-            base_url.to_string()
+            base_url.trim_end_matches('/').to_string()
         };
+        let client =
+            crate::http_client::build_http_client(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS));
         Self {
             base_url: url,
-            client: reqwest::Client::new(),
+            client,
             originator: originator.to_string(),
         }
     }
@@ -58,31 +79,63 @@ impl HttpWalletJson {
             .body(body.to_vec());
 
         if !originator.is_empty() {
-            request = request.header("Originator", originator.to_string());
+            let origin = to_origin_header(originator);
+            request = request
+                .header("Origin", origin.as_str())
+                .header("Originator", origin.as_str());
         }
 
-        let response = request
+        let mut response = request
             .send()
             .await
             .map_err(|e| WalletError::Internal(format!("HTTP request failed: {}", e)))?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "unknown".to_string());
+        if let Some(len) = response.content_length() {
+            if len as usize > MAX_WALLET_JSON_RESPONSE_BYTES {
+                return Err(WalletError::Internal(format!(
+                    "HTTPWalletJSON {call} response exceeds maximum permitted size ({len} bytes)"
+                )));
+            }
+        }
+
+        let status = response.status();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| WalletError::Internal(format!("failed to read response: {}", e)))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_WALLET_JSON_RESPONSE_BYTES {
+                return Err(WalletError::Internal(format!(
+                    "HTTPWalletJSON {call} response exceeds maximum permitted size"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        if !status.is_success() {
+            if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(wallet_err) = WalletError::from_wire_json(&json_val) {
+                    return Err(wallet_err);
+                }
+                if status.as_u16() == 400 {
+                    if let Some(msg) = json_val.get("message").and_then(|v| v.as_str()) {
+                        let trimmed = msg.trim();
+                        if !trimmed.is_empty() && trimmed.len() <= 4096 {
+                            return Err(WalletError::Internal(format!(
+                                "HTTPWalletJSON {call} failed with status {status}: {trimmed}"
+                            )));
+                        }
+                    }
+                }
+            }
+            let body_text = String::from_utf8_lossy(&bytes);
             return Err(WalletError::Internal(format!(
-                "HTTP request failed with status {}: {}",
-                status, body
+                "HTTPWalletJSON {call} failed with status {status}: {body_text}"
             )));
         }
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| WalletError::Internal(format!("failed to read response: {}", e)))?;
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 }
 

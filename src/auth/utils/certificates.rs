@@ -23,13 +23,19 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 // validate_certificates
 // ---------------------------------------------------------------------------
 
+/// Maximum number of certificates accepted in a single validation batch (TS parity).
+const MAX_CERTIFICATES_PER_BATCH: usize = 100;
+/// Maximum number of keyring entries accepted per certificate (TS parity).
+const MAX_KEYRING_FIELDS_PER_CERT: usize = 100;
+
 /// Validate certificates received from a peer during authentication.
 ///
 /// For each certificate:
 /// 1. Verifies the subject matches the sender's identity key
 /// 2. Verifies the certificate signature using AuthCertificate::verify
 /// 3. If a RequestedCertificateSet is provided, checks that the certifier
-///    and certificate type are in the requested set
+///    and certificate type are in the requested set, and that the revealed
+///    keyring keys are a valid subset of the requested fields
 /// 4. For an exact requested type with an empty field list, requires an empty
 ///    keyring and validates the signed core without decrypting any fields.
 ///    Otherwise decrypts the selectively revealed fields with the verifier wallet.
@@ -54,6 +60,13 @@ pub async fn validate_certificates<W: WalletInterface + ?Sized>(
         return Err(AuthError::CertificateValidation(
             "no certificates were provided".to_string(),
         ));
+    }
+    if certificates.len() > MAX_CERTIFICATES_PER_BATCH {
+        return Err(AuthError::CertificateValidation(format!(
+            "too many certificates: {} (max {})",
+            certificates.len(),
+            MAX_CERTIFICATES_PER_BATCH
+        )));
     }
 
     #[cfg(feature = "network")]
@@ -114,6 +127,14 @@ async fn validate_certificate<W: WalletInterface + ?Sized>(
     sender_identity_key: &PublicKey,
     requested: Option<&RequestedCertificateSet>,
 ) -> Result<bool, AuthError> {
+    if cert.keyring.len() > MAX_KEYRING_FIELDS_PER_CERT {
+        return Err(AuthError::CertificateValidation(format!(
+            "too many keyring entries: {} (max {})",
+            cert.keyring.len(),
+            MAX_KEYRING_FIELDS_PER_CERT
+        )));
+    }
+
     if cert.certificate.subject != *sender_identity_key {
         return Ok(false);
     }
@@ -146,6 +167,17 @@ async fn validate_certificate<W: WalletInterface + ?Sized>(
         };
         if fields.is_empty() {
             return Ok(cert.keyring.is_empty());
+        }
+        // Revealed keyring keys must be a non-empty subset of the requested fields
+        // (prevents over-disclosure / unrequested field smuggling, matching TS Peer.ts).
+        if cert.keyring.is_empty()
+            || cert.keyring.len() > fields.len()
+            || !cert
+                .keyring
+                .keys()
+                .all(|revealed| fields.iter().any(|req_field| req_field == revealed))
+        {
+            return Ok(false);
         }
     }
 
@@ -659,7 +691,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let certificate = VerifiableCertificate::new(master.certificate, IndexMap::new());
+        let certificate = VerifiableCertificate::new(master.certificate.clone(), IndexMap::new());
         let mut requested = RequestedCertificateSet::default();
         requested
             .certifiers
@@ -714,8 +746,10 @@ mod tests {
         let stranger = PrivateKey::from_random().unwrap().to_public_key();
         let mut wrong_issuer = requested.clone();
         wrong_issuer.certifiers = vec![stranger.to_der_hex()];
-        let mut wrong_type = RequestedCertificateSet::default();
-        wrong_type.certifiers = requested.certifiers.clone();
+        let mut wrong_type = RequestedCertificateSet {
+            certifiers: requested.certifiers.clone(),
+            ..Default::default()
+        };
         wrong_type.insert(base64_encode(&[30; 32]), Vec::new());
         let mut nonempty_request = requested.clone();
         nonempty_request.insert(base64_encode(&certificate.cert_type.0), vec!["name".into()]);
@@ -773,7 +807,8 @@ mod tests {
         )
         .await
         .expect("issue failed");
-        let verifiable = VerifiableCertificate::new(master_cert.certificate, IndexMap::new());
+        let verifiable =
+            VerifiableCertificate::new(master_cert.certificate.clone(), IndexMap::new());
         let verifier_wallet = TestWallet::new(PrivateKey::from_random().unwrap());
 
         let result =
@@ -932,7 +967,8 @@ mod tests {
         )
         .await
         .expect("issue failed");
-        let verifiable = VerifiableCertificate::new(master_cert.certificate, IndexMap::new());
+        let verifiable =
+            VerifiableCertificate::new(master_cert.certificate.clone(), IndexMap::new());
         let mut requested = RequestedCertificateSet::default();
         requested.certifiers.push(
             PrivateKey::from_random()
@@ -1072,7 +1108,8 @@ mod tests {
         )
         .await
         .unwrap()
-        .certificate;
+        .certificate
+        .clone();
         let wallet = TestWallet::new(subject);
         wallet
             .certificates_to_list
@@ -1198,7 +1235,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let certificate = VerifiableCertificate::new(master.certificate, keyring);
+        let certificate = VerifiableCertificate::new(master.certificate.clone(), keyring);
         (
             verifier_wallet,
             probe,

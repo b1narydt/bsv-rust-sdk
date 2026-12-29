@@ -134,10 +134,14 @@ impl BeefTx {
         let mut has_bump_buf = [0u8; 1];
         reader.read_exact(&mut has_bump_buf)?;
         let bump_index = if has_bump_buf[0] != 0 {
-            Some(
-                read_varint(reader).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?
-                    as usize,
-            )
+            let raw_index =
+                read_varint(reader).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+            let idx = usize::try_from(raw_index).map_err(|_| {
+                TransactionError::InvalidFormat(format!(
+                    "bump_index {raw_index} exceeds platform usize::MAX"
+                ))
+            })?;
+            Some(idx)
         } else {
             None
         };
@@ -162,9 +166,13 @@ impl BeefTx {
                 Ok(BeefTx::from_txid(txid))
             }
             TxDataFormat::RawTxAndBumpIndex => {
-                let bump_index = read_varint(reader)
-                    .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?
-                    as usize;
+                let raw_index = read_varint(reader)
+                    .map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+                let bump_index = usize::try_from(raw_index).map_err(|_| {
+                    TransactionError::InvalidFormat(format!(
+                        "bump_index {raw_index} exceeds platform usize::MAX"
+                    ))
+                })?;
                 let tx = Self::read_embedded_tx(reader)?;
                 Self::from_tx(tx, Some(bump_index))
             }
@@ -213,9 +221,15 @@ impl BeefTx {
     /// Serialize a BeefTx to BEEF V2 binary format (BRC-96).
     pub fn to_binary_v2(&self, writer: &mut impl Write) -> Result<(), TransactionError> {
         if self.is_txid_only() {
-            writer.write_all(&[TxDataFormat::TxidOnly as u8])?;
             let mut txid_bytes =
                 from_hex(&self.txid).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+            if txid_bytes.len() != 32 {
+                return Err(TransactionError::InvalidFormat(format!(
+                    "txid must be 32 bytes, got {}",
+                    txid_bytes.len()
+                )));
+            }
+            writer.write_all(&[TxDataFormat::TxidOnly as u8])?;
             txid_bytes.reverse(); // Display BE -> wire LE
             writer.write_all(&txid_bytes)?;
         } else if let Some(bump_index) = self.bump_index {

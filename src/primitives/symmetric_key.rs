@@ -4,26 +4,53 @@
 //! with the TS SDK's 32-byte IV convention. Ciphertext format:
 //! IV(32) || ciphertext || authTag(16).
 
+use zeroize::Zeroize;
+
 use crate::primitives::aes_gcm::{aes_gcm_decrypt_ts_compat, aes_gcm_encrypt_ts_compat};
 use crate::primitives::big_number::{BigNumber, Endian};
 use crate::primitives::error::PrimitivesError;
 use crate::primitives::random::random_bytes;
+use crate::primitives::utils::to_hex;
 
 /// A symmetric key for AES-GCM encryption/decryption.
 ///
-/// Uses composition over BigNumber (Rust equivalent of TS SDK's `extends BigNumber`).
+/// Uses composition over [`BigNumber`] (Rust equivalent of TS SDK's `extends BigNumber`).
 /// The key is always 32 bytes (256-bit AES).
+///
+/// # Security
+///
+/// - Key material is automatically zeroized when dropped.
+/// - [`std::fmt::Debug`] is redacted (`SymmetricKey([REDACTED])`).
 pub struct SymmetricKey {
     key: BigNumber,
 }
 
+impl Zeroize for SymmetricKey {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Drop for SymmetricKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for SymmetricKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SymmetricKey([REDACTED])")
+    }
+}
+
 impl SymmetricKey {
     /// Generate a random 32-byte symmetric key.
+    #[must_use]
     pub fn from_random() -> Self {
-        let bytes = random_bytes(32);
-        SymmetricKey {
-            key: BigNumber::from_bytes(&bytes, Endian::Big),
-        }
+        let mut bytes = random_bytes(32);
+        let key = BigNumber::from_bytes(&bytes, Endian::Big);
+        bytes.zeroize();
+        SymmetricKey { key }
     }
 
     /// Parse a symmetric key from a 64-character hex string.
@@ -53,13 +80,15 @@ impl SymmetricKey {
 
     /// Encrypt plaintext using AES-GCM with a random 32-byte IV.
     ///
-    /// Returns IV(32) || ciphertext || authTag(16).
+    /// Returns `IV(32) || ciphertext || authTag(16)`.
     /// Uses the TS SDK compatible GCM variant for cross-SDK interoperability.
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, PrimitivesError> {
         let iv = random_bytes(32);
-        let key_bytes = self.key.to_array(Endian::Big, Some(32));
+        let mut key_bytes = self.key.to_array(Endian::Big, Some(32));
         // aes_gcm_encrypt_ts_compat returns ciphertext || authTag(16)
-        let ct_and_tag = aes_gcm_encrypt_ts_compat(&key_bytes, &iv, plaintext)?;
+        let ct_and_tag = aes_gcm_encrypt_ts_compat(&key_bytes, &iv, plaintext);
+        key_bytes.zeroize();
+        let ct_and_tag = ct_and_tag?;
         // Prepend IV: result = IV(32) || ciphertext || authTag(16)
         let mut result = Vec::with_capacity(iv.len() + ct_and_tag.len());
         result.extend_from_slice(&iv);
@@ -69,28 +98,34 @@ impl SymmetricKey {
 
     /// Test-only deterministic encryption with a caller-supplied 32-byte IV.
     ///
-    /// **Production code MUST use [`encrypt`] instead.** Reusing an IV with the
-    /// same key irrecoverably breaks AES-GCM authenticity (forgery becomes
-    /// trivial). This entry point exists so cross-impl conformance vectors can
+    /// # Security
+    ///
+    /// **Production code MUST use [`Self::encrypt`] instead.** Reusing an IV
+    /// with the same key irrecoverably breaks AES-GCM authenticity and
+    /// confidentiality (forgery and keystream recovery become trivial). This
+    /// hidden entry point exists solely so cross-impl conformance vectors can
     /// byte-lock the canonical wire format. See MPC-Spec §06.16 and ADR-0030.
     ///
-    /// Returns IV(32) || ciphertext || authTag(16) — identical layout to [`encrypt`].
+    /// Returns `IV(32) || ciphertext || authTag(16)` — identical layout to [`Self::encrypt`].
+    #[doc(hidden)]
     pub fn encrypt_with_iv(
         &self,
         plaintext: &[u8],
         iv: &[u8; 32],
     ) -> Result<Vec<u8>, PrimitivesError> {
-        let key_bytes = self.key.to_array(Endian::Big, Some(32));
-        let ct_and_tag = aes_gcm_encrypt_ts_compat(&key_bytes, iv, plaintext)?;
+        let mut key_bytes = self.key.to_array(Endian::Big, Some(32));
+        let ct_and_tag = aes_gcm_encrypt_ts_compat(&key_bytes, iv, plaintext);
+        key_bytes.zeroize();
+        let ct_and_tag = ct_and_tag?;
         let mut result = Vec::with_capacity(iv.len() + ct_and_tag.len());
         result.extend_from_slice(iv);
         result.extend_from_slice(&ct_and_tag);
         Ok(result)
     }
 
-    /// Decrypt data encrypted with `encrypt`.
+    /// Decrypt data encrypted with [`Self::encrypt`].
     ///
-    /// Expects format: IV(32) || ciphertext || authTag(16).
+    /// Expects format: `IV(32) || ciphertext || authTag(16)`.
     /// Uses the TS SDK compatible GCM variant for cross-SDK interoperability.
     pub fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>, PrimitivesError> {
         if data.len() < 48 {
@@ -98,17 +133,23 @@ impl SymmetricKey {
         }
         let iv = &data[0..32];
         let ciphertext_with_tag = &data[32..];
-        let key_bytes = self.key.to_array(Endian::Big, Some(32));
-        aes_gcm_decrypt_ts_compat(&key_bytes, iv, ciphertext_with_tag)
+        let mut key_bytes = self.key.to_array(Endian::Big, Some(32));
+        let res = aes_gcm_decrypt_ts_compat(&key_bytes, iv, ciphertext_with_tag);
+        key_bytes.zeroize();
+        res
     }
 
     /// Return the key as a hex string.
+    #[must_use]
     pub fn to_hex(&self) -> String {
-        let bytes = self.key.to_array(Endian::Big, Some(32));
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        let mut bytes = self.key.to_array(Endian::Big, Some(32));
+        let hex = to_hex(&bytes);
+        bytes.zeroize();
+        hex
     }
 
     /// Return the key as 32 bytes.
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         self.key.to_array(Endian::Big, Some(32))
     }
@@ -129,6 +170,7 @@ impl SymmetricKey {
     ///
     /// AES keying is unaffected — that uses the full 32 bytes
     /// ([`Self::to_bytes`]), as TS's `('be', 32)` does.
+    #[must_use]
     pub fn to_hmac_key_bytes(&self) -> Vec<u8> {
         let minimal = self.key.to_array(Endian::Big, None);
         if minimal.is_empty() {

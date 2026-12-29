@@ -10,6 +10,6 @@ pub fn serialize_get_height_result(result: &GetHeightResult) -> Result<Vec<u8>, 
 
 pub fn deserialize_get_height_result(data: &[u8]) -> Result<GetHeightResult, WalletError> {
     let mut r = std::io::Cursor::new(data);
-    let height = read_varint(&mut r)? as u32;
+    let height = read_varint_u32(&mut r)?;
     Ok(GetHeightResult { height })
 }

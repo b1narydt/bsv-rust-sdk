@@ -24,8 +24,8 @@ pub fn deserialize_discover_certificates_result(
     data: &[u8],
 ) -> Result<DiscoverCertificatesResult, WalletError> {
     let mut r = std::io::Cursor::new(data);
-    let total_certificates = read_varint(&mut r)? as u32;
-    let mut certificates = Vec::with_capacity(total_certificates as usize);
+    let total_certificates = read_varint_u32(&mut r)?;
+    let mut certificates = Vec::with_capacity(bounded_capacity(total_certificates as u64)?);
     for _ in 0..total_certificates {
         let cert = deserialize_identity_certificate(&mut r)?;
         certificates.push(cert);

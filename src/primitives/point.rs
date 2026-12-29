@@ -44,13 +44,20 @@ impl Point {
     }
 
     /// Validate that this point lies on the secp256k1 curve.
-    /// Returns true if y^2 = x^3 + 7 (mod p).
+    /// Returns true if 0 <= x < p, 0 <= y < p, and y^2 = x^3 + 7 (mod p).
     pub fn validate(&self) -> bool {
         if self.inf {
             return false;
         }
 
         let curve = Curve::secp256k1();
+        if self.x.is_neg()
+            || self.x.cmp(&curve.p) >= 0
+            || self.y.is_neg()
+            || self.y.cmp(&curve.p) >= 0
+        {
+            return false;
+        }
         let red = &curve.red;
 
         let x_red = self.x.to_red(red.clone());
@@ -72,6 +79,9 @@ impl Point {
     /// `odd` = true means y should be odd.
     pub fn from_x(x: &BigNumber, odd: bool) -> Result<Self, PrimitivesError> {
         let curve = Curve::secp256k1();
+        if x.is_neg() || x.cmp(&curve.p) >= 0 {
+            return Err(PrimitivesError::PointNotOnCurve);
+        }
         let red = &curve.red;
 
         let x_red = x.to_red(red.clone());
@@ -94,16 +104,12 @@ impl Point {
 
         let mut y_val = y_red.from_red();
 
-        // Adjust parity
+        // Adjust parity (p - y has opposite parity since p is odd, and (-y)^2 == y^2 mod p).
         if y_val.is_odd() != odd {
             y_val = curve.p.sub(&y_val);
         }
 
-        let point = Point::new(x.clone(), y_val);
-        if !point.validate() {
-            return Err(PrimitivesError::PointNotOnCurve);
-        }
-        Ok(point)
+        Ok(Point::new(x.clone(), y_val))
     }
 
     /// Parse a point from DER-encoded bytes (compressed or uncompressed).
@@ -314,22 +320,11 @@ impl Point {
 // ---------------------------------------------------------------------------
 
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, PrimitivesError> {
-    if hex.len() & 1 != 0 {
-        return Err(PrimitivesError::InvalidHex(
-            "odd-length hex string".to_string(),
-        ));
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        let byte = u8::from_str_radix(&hex[i..i + 2], 16)
-            .map_err(|e| PrimitivesError::InvalidHex(e.to_string()))?;
-        bytes.push(byte);
-    }
-    Ok(bytes)
+    crate::primitives::utils::from_hex(hex)
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 // ---------------------------------------------------------------------------

@@ -22,6 +22,9 @@ pub struct HttpWalletWire {
     client: reqwest::Client,
 }
 
+/// Maximum permitted HttpWalletWire response size (64 MiB).
+const MAX_WALLET_WIRE_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 impl HttpWalletWire {
     /// Create a new HTTP wallet wire transport.
     ///
@@ -31,11 +34,13 @@ impl HttpWalletWire {
         let url = if base_url.is_empty() {
             "http://localhost:3301".to_string()
         } else {
-            base_url.to_string()
+            base_url.trim_end_matches('/').to_string()
         };
         Self {
             base_url: url,
-            client: reqwest::Client::new(),
+            client: crate::http_client::build_http_client(
+                crate::http_client::DEFAULT_REQUEST_TIMEOUT,
+            ),
         }
     }
 }
@@ -71,11 +76,9 @@ impl WalletWire for HttpWalletWire {
             )));
         }
 
-        let bytes = response
-            .bytes()
+        crate::http_client::read_bounded_bytes(response, MAX_WALLET_WIRE_RESPONSE_BYTES)
             .await
-            .map_err(|e| WalletError::Internal(format!("failed to read response: {}", e)))?;
-        Ok(bytes.to_vec())
+            .map_err(|e| WalletError::Internal(format!("failed to read response: {}", e)))
     }
 }
 

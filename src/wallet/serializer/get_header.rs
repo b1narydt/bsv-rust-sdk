@@ -10,7 +10,7 @@ pub fn serialize_get_header_args(args: &GetHeaderArgs) -> Result<Vec<u8>, Wallet
 
 pub fn deserialize_get_header_args(data: &[u8]) -> Result<GetHeaderArgs, WalletError> {
     let mut r = std::io::Cursor::new(data);
-    let height = read_varint(&mut r)? as u32;
+    let height = read_varint_u32(&mut r)?;
     Ok(GetHeaderArgs { height })
 }
 

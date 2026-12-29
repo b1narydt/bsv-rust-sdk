@@ -21,8 +21,19 @@ pub fn serialize_create_action_args(args: &CreateActionArgs) -> Result<Vec<u8>, 
                 if let Some(ref script) = input.unlocking_script {
                     write_bytes(w, script)?;
                 } else {
+                    let len = input.unlocking_script_length.ok_or_else(|| {
+                        WalletError::InvalidParameter(
+                            "unlocking_script_length must be present and positive when unlocking_script is omitted"
+                                .to_string(),
+                        )
+                    })?;
+                    if len == 0 {
+                        return Err(WalletError::InvalidParameter(
+                            "unlocking_script_length must be greater than 0".to_string(),
+                        ));
+                    }
                     write_varint(w, NEGATIVE_ONE)?;
-                    write_varint(w, input.unlocking_script_length.unwrap_or(0) as u64)?;
+                    write_varint(w, len as u64)?;
                 }
                 write_string(w, &input.input_description)?;
                 write_optional_uint32(w, input.sequence_number)?;
@@ -110,16 +121,21 @@ pub fn deserialize_create_action_args(data: &[u8]) -> Result<CreateActionArgs, W
     let inputs = if input_count == NEGATIVE_ONE {
         None
     } else {
-        let mut inputs = Vec::with_capacity(input_count as usize);
+        let mut inputs = Vec::with_capacity(bounded_capacity(input_count)?);
         for _ in 0..input_count {
             let outpoint = read_outpoint(&mut r)?;
             let unlocking_script_len = read_varint(&mut r)?;
             let (unlocking_script, unlocking_script_length) =
                 if unlocking_script_len == NEGATIVE_ONE {
-                    let script_len = read_varint(&mut r)? as u32;
+                    let script_len = read_varint_u32(&mut r)?;
+                    if script_len == 0 {
+                        return Err(WalletError::InvalidParameter(
+                            "unlocking_script_length must be greater than 0".to_string(),
+                        ));
+                    }
                     (None, Some(script_len))
                 } else {
-                    let script = read_raw_bytes(&mut r, unlocking_script_len as usize)?;
+                    let script = read_exact_bounded(&mut r, unlocking_script_len)?;
                     (Some(script), None)
                 };
             let input_description = read_string(&mut r)?;
@@ -139,7 +155,7 @@ pub fn deserialize_create_action_args(data: &[u8]) -> Result<CreateActionArgs, W
     let outputs = if output_count == NEGATIVE_ONE {
         None
     } else {
-        let mut outputs = Vec::with_capacity(output_count as usize);
+        let mut outputs = Vec::with_capacity(bounded_capacity(output_count)?);
         for _ in 0..output_count {
             let locking_script_data = read_bytes(&mut r)?;
             let locking_script = if locking_script_data.is_empty() {
@@ -192,7 +208,7 @@ pub fn deserialize_create_action_args(data: &[u8]) -> Result<CreateActionArgs, W
         let known_txids = if known_count == NEGATIVE_ONE {
             None
         } else {
-            let mut txids = Vec::with_capacity(known_count as usize);
+            let mut txids = Vec::with_capacity(bounded_capacity(known_count)?);
             for _ in 0..known_count {
                 let txid_bytes = read_raw_bytes(&mut r, 32)?;
                 txids.push(hex_encode(&txid_bytes));
@@ -207,7 +223,7 @@ pub fn deserialize_create_action_args(data: &[u8]) -> Result<CreateActionArgs, W
             None
         } else {
             let count = no_send_change_count;
-            let mut outpoints = Vec::with_capacity(count as usize);
+            let mut outpoints = Vec::with_capacity(bounded_capacity(count)?);
             for _ in 0..count {
                 outpoints.push(read_outpoint(&mut r)?);
             }
@@ -218,7 +234,7 @@ pub fn deserialize_create_action_args(data: &[u8]) -> Result<CreateActionArgs, W
         let send_with = if send_count == NEGATIVE_ONE {
             None
         } else {
-            let mut txids = Vec::with_capacity(send_count as usize);
+            let mut txids = Vec::with_capacity(bounded_capacity(send_count)?);
             for _ in 0..send_count {
                 let txid_bytes = read_raw_bytes(&mut r, 32)?;
                 txids.push(hex_encode(&txid_bytes));
@@ -315,7 +331,7 @@ pub fn deserialize_create_action_result(data: &[u8]) -> Result<CreateActionResul
         None
     } else {
         let count = no_send_change_count;
-        let mut outpoints = Vec::with_capacity(count as usize);
+        let mut outpoints = Vec::with_capacity(bounded_capacity(count)?);
         for _ in 0..count {
             outpoints.push(read_outpoint(&mut r)?);
         }
@@ -381,7 +397,7 @@ pub(crate) fn read_send_with_results(
     if count == NEGATIVE_ONE {
         return Ok(None);
     }
-    let mut results = Vec::with_capacity(count as usize);
+    let mut results = Vec::with_capacity(bounded_capacity(count)?);
     for _ in 0..count {
         let txid_bytes = read_raw_bytes(r, 32)?;
         let txid = hex_encode(&txid_bytes);

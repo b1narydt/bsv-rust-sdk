@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+use zeroize::Zeroize;
+
 use crate::primitives::hash::sha256_hmac;
-use crate::primitives::point::Point;
 use crate::primitives::private_key::PrivateKey;
 use crate::primitives::public_key::PublicKey;
 use crate::primitives::symmetric_key::SymmetricKey;
@@ -17,13 +18,9 @@ use crate::wallet::types::{anyone_pubkey, Counterparty, CounterpartyType, Protoc
 
 /// Upper bound on the number of distinct counterparty shared secrets cached.
 ///
-/// Each entry is a single secp256k1 point (~64 bytes of coordinate data plus
-/// map overhead), keyed by the counterparty's compressed-DER hex (66 chars).
-/// A long-lived relay talking to many peers could otherwise grow this
-/// unbounded; when the bound is hit the cache is cleared wholesale (the same
-/// coarse eviction strategy `CachedKeyDeriver` uses). 4096 distinct
-/// counterparties is generous for a single session/process while keeping the
-/// footprint trivially small.
+/// Each entry stores the 33-byte compressed ECDH point keyed by the
+/// counterparty's 33-byte compressed public key. When the bound is hit,
+/// all cached secrets are zeroized and the cache is cleared.
 const MAX_SHARED_SECRET_CACHE_SIZE: usize = 4096;
 
 /// KeyDeriver derives various types of keys using a root private key.
@@ -36,85 +33,138 @@ const MAX_SHARED_SECRET_CACHE_SIZE: usize = 4096;
 /// Type-42 derivation factors into an expensive ECDH point-multiply
 /// (`root_key * counterparty_pubkey`) that depends ONLY on the counterparty,
 /// plus cheap per-message HMAC/scalar steps keyed by the invoice number (which
-/// embeds the per-message auth nonce). The ECDH result — the *shared secret* —
-/// is therefore identical for every message to the same counterparty, so it is
-/// memoized here keyed by the counterparty's compressed-DER hex. The cache is a
-/// pure compute optimization: every derived key, signature, and HMAC is
-/// bit-identical to the uncached path because the per-message invoice number
-/// still flows through `derive_child_with_secret` on every call. The cache is
-/// guarded by an `RwLock` so derive methods take `&self` and the deriver is
-/// `Send + Sync`, safe to share via `Arc` under concurrent access.
+/// embeds the per-message auth nonce). The compressed 33-byte ECDH shared secret
+/// is memoized keyed by the counterparty's compressed 33-byte public key. All
+/// cached shared secrets are zeroized on eviction and drop.
 pub struct KeyDeriver {
     root_key: PrivateKey,
-    /// Cache of `root_key * counterparty_pubkey` ECDH points, keyed by the
-    /// counterparty public key's compressed-DER hex.
-    shared_secret_cache: RwLock<HashMap<String, Point>>,
+    /// Cached public key corresponding to `root_key` (avoids redundant `root_key * G`).
+    identity_public_key: PublicKey,
+    /// Cached compressed DER hex of `identity_public_key`.
+    identity_key_hex: String,
+    /// Cache of compressed 33-byte `root_key * counterparty_pubkey` ECDH secrets,
+    /// keyed by the counterparty public key's 33-byte compressed DER encoding.
+    shared_secret_cache: RwLock<HashMap<[u8; 33], [u8; 33]>>,
+}
+
+impl Drop for KeyDeriver {
+    fn drop(&mut self) {
+        if let Ok(cache) = self.shared_secret_cache.get_mut() {
+            for secret in cache.values_mut() {
+                secret.zeroize();
+            }
+            cache.clear();
+        }
+    }
+}
+
+impl std::fmt::Debug for KeyDeriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyDeriver")
+            .field("identity_key", &self.identity_key_hex)
+            .field("root_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl KeyDeriver {
     /// Create a new KeyDeriver from a root private key.
+    #[must_use]
     pub fn new(private_key: PrivateKey) -> Self {
+        let identity_public_key = private_key.to_public_key();
+        let identity_key_hex = identity_public_key.to_der_hex();
         KeyDeriver {
             root_key: private_key,
+            identity_public_key,
+            identity_key_hex,
             shared_secret_cache: RwLock::new(HashMap::new()),
         }
     }
 
     /// Create a KeyDeriver using the special "anyone" key (PrivateKey(1)).
+    #[must_use]
     pub fn new_anyone() -> Self {
-        KeyDeriver {
-            root_key: crate::wallet::types::anyone_private_key(),
-            shared_secret_cache: RwLock::new(HashMap::new()),
-        }
+        Self::new(crate::wallet::types::anyone_private_key())
     }
 
-    /// Compute the ECDH shared secret `root_key * counterparty_pubkey`, using
-    /// the per-counterparty cache. The shared secret does not depend on the
-    /// protocol, key ID, or invoice number, so it is safe to memoize per
-    /// counterparty and reuse across every message.
-    fn cached_shared_secret(&self, counterparty_pubkey: &PublicKey) -> Result<Point, WalletError> {
-        let cache_key = counterparty_pubkey.to_der_hex();
+    /// Extract the 33-byte compressed DER key for cache indexing.
+    pub(crate) fn compressed_pubkey_key(pubkey: &PublicKey) -> Result<[u8; 33], WalletError> {
+        let der = pubkey.to_der();
+        let arr: [u8; 33] = der.try_into().map_err(|_| {
+            WalletError::InvalidParameter(
+                "counterparty public key must be 33-byte compressed DER".to_string(),
+            )
+        })?;
+        Ok(arr)
+    }
 
-        // Fast path: read lock, return a clone if present.
+    /// Compute the compressed 33-byte ECDH shared secret `root_key * counterparty_pubkey`,
+    /// using the per-counterparty cache.
+    fn cached_shared_secret_bytes(
+        &self,
+        counterparty_pubkey: &PublicKey,
+    ) -> Result<[u8; 33], WalletError> {
+        let cache_key = Self::compressed_pubkey_key(counterparty_pubkey)?;
+
+        // Fast path: read lock, copy 33 bytes if present.
         {
-            let cache = self.shared_secret_cache.read().unwrap();
-            if let Some(secret) = cache.get(&cache_key) {
-                return Ok(secret.clone());
+            let cache = self
+                .shared_secret_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&secret) = cache.get(&cache_key) {
+                return Ok(secret);
             }
         }
 
-        // Slow path: compute the ECDH point-multiply, then insert.
-        let secret = self.root_key.derive_shared_secret(counterparty_pubkey)?;
+        // Slow path: compute the ECDH point-multiply, compress once, then insert.
+        let secret_point = self.root_key.derive_shared_secret(counterparty_pubkey)?;
+        let mut der = secret_point.to_der(true);
+        let secret_bytes: [u8; 33] = der.as_slice().try_into().map_err(|_| {
+            der.zeroize();
+            WalletError::Internal("shared secret compressed DER was not 33 bytes".to_string())
+        })?;
+        der.zeroize();
 
-        let mut cache = self.shared_secret_cache.write().unwrap();
-        // Coarse eviction: if at capacity, clear all and start fresh. Bounds
-        // growth for long-lived relays with many distinct peers.
+        let mut cache = self
+            .shared_secret_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if cache.len() >= MAX_SHARED_SECRET_CACHE_SIZE && !cache.contains_key(&cache_key) {
+            for val in cache.values_mut() {
+                val.zeroize();
+            }
             cache.clear();
         }
-        cache.insert(cache_key, secret.clone());
-        Ok(secret)
+        cache.insert(cache_key, secret_bytes);
+        Ok(secret_bytes)
     }
 
     /// Returns the number of cached counterparty shared secrets (test-only).
     #[cfg(test)]
     fn shared_secret_cache_len(&self) -> usize {
-        self.shared_secret_cache.read().unwrap().len()
+        self.shared_secret_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Returns a reference to the root private key.
+    #[must_use]
     pub fn root_key(&self) -> &PrivateKey {
         &self.root_key
     }
 
-    /// Returns the public key corresponding to the root private key.
+    /// Returns the public key corresponding to the root private key (cached).
+    #[must_use]
     pub fn identity_key(&self) -> PublicKey {
-        self.root_key.to_public_key()
+        self.identity_public_key.clone()
     }
 
-    /// Returns the identity key as a compressed DER hex string.
+    /// Returns the identity key as a compressed DER hex string (cached).
+    #[must_use]
     pub fn identity_key_hex(&self) -> String {
-        self.identity_key().to_der_hex()
+        self.identity_key_hex.clone()
     }
 
     /// Derive a private key for the given protocol, key ID, and counterparty.
@@ -126,15 +176,12 @@ impl KeyDeriver {
     ) -> Result<PrivateKey, WalletError> {
         let counterparty_pubkey = self.normalize_counterparty(counterparty)?;
         let invoice_number = Self::compute_invoice_number(protocol, key_id)?;
-        // The ECDH shared secret (root_key * counterparty) is counterparty-only
-        // and cached; the invoice number (per-message nonce) still flows through
-        // the HMAC + scalar-add in derive_child_with_secret, so the output is
-        // identical to root_key.derive_child(...).
-        let shared_secret = self.cached_shared_secret(&counterparty_pubkey)?;
+        let mut shared_secret = self.cached_shared_secret_bytes(&counterparty_pubkey)?;
         let child = self
             .root_key
-            .derive_child_with_secret(&shared_secret, &invoice_number)?;
-        Ok(child)
+            .derive_child_with_secret_bytes(&shared_secret, &invoice_number);
+        shared_secret.zeroize();
+        Ok(child?)
     }
 
     /// Derive a public key for the given protocol, key ID, and counterparty.
@@ -153,18 +200,20 @@ impl KeyDeriver {
 
         // Both branches' ECDH is root_key * counterparty_pubkey — the same
         // counterparty-only shared secret, so it is computed once and cached.
-        let shared_secret = self.cached_shared_secret(&counterparty_pubkey)?;
+        let mut shared_secret = self.cached_shared_secret_bytes(&counterparty_pubkey)?;
 
-        if for_self {
+        let result = if for_self {
             let priv_child = self
                 .root_key
-                .derive_child_with_secret(&shared_secret, &invoice_number)?;
+                .derive_child_with_secret_bytes(&shared_secret, &invoice_number)?;
             Ok(priv_child.to_public_key())
         } else {
-            let pub_child =
-                counterparty_pubkey.derive_child_with_secret(&shared_secret, &invoice_number)?;
+            let pub_child = counterparty_pubkey
+                .derive_child_with_secret_bytes(&shared_secret, &invoice_number)?;
             Ok(pub_child)
-        }
+        };
+        shared_secret.zeroize();
+        result
     }
 
     /// Derive a symmetric key from the ECDH shared secret of the derived
@@ -192,11 +241,12 @@ impl KeyDeriver {
         let derived_priv = self.derive_private_key(protocol, key_id, &effective_counterparty)?;
 
         let shared_secret = derived_priv.derive_shared_secret(&derived_pub)?;
-        let x_bytes = shared_secret
+        let mut x_bytes = shared_secret
             .x
             .to_array(crate::primitives::big_number::Endian::Big, Some(32));
-        let sym_key = SymmetricKey::from_bytes(&x_bytes)?;
-        Ok(sym_key)
+        let sym_key = SymmetricKey::from_bytes(&x_bytes);
+        x_bytes.zeroize();
+        Ok(sym_key?)
     }
 
     /// Reveal the counterparty shared secret as a public key point.
@@ -214,13 +264,8 @@ impl KeyDeriver {
 
         let counterparty_pubkey = self.normalize_counterparty(counterparty)?;
 
-        // Double-check: verify it is not actually self
-        let self_pub = self.root_key.to_public_key();
-        let key_derived_by_self = self.root_key.derive_child(&self_pub, "test")?;
-        let key_derived_by_counterparty =
-            self.root_key.derive_child(&counterparty_pubkey, "test")?;
-
-        if key_derived_by_self.to_bytes() == key_derived_by_counterparty.to_bytes() {
+        // O(1) check that counterparty public key is not actually self
+        if counterparty_pubkey == self.identity_public_key {
             return Err(WalletError::InvalidParameter(
                 "counterparty secrets cannot be revealed if counterparty key is self".to_string(),
             ));
@@ -241,10 +286,10 @@ impl KeyDeriver {
         key_id: &str,
     ) -> Result<Vec<u8>, WalletError> {
         let counterparty_pubkey = self.normalize_counterparty(counterparty)?;
-        let shared_secret = self.root_key.derive_shared_secret(&counterparty_pubkey)?;
+        let mut shared_secret_compressed = self.cached_shared_secret_bytes(&counterparty_pubkey)?;
         let invoice_number = Self::compute_invoice_number(protocol, key_id)?;
-        let shared_secret_compressed = shared_secret.to_der(true);
         let hmac = sha256_hmac(&shared_secret_compressed, invoice_number.as_bytes());
+        shared_secret_compressed.zeroize();
         Ok(hmac.to_vec())
     }
 
@@ -254,7 +299,7 @@ impl KeyDeriver {
         counterparty: &Counterparty,
     ) -> Result<PublicKey, WalletError> {
         match counterparty.counterparty_type {
-            CounterpartyType::Self_ => Ok(self.root_key.to_public_key()),
+            CounterpartyType::Self_ => Ok(self.identity_public_key.clone()),
             CounterpartyType::Anyone => Ok(anyone_pubkey()),
             CounterpartyType::Other => counterparty.public_key.clone().ok_or_else(|| {
                 WalletError::InvalidParameter(
@@ -269,11 +314,14 @@ impl KeyDeriver {
 
     /// Compute the invoice number string from protocol and key ID.
     ///
-    /// Format: "{security_level}-{protocol_name}-{key_id}"
+    /// Format: `"{security_level}-{protocol_name}-{key_id}"`
     /// Validates security level (0-2), protocol name (5-400 chars, lowercase
-    /// alphanumeric + spaces, no consecutive spaces, must not end with " protocol"),
+    /// alphanumeric + spaces, no consecutive spaces, must not end with `" protocol"`),
     /// and key ID (1-800 chars).
-    fn compute_invoice_number(protocol: &Protocol, key_id: &str) -> Result<String, WalletError> {
+    pub(crate) fn compute_invoice_number(
+        protocol: &Protocol,
+        key_id: &str,
+    ) -> Result<String, WalletError> {
         // Validate security level
         if protocol.security_level > 2 {
             return Err(WalletError::InvalidParameter(

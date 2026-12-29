@@ -230,6 +230,11 @@ pub fn validate_create_action_args(args: &CreateActionArgs) -> Result<(), Wallet
                 "has unlocking_script or unlocking_script_length",
             ));
         }
+        if let Some(len) = input.unlocking_script_length {
+            if len == 0 {
+                return Err(invalid("unlocking_script_length", "greater than 0"));
+            }
+        }
     }
 
     Ok(())

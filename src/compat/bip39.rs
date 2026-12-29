@@ -1,15 +1,14 @@
 //! BIP39 mnemonic generation and seed derivation.
 //!
 //! Implements mnemonic generation from entropy, mnemonic validation,
-//! and PBKDF2-based seed derivation per the BIP39 specification.
-//!
-//! Note: BIP39 spec requires NFKD normalization of mnemonic and passphrase.
-//! All 9 supported wordlists use ASCII-safe characters, so normalization is
-//! a no-op for the mnemonic itself. Non-ASCII passphrases should be
-//! pre-normalized by the caller.
+//! and PBKDF2-based seed derivation per the BIP39 specification, including
+//! Unicode NFKD normalization for both mnemonics and passphrases.
+
+use zeroize::Zeroize;
 
 use super::bip39_wordlists;
 use super::error::CompatError;
+use super::nfkd::nfkd;
 use crate::primitives::hash::{pbkdf2_hmac_sha512, sha256};
 use crate::primitives::random::random_bytes;
 
@@ -43,11 +42,43 @@ fn get_wordlist(lang: Language) -> &'static [&'static str; 2048] {
 }
 
 /// A BIP39 mnemonic phrase with associated entropy and language.
-#[derive(Debug, Clone)]
+///
+/// # Security
+///
+/// - Mnemonic words and entropy bytes are zeroized on drop.
+/// - [`std::fmt::Debug`] and [`std::fmt::Display`] are redacted; call
+///   [`Self::to_phrase`] explicitly to export the phrase.
+#[derive(Clone)]
 pub struct Mnemonic {
     words: Vec<String>,
     entropy: Vec<u8>,
     language: Language,
+}
+
+impl Zeroize for Mnemonic {
+    fn zeroize(&mut self) {
+        for word in &mut self.words {
+            word.zeroize();
+        }
+        self.words.clear();
+        self.entropy.zeroize();
+    }
+}
+
+impl Drop for Mnemonic {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Mnemonic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mnemonic")
+            .field("word_count", &self.words.len())
+            .field("language", &self.language)
+            .field("words", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Mnemonic {
@@ -104,26 +135,24 @@ impl Mnemonic {
                 "bits must be 128-256 in 32-bit increments, got {bits}"
             )));
         }
-        let entropy = random_bytes(bits / 8);
-        Self::from_entropy(&entropy, language)
+        let mut entropy = random_bytes(bits / 8);
+        let res = Self::from_entropy(&entropy, language);
+        entropy.zeroize();
+        res
     }
 
     /// Parse a mnemonic from a space-separated string.
     ///
-    /// Validates that all words are in the wordlist and the checksum is correct.
-    /// Japanese mnemonics use ideographic space (U+3000) as separator.
+    /// Normalizes input to Unicode NFKD before splitting and wordlist lookup
+    /// (handling both NFC/NFD accents and Japanese ideographic spaces U+3000),
+    /// and validates the BIP-39 checksum.
     pub fn from_string(mnemonic: &str, language: Language) -> Result<Self, CompatError> {
-        let separator = if language == Language::Japanese {
-            "\u{3000}"
-        } else {
-            " "
-        };
-
-        let word_strs: Vec<&str> = mnemonic.split(separator).collect();
-        let word_count = word_strs.len();
+        let mut normalized = nfkd(mnemonic);
+        let word_count = normalized.split(' ').count();
 
         // Valid word counts: 12, 15, 18, 21, 24
         if !(12..=24).contains(&word_count) || !word_count.is_multiple_of(3) {
+            normalized.zeroize();
             return Err(CompatError::InvalidMnemonic(format!(
                 "invalid word count: {word_count} (must be 12, 15, 18, 21, or 24)"
             )));
@@ -131,17 +160,46 @@ impl Mnemonic {
 
         let wordlist = get_wordlist(language);
 
-        // Look up indices
+        // Look up indices in NFKD form so composed (NFC) and decomposed (NFD/NFKD)
+        // forms of non-ASCII words match identically. English wordlist is sorted ASCII,
+        // enabling O(log N) binary search.
         let mut indices = Vec::with_capacity(word_count);
-        for word in &word_strs {
-            match wordlist.iter().position(|w| w == word) {
-                Some(idx) => indices.push(idx as u32),
+        let mut canonical_words = Vec::with_capacity(word_count);
+        let mut failed_pos: Option<usize> = None;
+        for (pos, word) in normalized.split(' ').enumerate() {
+            let found = if language == Language::English && word.is_ascii() {
+                wordlist.binary_search(&word).ok()
+            } else {
+                wordlist.iter().position(|w| {
+                    if w.is_ascii() && word.is_ascii() {
+                        *w == word
+                    } else if w.is_ascii() != word.is_ascii() {
+                        false
+                    } else {
+                        nfkd(w) == word
+                    }
+                })
+            };
+            match found {
+                Some(idx) => {
+                    indices.push(idx as u32);
+                    canonical_words.push(wordlist[idx].to_string());
+                }
                 None => {
-                    return Err(CompatError::InvalidMnemonic(format!(
-                        "word not in wordlist: {word}"
-                    )));
+                    failed_pos = Some(pos);
+                    break;
                 }
             }
+        }
+        normalized.zeroize();
+        if let Some(pos) = failed_pos {
+            indices.zeroize();
+            for w in &mut canonical_words {
+                w.zeroize();
+            }
+            return Err(CompatError::InvalidMnemonic(format!(
+                "word at index {pos} not in wordlist"
+            )));
         }
 
         // Reconstruct entropy from 11-bit indices
@@ -157,6 +215,7 @@ impl Mnemonic {
                 bits_vec.push(((idx >> j) & 1) as u8);
             }
         }
+        indices.zeroize();
 
         // Extract entropy bytes
         let mut entropy = vec![0u8; ent_bytes];
@@ -172,20 +231,27 @@ impl Mnemonic {
             let expected_bit = (checksum[i / 8] >> (7 - (i % 8))) & 1;
             let actual_bit = bits_vec[ent_bits + i];
             if expected_bit != actual_bit {
+                bits_vec.zeroize();
+                entropy.zeroize();
+                for w in &mut canonical_words {
+                    w.zeroize();
+                }
                 return Err(CompatError::InvalidMnemonic(
                     "checksum mismatch".to_string(),
                 ));
             }
         }
+        bits_vec.zeroize();
 
         Ok(Mnemonic {
-            words: word_strs.iter().map(|s| s.to_string()).collect(),
+            words: canonical_words,
             entropy,
             language,
         })
     }
 
     /// Check if this mnemonic has a valid checksum.
+    #[must_use = "verification result must be checked"]
     pub fn check(&self) -> bool {
         let ent_bits = self.entropy.len() * 8;
         let checksum_bits = ent_bits / 32;
@@ -217,17 +283,26 @@ impl Mnemonic {
 
     /// Derive a 64-byte seed from this mnemonic using PBKDF2-HMAC-SHA512.
     ///
-    /// The passphrase is prepended with "mnemonic" as salt per BIP39 spec.
-    /// Uses 2048 iterations.
+    /// Both the mnemonic phrase and `"mnemonic" + passphrase` are normalized
+    /// to Unicode NFKD before PBKDF2 (2048 iterations) per BIP-39.
+    #[must_use]
     pub fn to_seed(&self, passphrase: &str) -> Vec<u8> {
-        let mnemonic_str = self.to_phrase();
-        let salt = format!("mnemonic{passphrase}");
-        pbkdf2_hmac_sha512(mnemonic_str.as_bytes(), salt.as_bytes(), 2048, 64)
+        let mut phrase = self.to_phrase();
+        let mut mnemonic_nfkd = nfkd(&phrase);
+        phrase.zeroize();
+        let mut raw_salt = format!("mnemonic{passphrase}");
+        let mut salt_nfkd = nfkd(&raw_salt);
+        raw_salt.zeroize();
+        let seed = pbkdf2_hmac_sha512(mnemonic_nfkd.as_bytes(), salt_nfkd.as_bytes(), 2048, 64);
+        mnemonic_nfkd.zeroize();
+        salt_nfkd.zeroize();
+        seed
     }
 
     /// Get the mnemonic as a space-separated string.
     ///
     /// Japanese mnemonics use ideographic space (U+3000).
+    #[must_use]
     pub fn to_phrase(&self) -> String {
         let separator = if self.language == Language::Japanese {
             "\u{3000}"
@@ -238,11 +313,13 @@ impl Mnemonic {
     }
 
     /// Get a reference to the mnemonic words.
+    #[must_use]
     pub fn words(&self) -> &[String] {
         &self.words
     }
 
     /// Get a reference to the entropy bytes.
+    #[must_use]
     pub fn entropy(&self) -> &[u8] {
         &self.entropy
     }
@@ -250,7 +327,7 @@ impl Mnemonic {
 
 impl std::fmt::Display for Mnemonic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_phrase())
+        f.write_str("Mnemonic([REDACTED])")
     }
 }
 
@@ -294,7 +371,9 @@ mod tests {
         let v = &vectors.vectors[0]; // 128-bit all zeros
         let entropy = hex_to_bytes(&v.entropy);
         let m = Mnemonic::from_entropy(&entropy, Language::English).unwrap();
-        assert_eq!(m.to_string(), v.mnemonic);
+        assert_eq!(m.to_phrase(), v.mnemonic);
+        assert_eq!(m.to_string(), "Mnemonic([REDACTED])");
+        assert!(!format!("{m:?}").contains("abandon"));
         assert_eq!(m.words().len(), 12);
     }
 
@@ -305,7 +384,7 @@ mod tests {
         let v = &vectors.vectors[8]; // 256-bit all zeros
         let entropy = hex_to_bytes(&v.entropy);
         let m = Mnemonic::from_entropy(&entropy, Language::English).unwrap();
-        assert_eq!(m.to_string(), v.mnemonic);
+        assert_eq!(m.to_phrase(), v.mnemonic);
         assert_eq!(m.words().len(), 24);
     }
 
@@ -371,13 +450,13 @@ mod tests {
         assert!(m.check());
     }
 
-    // Test 9: from_string parses and to_string re-produces
+    // Test 9: from_string parses and to_phrase re-produces
     #[test]
     fn test_from_string_roundtrip() {
         let mnemonic_str =
             "legal winner thank year wave sausage worth useful legal winner thank yellow";
         let m = Mnemonic::from_string(mnemonic_str, Language::English).unwrap();
-        assert_eq!(m.to_string(), mnemonic_str);
+        assert_eq!(m.to_phrase(), mnemonic_str);
     }
 
     // Additional: verify all test vectors for entropy-to-mnemonic
@@ -387,7 +466,7 @@ mod tests {
         for (i, v) in vectors.vectors.iter().enumerate() {
             let entropy = hex_to_bytes(&v.entropy);
             let m = Mnemonic::from_entropy(&entropy, Language::English).unwrap();
-            assert_eq!(m.to_string(), v.mnemonic, "Vector {i} mnemonic mismatch");
+            assert_eq!(m.to_phrase(), v.mnemonic, "Vector {i} mnemonic mismatch");
         }
     }
 

@@ -10,10 +10,14 @@ use crate::services::ServicesError;
 /// Default maximum retry attempts for double-spend resolution.
 const MAX_DOUBLE_SPEND_RETRIES: u32 = 5;
 
+/// Hard upper bound on caller-supplied `max_retries` to prevent unbounded retry loops.
+pub const MAX_CONFIGURED_RETRIES: u32 = 100;
+
 /// Executes an operation with automatic retry logic for double-spend errors.
 ///
-/// When the operation fails with an error whose message contains "double spend"
-/// or "competing transaction", it is retried up to `max_retries` times.
+/// When the operation fails with an error indicating a double-spend / competing
+/// transaction (or `WERR_REVIEW_ACTIONS` double-spend conflict), it is retried up
+/// to `max_retries` times (clamped to `1..=MAX_CONFIGURED_RETRIES`).
 /// Non-double-spend errors are immediately propagated.
 ///
 /// No backoff is applied between retries, matching the TS SDK behavior.
@@ -25,7 +29,9 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, ServicesError>>,
 {
-    let max = max_retries.unwrap_or(MAX_DOUBLE_SPEND_RETRIES);
+    let max = max_retries
+        .unwrap_or(MAX_DOUBLE_SPEND_RETRIES)
+        .clamp(1, MAX_CONFIGURED_RETRIES);
     let mut attempts = 0u32;
 
     loop {
@@ -46,7 +52,10 @@ where
 /// Check if an error indicates a double-spend condition.
 fn is_double_spend_error(err: &ServicesError) -> bool {
     let msg = err.to_string().to_lowercase();
-    msg.contains("double spend") || msg.contains("competing transaction")
+    msg.contains("double spend")
+        || msg.contains("double-spend")
+        || msg.contains("competing transaction")
+        || msg.contains("werr_review_actions")
 }
 
 #[cfg(test)]

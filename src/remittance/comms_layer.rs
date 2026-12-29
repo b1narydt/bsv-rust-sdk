@@ -88,6 +88,16 @@ pub trait CommsLayer: Send + Sync {
             "live messages not supported by this transport".into(),
         ))
     }
+
+    /// Unsubscribe from live messages on `message_box`, allowing the transport
+    /// to drop any retained callback references.
+    ///
+    /// Defaults to a no-op `Ok(())` so existing implementations continue to
+    /// compile without changes.
+    async fn stop_listening(&self, message_box: &str) -> Result<(), RemittanceError> {
+        let _ = message_box;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

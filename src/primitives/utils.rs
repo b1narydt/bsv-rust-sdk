@@ -9,26 +9,61 @@ use super::hash::hash256;
 /// Base58 alphabet used by Bitcoin.
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-/// Encode bytes as a hexadecimal string.
+/// Lowercase hexadecimal lookup table.
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Encode bytes as a lowercase hexadecimal string using a single allocation.
+#[must_use]
 pub fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize]);
+        out.push(HEX_LOWER[(b & 0x0f) as usize]);
+    }
+    // All pushed bytes are ASCII hex digits ('0'..'9', 'a'..'f').
+    String::from_utf8(out).unwrap_or_default()
 }
 
-/// Decode a hexadecimal string into bytes.
+/// Constant-time equality comparison for byte slices.
+///
+/// Backed by [`subtle::ConstantTimeEq`] so the compiler cannot optimize the
+/// comparison into a short-circuiting early exit. Returns `false` if lengths
+/// differ.
+#[must_use = "constant-time comparison result must be checked"]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    bool::from(a.ct_eq(b))
+}
+
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode a hexadecimal string into bytes without panicking on non-ASCII UTF-8.
 pub fn from_hex(hex: &str) -> Result<Vec<u8>, PrimitivesError> {
-    if !hex.len().is_multiple_of(2) {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return Err(PrimitivesError::InvalidHex(
             "odd length hex string".to_string(),
         ));
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&hex[i..i + 2], 16).map_err(|e| {
-                PrimitivesError::InvalidHex(format!("invalid hex char at position {i}: {e}"))
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = decode_hex_nibble(chunk[0]).ok_or_else(|| {
+            PrimitivesError::InvalidHex(format!("invalid hex char at byte offset {}", idx * 2))
+        })?;
+        let lo = decode_hex_nibble(chunk[1]).ok_or_else(|| {
+            PrimitivesError::InvalidHex(format!("invalid hex char at byte offset {}", idx * 2 + 1))
+        })?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 /// Encode bytes to a Base58 string.

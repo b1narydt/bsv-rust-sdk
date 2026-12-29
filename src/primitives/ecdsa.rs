@@ -36,18 +36,25 @@ fn truncate_to_n(msg: &BigNumber, trunc_only: bool) -> BigNumber {
 /// Sign a message hash using ECDSA with RFC 6979 deterministic nonce.
 ///
 /// Arguments:
-/// - message_hash: 32-byte SHA-256 hash of the message
-/// - private_key: the private key as a BigNumber in [1, n-1]
-/// - force_low_s: if true, ensure s <= n/2 (BIP 62 / BIP 146)
+/// - `message_hash`: 32-byte SHA-256 hash of the message
+/// - `private_key`: the private key as a `BigNumber` in `[1, n-1]`
+/// - `force_low_s`: if true, ensure `s <= n/2` (BIP 62 / BIP 146)
 ///
-/// Returns a Signature(r, s) or an error.
+/// Returns a `Signature(r, s)` or an error.
 pub fn ecdsa_sign(
     message_hash: &[u8; 32],
     private_key: &BigNumber,
     force_low_s: bool,
 ) -> Result<Signature, PrimitivesError> {
+    use zeroize::Zeroize;
+
     let curve = Curve::secp256k1();
     let n = &curve.n;
+    if private_key.is_zero() || private_key.is_negative() || private_key.cmp(n) >= 0 {
+        return Err(PrimitivesError::InvalidPrivateKey(
+            "private key must be in [1, n-1]".to_string(),
+        ));
+    }
     let n_byte_len = n.byte_length();
 
     // Convert message hash to BigNumber and truncate
@@ -55,37 +62,41 @@ pub fn ecdsa_sign(
     let msg = truncate_to_n(&msg_bn, false);
 
     // Prepare DRBG entropy (private key bytes) and nonce (message hash bytes)
-    let key_bytes = private_key.to_array(Endian::Big, Some(n_byte_len));
+    let mut key_bytes = private_key.to_array(Endian::Big, Some(n_byte_len));
     let nonce_bytes = msg.to_array(Endian::Big, Some(n_byte_len));
 
     let mut entropy = [0u8; 32];
     let mut nonce = [0u8; 32];
     entropy.copy_from_slice(&key_bytes[..32]);
+    key_bytes.zeroize();
     nonce.copy_from_slice(&nonce_bytes[..32]);
 
     let mut drbg = Drbg::new(&entropy, &nonce);
+    entropy.zeroize();
 
     let ns1 = n.subn(1);
     let base_point = BasePoint::instance();
 
     loop {
-        // Generate k from DRBG
-        let k_bytes = drbg.generate(n_byte_len);
-        let k_hex: String = k_bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let k_bn = BigNumber::from_hex(&k_hex)
-            .map_err(|_| PrimitivesError::ArithmeticError("invalid k hex".to_string()))?;
+        // Generate k from DRBG directly into BigNumber (no heap hex string).
+        let mut k_bytes = drbg.generate(n_byte_len);
+        let mut k_raw = BigNumber::from_bytes(&k_bytes, Endian::Big);
+        k_bytes.zeroize();
 
         // Truncate k to n bit length (trunc_only=true)
-        let k_bn = truncate_to_n(&k_bn, true);
+        let mut k_bn = truncate_to_n(&k_raw, true);
+        k_raw.zeroize();
 
         // k must be in [1, n-1]
         if k_bn.cmpn(1) < 0 || k_bn.cmp(&ns1) > 0 {
+            k_bn.zeroize();
             continue;
         }
 
         // R = k * G
         let r_point = base_point.mul(&k_bn);
         if r_point.is_infinity() {
+            k_bn.zeroize();
             continue;
         }
 
@@ -96,28 +107,37 @@ pub fn ecdsa_sign(
             .map_err(|e| PrimitivesError::ArithmeticError(format!("r mod n: {e}")))?;
 
         if r_bn.is_zero() {
+            k_bn.zeroize();
             continue;
         }
 
         // s = k^-1 * (hash + r * privkey) mod n
-        let k_inv = k_bn
-            .invm(n)
-            .map_err(|e| PrimitivesError::ArithmeticError(format!("k inverse: {e}")))?;
+        let mut k_inv = match k_bn.invm(n) {
+            Ok(inv) => inv,
+            Err(e) => {
+                k_bn.zeroize();
+                return Err(PrimitivesError::ArithmeticError(format!("k inverse: {e}")));
+            }
+        };
+        k_bn.zeroize();
 
-        let r_times_key = r_bn
+        let mut r_times_key = r_bn
             .mul(private_key)
             .umod(n)
             .map_err(|e| PrimitivesError::ArithmeticError(format!("r*key mod n: {e}")))?;
 
-        let sum = msg
+        let mut sum = msg
             .add(&r_times_key)
             .umod(n)
             .map_err(|e| PrimitivesError::ArithmeticError(format!("hash+r*key mod n: {e}")))?;
+        r_times_key.zeroize();
 
         let mut s_bn = k_inv
             .mul(&sum)
             .umod(n)
             .map_err(|e| PrimitivesError::ArithmeticError(format!("s mod n: {e}")))?;
+        k_inv.zeroize();
+        sum.zeroize();
 
         if s_bn.is_zero() {
             continue;
@@ -135,23 +155,23 @@ pub fn ecdsa_sign(
 /// Sign a message hash using ECDSA with a caller-specified k value.
 ///
 /// This is used by RPuzzle to produce a signature whose R-value is
-/// deterministic and known to the signer. The k value must be in [1, n-1].
-///
-/// Arguments:
-/// - message_hash: 32-byte SHA-256 hash of the message
-/// - private_key: the private key as a BigNumber in [1, n-1]
-/// - k: the nonce value to use (must be in [1, n-1])
-/// - force_low_s: if true, ensure s <= n/2 (BIP 62 / BIP 146)
-///
-/// Returns a Signature(r, s) or an error.
+/// deterministic and known to the signer. The `k` value and `private_key`
+/// must both be in `[1, n-1]`.
 pub fn ecdsa_sign_with_k(
     message_hash: &[u8; 32],
     private_key: &BigNumber,
     k: &BigNumber,
     force_low_s: bool,
 ) -> Result<Signature, PrimitivesError> {
+    use zeroize::Zeroize;
+
     let curve = Curve::secp256k1();
     let n = &curve.n;
+    if private_key.is_zero() || private_key.is_negative() || private_key.cmp(n) >= 0 {
+        return Err(PrimitivesError::InvalidPrivateKey(
+            "private key must be in [1, n-1]".to_string(),
+        ));
+    }
 
     // Convert message hash to BigNumber and truncate
     let msg_bn = BigNumber::from_bytes(message_hash, Endian::Big);
@@ -187,24 +207,27 @@ pub fn ecdsa_sign_with_k(
     }
 
     // s = k^-1 * (hash + r * privkey) mod n
-    let k_inv = k
+    let mut k_inv = k
         .invm(n)
         .map_err(|e| PrimitivesError::ArithmeticError(format!("k inverse: {e}")))?;
 
-    let r_times_key = r_bn
+    let mut r_times_key = r_bn
         .mul(private_key)
         .umod(n)
         .map_err(|e| PrimitivesError::ArithmeticError(format!("r*key mod n: {e}")))?;
 
-    let sum = msg
+    let mut sum = msg
         .add(&r_times_key)
         .umod(n)
         .map_err(|e| PrimitivesError::ArithmeticError(format!("hash+r*key mod n: {e}")))?;
+    r_times_key.zeroize();
 
     let mut s_bn = k_inv
         .mul(&sum)
         .umod(n)
         .map_err(|e| PrimitivesError::ArithmeticError(format!("s mod n: {e}")))?;
+    k_inv.zeroize();
+    sum.zeroize();
 
     if s_bn.is_zero() {
         return Err(PrimitivesError::ArithmeticError("s is zero".to_string()));
@@ -221,12 +244,14 @@ pub fn ecdsa_sign_with_k(
 /// Verify an ECDSA signature against a message hash and public key.
 ///
 /// Arguments:
-/// - message_hash: 32-byte SHA-256 hash of the message
-/// - signature: the (r, s) signature to verify
-/// - public_key: the signer's public key as a Point
+/// - `message_hash`: 32-byte SHA-256 hash of the message
+/// - `signature`: the `(r, s)` signature to verify
+/// - `public_key`: the signer's public key as a `Point`
 ///
-/// Returns an error when the public key is the point at infinity, otherwise
-/// returns whether the signature is valid.
+/// Returns an error when the public key is the point at infinity, returns
+/// `Ok(false)` if the public key is not on secp256k1 or the signature is
+/// invalid, and `Ok(true)` if valid.
+#[must_use = "verification result must be checked"]
 pub fn ecdsa_verify(
     message_hash: &[u8; 32],
     signature: &Signature,
@@ -236,6 +261,9 @@ pub fn ecdsa_verify(
         return Err(PrimitivesError::InvalidPublicKey(
             "missing coordinates".to_string(),
         ));
+    }
+    if !public_key.validate() {
+        return Ok(false);
     }
 
     let curve = Curve::secp256k1();

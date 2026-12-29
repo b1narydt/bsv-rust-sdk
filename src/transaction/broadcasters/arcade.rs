@@ -40,6 +40,10 @@ use super::util::{classify_reqwest_err, parse_broadcast_body};
 use crate::transaction::broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 use crate::transaction::Transaction;
 
+fn build_http_client() -> Client {
+    crate::http_client::build_http_client(crate::http_client::DEFAULT_REQUEST_TIMEOUT)
+}
+
 /// Configuration for the Arcade broadcaster.
 #[derive(Default, Clone)]
 pub struct ArcadeConfig {
@@ -64,8 +68,14 @@ impl Arcade {
         Self {
             url: url.trim_end_matches('/').to_string(),
             config,
-            client: Client::new(),
+            client: build_http_client(),
         }
+    }
+
+    /// Configure a custom `reqwest::Client`.
+    pub fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
     }
 }
 

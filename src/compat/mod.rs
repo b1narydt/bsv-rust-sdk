@@ -10,5 +10,6 @@ pub mod bip39_wordlists;
 pub mod bsm;
 pub mod ecies;
 pub mod error;
+pub(crate) mod nfkd;
 
 pub use error::CompatError;

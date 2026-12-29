@@ -16,12 +16,13 @@ pub mod types;
 pub use admin_token_template::OverlayAdminTokenTemplate;
 pub use historian::{Historian, InterpreterFn};
 pub use host_reputation::{HostReputationEntry, HostReputationTracker, RankedHost};
-pub use lookup_resolver::LookupResolver;
-pub use retry::with_double_spend_retry;
-pub use topic_broadcaster::TopicBroadcaster;
+pub use lookup_resolver::{LookupFacilitator, LookupResolver};
+pub use retry::{with_double_spend_retry, MAX_CONFIGURED_RETRIES};
+pub use topic_broadcaster::{validate_steak, OverlayBroadcastFacilitator, TopicBroadcaster};
 #[allow(deprecated)]
 pub use types::AcknowledgmentMode;
 pub use types::{
-    AckPolicy, AckTopics, AdmittanceInstructions, LookupAnswer, LookupOutputEntry, LookupQuestion,
-    LookupResolverConfig, Network, TaggedBEEF, TopicBroadcasterConfig, STEAK,
+    AckPolicy, AckTopics, AdmittanceInstructions, DetailedLookupResult, HostLookupResult,
+    LookupAnswer, LookupOutputEntry, LookupQuestion, LookupResolverConfig, Network, TaggedBEEF,
+    TopicBroadcasterConfig, STEAK,
 };

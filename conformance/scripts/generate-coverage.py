@@ -123,13 +123,6 @@ def generate() -> str:
     if len(files) != matrix["summary"]["total_files"] or matrix_total != summary_total:
         raise ValueError("PARITY_MATRIX summary does not match its file rows")
 
-    evaluation = next(
-        (entry for entry in files if entry["path"] == "sdk/scripts/evaluation.json"),
-        None,
-    )
-    if evaluation is None or evaluation["total_vectors"] != 5116:
-        raise ValueError("sdk/scripts/evaluation.json scope denominator changed")
-
     vendored_total = 0
     asserted_total = 0
     skipped_total = 0
@@ -185,22 +178,6 @@ def generate() -> str:
             "known-divergence assertions. `Skipped` is the complement: governed skips "
             "inside a runner plus every vector with no Rust runner. Repository-local "
             "vectors under `test-vectors/` are outside the upstream total."
-        ),
-        "",
-        (
-            "**Deliberate scope exclusion:** `vectors/sdk/scripts/evaluation.json` "
-            f"contains **{evaluation['total_vectors']:,} vectors** and is not vendored or "
-            "asserted here. Script evaluation is a separate scope decision; its full "
-            "count remains in the denominator and in the table below."
-        ),
-        "",
-        (
-            "**Protocol scope exclusion:** "
-            "`vectors/messaging/brc31/authrite-signature.json` is deliberately not "
-            "vendored or asserted. It is deprecated BRC-31 Authrite and signs with "
-            "`[2, 'authrite message signature']`; this crate implements BRC-103 with "
-            "`[2, 'auth message signature']`. The similarly named handshake/authsocket "
-            "files below contain BRC-103 behavior and are therefore tracked."
         ),
         "",
         "Regenerate from the pinned upstream metadata:",

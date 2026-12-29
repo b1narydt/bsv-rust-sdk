@@ -112,6 +112,193 @@ fn varint_size(val: u64) -> u64 {
     }
 }
 
+/// Live ARC fee policy model that fetches mining fee rates from an ARC
+/// `/v1/policy` endpoint and caches them for a configurable duration.
+///
+/// Mirrors TS `@bsv/sdk` `LivePolicy.ts`. Defaults to GorillaPool's mainnet
+/// ARC endpoint (`https://arc.gorillapool.io/v1/policy`), a 5-minute cache
+/// validity window, and falls back to the last cached rate or `100` sat/kB
+/// if the policy endpoint cannot be reached or returns an invalid payload.
+#[cfg(feature = "network")]
+#[derive(Clone)]
+pub struct LivePolicy {
+    policy_url: String,
+    cache_validity: std::time::Duration,
+    client: reqwest::Client,
+    cached: std::sync::Arc<tokio::sync::RwLock<Option<(u64, std::time::Instant)>>>,
+}
+
+#[cfg(feature = "network")]
+impl LivePolicy {
+    /// Default ARC policy endpoint URL (GorillaPool mainnet).
+    pub const DEFAULT_POLICY_URL: &'static str = "https://arc.gorillapool.io/v1/policy";
+    /// Default cache validity duration (5 minutes).
+    pub const DEFAULT_CACHE_VALIDITY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+    /// Fallback sat/kB rate used when no live or cached rate is available.
+    pub const DEFAULT_FALLBACK_RATE_SAT_PER_KB: u64 = 100;
+
+    /// Create a new `LivePolicy` targeting GorillaPool's mainnet ARC policy endpoint
+    /// with the default 5-minute cache validity.
+    pub fn new() -> Self {
+        Self {
+            policy_url: Self::DEFAULT_POLICY_URL.to_string(),
+            cache_validity: Self::DEFAULT_CACHE_VALIDITY,
+            client: crate::http_client::build_http_client(
+                crate::http_client::DEFAULT_REQUEST_TIMEOUT,
+            ),
+            cached: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+        }
+    }
+
+    /// Create a `LivePolicy` with a custom ARC `/v1/policy` URL and cache validity.
+    ///
+    /// Returns an error if `policy_url` is not a valid `http://` or `https://` URL.
+    pub fn with_url(
+        policy_url: impl Into<String>,
+        cache_validity: std::time::Duration,
+    ) -> Result<Self, TransactionError> {
+        let url_str = policy_url.into();
+        let parsed = reqwest::Url::parse(&url_str)
+            .map_err(|e| TransactionError::InvalidFormat(format!("invalid LivePolicy URL: {e}")))?;
+        if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none()
+        {
+            return Err(TransactionError::InvalidFormat(
+                "policyUrl must be an http(s) URL with a host".to_string(),
+            ));
+        }
+        Ok(Self {
+            policy_url: url_str,
+            cache_validity,
+            client: crate::http_client::build_http_client(
+                crate::http_client::DEFAULT_REQUEST_TIMEOUT,
+            ),
+            cached: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
+        })
+    }
+
+    /// Configure a custom `reqwest::Client` (for example with auth headers or custom TLS).
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// Fetch (or return cached) mining fee rate in satoshis per 1,000 bytes.
+    ///
+    /// Falls back to the last cached rate or [`Self::DEFAULT_FALLBACK_RATE_SAT_PER_KB`]
+    /// if the policy request fails or returns malformed data, matching TS `LivePolicy`.
+    pub async fn fetch_fee_rate(&self) -> u64 {
+        {
+            let guard = self.cached.read().await;
+            if let Some((rate, ts)) = *guard {
+                if ts.elapsed() < self.cache_validity {
+                    return rate;
+                }
+            }
+        }
+
+        if let Ok(rate) = self.fetch_fee_rate_strict().await {
+            let mut guard = self.cached.write().await;
+            *guard = Some((rate, std::time::Instant::now()));
+            return rate;
+        }
+
+        let guard = self.cached.read().await;
+        if let Some((rate, _)) = *guard {
+            return rate;
+        }
+        Self::DEFAULT_FALLBACK_RATE_SAT_PER_KB
+    }
+
+    /// Strict policy fetch returning an error instead of falling back.
+    async fn fetch_fee_rate_strict(&self) -> Result<u64, TransactionError> {
+        const MAX_POLICY_RESPONSE_BYTES: usize = 64 * 1024;
+        const MAX_SATOSHIS: u64 = 2_100_000_000_000_000;
+        const MAX_BYTES: u64 = 1_000_000_000;
+        const MAX_RATE: u64 = 1_000_000_000;
+
+        let resp = self
+            .client
+            .get(&self.policy_url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| {
+                TransactionError::InvalidFormat(format!("fee-policy provider request failed: {e}"))
+            })?;
+
+        if !resp.status().is_success() {
+            return Err(TransactionError::InvalidFormat(format!(
+                "fee-policy provider returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body = crate::http_client::read_bounded_bytes(resp, MAX_POLICY_RESPONSE_BYTES)
+            .await
+            .map_err(TransactionError::InvalidFormat)?;
+        let json: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
+            TransactionError::InvalidFormat(format!("invalid policy response JSON: {e}"))
+        })?;
+
+        let mining_fee = json
+            .get("policy")
+            .and_then(|p| p.get("miningFee"))
+            .ok_or_else(|| {
+                TransactionError::InvalidFormat("missing policy.miningFee in response".to_string())
+            })?;
+
+        let satoshis = mining_fee
+            .get("satoshis")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                TransactionError::InvalidFormat("invalid policy.miningFee.satoshis".to_string())
+            })?;
+        let bytes = mining_fee
+            .get("bytes")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                TransactionError::InvalidFormat("invalid policy.miningFee.bytes".to_string())
+            })?;
+
+        if !(1..=MAX_SATOSHIS).contains(&satoshis) || !(1..=MAX_BYTES).contains(&bytes) {
+            return Err(TransactionError::InvalidFormat(
+                "policy miningFee values out of allowed range".to_string(),
+            ));
+        }
+
+        // Convert satoshis/bytes to ceiling satoshis per 1000 bytes without overflow.
+        let numerator = u128::from(satoshis).saturating_mul(1000);
+        let rate_u128 = numerator.div_ceil(u128::from(bytes));
+        let rate = u64::try_from(rate_u128).map_err(|_| {
+            TransactionError::InvalidFormat("computed fee rate overflow".to_string())
+        })?;
+        if rate == 0 || rate > MAX_RATE {
+            return Err(TransactionError::InvalidFormat(
+                "computed policy fee rate out of range".to_string(),
+            ));
+        }
+        Ok(rate)
+    }
+
+    /// Return a [`SatoshisPerKilobyte`] snapshot populated with the current live rate.
+    pub async fn satoshis_per_kilobyte(&self) -> SatoshisPerKilobyte {
+        SatoshisPerKilobyte::new(self.fetch_fee_rate().await)
+    }
+
+    /// Compute the fee in satoshis for `tx` using the live policy rate.
+    pub async fn compute_fee_async(&self, tx: &Transaction) -> Result<u64, TransactionError> {
+        let model = self.satoshis_per_kilobyte().await;
+        model.compute_fee(tx)
+    }
+}
+
+#[cfg(feature = "network")]
+impl Default for LivePolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

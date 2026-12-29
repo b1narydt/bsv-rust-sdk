@@ -7,7 +7,7 @@
 
 use crate::primitives::big_number::BigNumber;
 use crate::primitives::ecdsa::ecdsa_sign_with_k;
-use crate::primitives::hash::sha256;
+use crate::primitives::hash::hash256;
 use crate::primitives::private_key::PrivateKey;
 use crate::script::error::ScriptError;
 use crate::script::locking_script::LockingScript;
@@ -83,8 +83,10 @@ impl RPuzzle {
 
     /// Create an unlocking script from a sighash preimage.
     ///
-    /// Signs with the known k-value to produce a signature whose R-value
-    /// matches the puzzle's expected value.
+    /// Signs `hash256(preimage)` with the known k-value to produce a signature
+    /// whose R-value matches the puzzle's expected value, and pushes
+    /// `<sig> <compressed_pubkey>` so the locking script's `OP_OVER ... OP_CHECKSIG`
+    /// can both verify the R-value and validate the ECDSA signature.
     pub fn unlock(&self, preimage: &SighashPreimage) -> Result<UnlockingScript, ScriptError> {
         let key = self.private_key.as_ref().ok_or_else(|| {
             ScriptError::InvalidScript("RPuzzle: no private key for unlock".into())
@@ -94,33 +96,40 @@ impl RPuzzle {
             .as_ref()
             .ok_or_else(|| ScriptError::InvalidScript("RPuzzle: no k-value for unlock".into()))?;
 
-        let msg_hash = sha256(preimage.bytes());
+        // Double-SHA256 the preimage to match OP_CHECKSIG verification.
+        let msg_hash = hash256(preimage.bytes());
         let sig = ecdsa_sign_with_k(&msg_hash, key.bn(), k, true)
             .map_err(|e| ScriptError::InvalidSignature(format!("ECDSA sign with k failed: {e}")))?;
 
         let mut sig_bytes = sig.to_der();
         sig_bytes.push(preimage.scope() as u8);
 
-        let chunks = vec![ScriptChunk::new_raw(sig_bytes.len() as u8, Some(sig_bytes))];
+        let pubkey_bytes = key.to_public_key().to_der();
+
+        let chunks = vec![
+            ScriptChunk::new_raw(sig_bytes.len() as u8, Some(sig_bytes)),
+            ScriptChunk::new_raw(pubkey_bytes.len() as u8, Some(pubkey_bytes)),
+        ];
 
         Ok(UnlockingScript::from_script(Script::from_chunks(chunks)))
     }
 
     /// Estimate the byte length of the unlocking script.
     ///
-    /// RPuzzle unlock is just a signature: approximately 74 bytes.
+    /// RPuzzle unlock pushes signature (1 + 73) and compressed public key (1 + 33) = 108 bytes.
     pub fn estimate_unlock_length(&self) -> usize {
-        74
+        108
     }
 
-    /// Build the R-value extraction opcodes from a DER signature on the stack.
+    /// Build the R-value extraction opcodes from a DER signature beneath the pubkey on the stack.
     ///
+    /// Stack entering locking script: `<sig> <pubkey>`
     /// DER sig format: 0x30 <total_len> 0x02 <r_len> <r_bytes> 0x02 <s_len> <s_bytes>
-    /// The extraction opcodes split the signature to isolate the R bytes:
-    ///   OP_DUP OP_3 OP_SPLIT OP_NIP OP_1 OP_SPLIT OP_SWAP OP_SPLIT OP_DROP
+    /// The extraction opcodes copy `<sig>` over `<pubkey>` and split to isolate the R bytes:
+    ///   OP_OVER OP_3 OP_SPLIT OP_NIP OP_1 OP_SPLIT OP_SWAP OP_SPLIT OP_DROP
     fn r_extraction_chunks() -> Vec<ScriptChunk> {
         vec![
-            ScriptChunk::new_opcode(Op::OpDup),   // dup the sig
+            ScriptChunk::new_opcode(Op::OpOver),  // copy sig over pubkey
             ScriptChunk::new_opcode(Op::Op3),     // push 3
             ScriptChunk::new_opcode(Op::OpSplit), // split at byte 3 -> [first3] [rest]
             ScriptChunk::new_opcode(Op::OpNip),   // remove first3 -> [rest] (r_len|r|02|s...)
@@ -149,7 +158,7 @@ impl ScriptTemplateLock for RPuzzle {
     /// Create an RPuzzle locking script.
     ///
     /// Structure:
-    ///   OP_DUP OP_3 OP_SPLIT OP_NIP OP_1 OP_SPLIT OP_SWAP OP_SPLIT OP_DROP
+    ///   OP_OVER OP_3 OP_SPLIT OP_NIP OP_1 OP_SPLIT OP_SWAP OP_SPLIT OP_DROP
     ///   `[OP_hash]`  (only if not Raw)
     ///   <expected_value> OP_EQUALVERIFY OP_CHECKSIG
     fn lock(&self) -> Result<LockingScript, ScriptError> {
@@ -225,7 +234,7 @@ mod tests {
         assert_eq!(chunks.len(), 12, "Raw RPuzzle should have 12 chunks");
 
         // Verify extraction opcodes
-        assert_eq!(chunks[0].op, Op::OpDup);
+        assert_eq!(chunks[0].op, Op::OpOver);
         assert_eq!(chunks[1].op, Op::Op3);
         assert_eq!(chunks[2].op, Op::OpSplit);
         assert_eq!(chunks[3].op, Op::OpNip);
@@ -292,7 +301,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // RPuzzle: sign with known k produces valid signature
+    // RPuzzle: sign with known k produces valid signature + pubkey
     // -----------------------------------------------------------------------
 
     #[test]
@@ -306,15 +315,18 @@ mod tests {
         let r_bytes = r_point.get_x().to_array(Endian::Big, Some(32));
 
         // Use raw R-value as the puzzle value
-        let rp = RPuzzle::from_k(RPuzzleType::Raw, r_bytes, k, key);
+        let rp = RPuzzle::from_k(RPuzzleType::Raw, r_bytes, k, key.clone());
 
         let unlock_script = rp
             .unlock(&preimage_under(SIGHASH_ALL | SIGHASH_FORKID))
             .unwrap();
-        assert_eq!(unlock_script.chunks().len(), 1);
+        assert_eq!(unlock_script.chunks().len(), 2);
 
         let sig_data = unlock_script.chunks()[0].data.as_ref().unwrap();
         assert!(sig_data.len() >= 70 && sig_data.len() <= 74);
+
+        let pubkey_data = unlock_script.chunks()[1].data.as_ref().unwrap();
+        assert_eq!(pubkey_data, &key.to_public_key().to_der());
     }
 
     // -----------------------------------------------------------------------
@@ -345,11 +357,11 @@ mod tests {
             "embedded value should match R-value"
         );
 
-        // Unlock should produce a valid signature
+        // Unlock should produce a valid signature + pubkey
         let unlock_script = rp
             .unlock(&preimage_under(SIGHASH_ALL | SIGHASH_FORKID))
             .unwrap();
-        assert_eq!(unlock_script.chunks().len(), 1);
+        assert_eq!(unlock_script.chunks().len(), 2);
 
         // Extract R from the produced signature's DER encoding
         let sig_with_sighash = unlock_script.chunks()[0].data.as_ref().unwrap();
@@ -412,7 +424,85 @@ mod tests {
         let unlock_script = rp
             .unlock(&preimage_under(SIGHASH_ALL | SIGHASH_FORKID))
             .unwrap();
-        assert_eq!(unlock_script.chunks().len(), 1);
+        assert_eq!(unlock_script.chunks().len(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // RPuzzle: end-to-end Spend::validate() verification
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_rpuzzle_spend_validate_end_to_end() {
+        use crate::script::spend::{Spend, SpendParams};
+        use crate::transaction::transaction::Transaction;
+        use crate::transaction::transaction_input::TransactionInput;
+        use crate::transaction::transaction_output::TransactionOutput;
+
+        let key = PrivateKey::from_hex("ff").unwrap();
+        let k = BigNumber::from_number(12345);
+        let r_point = BasePoint::instance().mul(&k);
+        let mut r_der_bytes = r_point.get_x().to_array(Endian::Big, Some(32));
+        // Trim leading zeros and prepend 0x00 if high bit set (matching DER integer encoding)
+        while r_der_bytes.len() > 1 && r_der_bytes[0] == 0 {
+            r_der_bytes.remove(0);
+        }
+        if r_der_bytes[0] & 0x80 != 0 {
+            r_der_bytes.insert(0, 0x00);
+        }
+
+        let r_hash = sha256(&r_der_bytes);
+        let rp = RPuzzle::from_k(RPuzzleType::SHA256, r_hash.to_vec(), k, key);
+        let locking_script = rp.lock().unwrap();
+
+        let mut source_tx = Transaction::new();
+        source_tx
+            .add_output(TransactionOutput {
+                satoshis: Some(10_000),
+                locking_script: locking_script.clone(),
+                change: false,
+            })
+            .unwrap();
+
+        let mut spend_tx = Transaction::new();
+        let source_txid = source_tx.id().unwrap();
+        let input = TransactionInput {
+            source_txid: Some(source_txid.clone()),
+            source_output_index: 0,
+            source_transaction: Some(Box::new(source_tx)),
+            ..Default::default()
+        };
+        spend_tx.add_input(input).unwrap();
+        spend_tx
+            .add_output(TransactionOutput {
+                satoshis: Some(9_000),
+                locking_script: locking_script.clone(),
+                change: false,
+            })
+            .unwrap();
+
+        let preimage = spend_tx
+            .sighash_preimage(0, SIGHASH_ALL | SIGHASH_FORKID, 10_000, &locking_script)
+            .unwrap();
+        let unlocking_script = rp.unlock(&preimage).unwrap();
+
+        let mut spend = Spend::new(SpendParams {
+            locking_script,
+            unlocking_script,
+            source_txid,
+            source_output_index: 0,
+            source_satoshis: 10_000,
+            transaction_version: spend_tx.version,
+            transaction_lock_time: spend_tx.lock_time,
+            transaction_sequence: 0xffffffff,
+            other_inputs: vec![],
+            other_outputs: spend_tx.outputs.clone(),
+            input_index: 0,
+        });
+
+        assert!(
+            spend.validate().unwrap(),
+            "RPuzzle lock + unlock must pass full Spend::validate()"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -453,7 +543,7 @@ mod tests {
     #[test]
     fn test_rpuzzle_estimate_length() {
         let rp = RPuzzle::from_value(RPuzzleType::Raw, vec![0xaa; 32]);
-        assert_eq!(rp.estimate_unlock_length(), 74);
+        assert_eq!(rp.estimate_unlock_length(), 108);
     }
 
     /// R-Puzzle still signs through the async trait, including as a trait object.
@@ -468,7 +558,7 @@ mod tests {
         let rp = RPuzzle::from_k(RPuzzleType::Raw, r_bytes, k, key);
 
         let as_dyn: &dyn ScriptTemplateUnlock = &rp;
-        assert_eq!(as_dyn.estimate_length().unwrap(), 74);
+        assert_eq!(as_dyn.estimate_length().unwrap(), 108);
         // Byte-identical to the inherent `unlock`, reached through the trait object.
         let preimage = preimage_under(SIGHASH_ALL | SIGHASH_FORKID);
         assert_eq!(

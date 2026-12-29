@@ -2,9 +2,13 @@
 
 mod conformance_harness;
 
+use std::collections::HashMap;
 use std::io::Cursor;
 
+use async_trait::async_trait;
 use bsv::primitives::hash::hash256;
+use bsv::transaction::chain_tracker::ChainTracker;
+use bsv::transaction::error::TransactionError;
 use bsv::transaction::{
     Beef, FeeModel, MerklePath, MerklePathLeaf, SatoshisPerKilobyte, Transaction, TransactionInput,
     TransactionOutput,
@@ -14,11 +18,17 @@ use conformance_harness::{
     KnownDivergence, Vector,
 };
 
+const ATOMIC_BEEF: &str = include_str!("../conformance/vectors/sdk/transactions/atomic-beef.json");
 const MERKLE_PATH: &str = include_str!("../conformance/vectors/sdk/transactions/merkle-path.json");
 const SERIALIZATION: &str =
     include_str!("../conformance/vectors/sdk/transactions/serialization.json");
 
 const CORPORA: &[Corpus<'_>] = &[
+    Corpus {
+        category: "atomic-beef",
+        json: ATOMIC_BEEF,
+        expected_count: 8,
+    },
     Corpus {
         category: "merkle-path",
         json: MERKLE_PATH,
@@ -489,8 +499,107 @@ fn dispatch_serialization(vector: &Vector) -> Result<(), String> {
     Ok(())
 }
 
+struct HeaderMapChainTracker {
+    headers: HashMap<u32, String>,
+}
+
+#[async_trait]
+impl ChainTracker for HeaderMapChainTracker {
+    async fn is_valid_root_for_height(
+        &self,
+        root: &str,
+        height: u32,
+    ) -> Result<bool, TransactionError> {
+        Ok(self.headers.get(&height).is_some_and(|want| want == root))
+    }
+
+    async fn current_height(&self) -> Result<u32, TransactionError> {
+        Ok(self.headers.keys().copied().max().unwrap_or(0))
+    }
+}
+
+fn dispatch_atomic_beef(vector: &Vector) -> Result<(), String> {
+    // Mirrors sdk.ts:592-627.
+    let beef_bytes = bytes(string(&vector.input, "beef_hex"))?;
+    let want_subject = string(&vector.expected, "subject_txid");
+    let parsed = Beef::from_binary(&mut Cursor::new(&beef_bytes))
+        .map_err(|error| format!("Beef::from_binary failed: {error}"))?;
+    ensure(parsed.atomic_txid.as_deref() == Some(want_subject), || {
+        format!(
+            "expected atomic_txid {want_subject}, got {:?}",
+            parsed.atomic_txid
+        )
+    })?;
+
+    let tx_res = Transaction::from_atomic_beef(&beef_bytes);
+    if !bool_value(&vector.expected, "valid") {
+        let err = match tx_res {
+            Ok(_) => {
+                return Err(format!(
+                    "expected Transaction::from_atomic_beef to reject with {}",
+                    string(&vector.expected, "error")
+                ))
+            }
+            Err(e) => e.to_string(),
+        };
+        let want_error = string(&vector.expected, "error");
+        let matched = match want_error {
+            "subject-missing" => {
+                err.contains("does not contain transaction for atomic txid")
+                    || err.contains("not found in BEEF data")
+                    || err.contains("must contain the subject txid")
+            }
+            "unrelated-transaction" => err.contains("unrelated transaction data"),
+            other => return Err(format!("atomic-beef: unknown error code '{other}'")),
+        };
+        ensure(matched, || {
+            format!("expected error matching {want_error}, got: {err}")
+        })?;
+        // Also assert Beef::is_atomic(None) rejects invalid Atomic BEEFs.
+        ensure(!parsed.is_atomic(None), || {
+            format!("expected Beef::is_atomic(None) == false for {want_error}")
+        })?;
+        return Ok(());
+    }
+
+    let tx = tx_res.map_err(|error| format!("Transaction::from_atomic_beef failed: {error}"))?;
+    let got_txid = tx.id().map_err(|error| error.to_string())?;
+    ensure(got_txid == want_subject, || {
+        format!("expected subject txid {want_subject}, got {got_txid}")
+    })?;
+
+    // Every BUMP must resolve to the merkle root the vector carries for its height.
+    let headers_obj = vector
+        .input
+        .get("headers")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("atomic-beef vector missing input.headers")?;
+    let mut headers = HashMap::new();
+    for (height_str, root_val) in headers_obj {
+        let height: u32 = height_str
+            .parse()
+            .map_err(|e| format!("invalid header height {height_str}: {e}"))?;
+        let root = root_val
+            .as_str()
+            .ok_or("header root is not a string")?
+            .to_string();
+        headers.insert(height, root);
+    }
+    let tracker = HeaderMapChainTracker { headers };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let verified = rt
+        .block_on(parsed.verify(&tracker, false))
+        .map_err(|error| format!("Beef::verify failed: {error}"))?;
+    ensure(verified, || {
+        "expected Beef::verify(chainTracker, false) == true".to_string()
+    })
+}
+
 fn dispatch(category: &str, vector: &Vector) -> Result<(), String> {
     match category {
+        "atomic-beef" => dispatch_atomic_beef(vector),
         "merkle-path" => dispatch_merkle_path(vector),
         "serialization" => dispatch_serialization(vector),
         _ => Err(format!("unknown transaction category {category}")),

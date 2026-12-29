@@ -60,16 +60,20 @@ pub(crate) const MAX_BODY_PREVIEW_CHARS: usize = 4096;
 ///
 /// Callers are responsible for branching on the returned status (2xx vs
 /// otherwise) and for validating the parsed payload (e.g. non-empty txid).
+const MAX_BROADCAST_RESPONSE_BYTES: usize = 1024 * 1024;
+
 pub(super) async fn parse_broadcast_body(
     response: reqwest::Response,
 ) -> Result<(u32, serde_json::Value), BroadcastFailure> {
     let status = response.status().as_u16() as u32;
-    let bytes = response.bytes().await.map_err(|e| BroadcastFailure {
-        status,
-        code: "READ_ERROR".to_string(),
-        description: format!("failed to read response body: {e}"),
-        ..Default::default()
-    })?;
+    let bytes = crate::http_client::read_bounded_bytes(response, MAX_BROADCAST_RESPONSE_BYTES)
+        .await
+        .map_err(|e| BroadcastFailure {
+            status,
+            code: "READ_ERROR".to_string(),
+            description: format!("failed to read response body: {e}"),
+            ..Default::default()
+        })?;
 
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(v) => Ok((status, v)),

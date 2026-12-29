@@ -83,6 +83,7 @@ impl BSM {
     ///
     /// The signature must be in 65-byte compact BSM format.
     /// Verifies the signature against the provided public key.
+    #[must_use = "verification result must be checked"]
     pub fn verify(
         message: &[u8],
         sig_bytes: &[u8],

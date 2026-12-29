@@ -8,9 +8,27 @@ use crate::primitives::public_key::PublicKey;
 use crate::primitives::random::random_bytes;
 use crate::primitives::signature::Signature;
 use crate::services::ServicesError;
+use crate::wallet::interfaces::{
+    CreateSignatureArgs, GetPublicKeyArgs, VerifySignatureArgs, WalletInterface,
+};
+use crate::wallet::types::{Counterparty, CounterpartyType, Protocol};
 
 /// BRC-77 signed message version bytes.
 const SIGNED_MESSAGE_VERSION: [u8; 4] = [0x42, 0x42, 0x33, 0x01];
+
+/// Maximum plaintext message size accepted by BRC-77 signing/verification (16 MiB).
+pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Minimum BRC-77 signed message envelope size: 4 (ver) + 33 (sender) + 1 (anyone) + 32 (keyID) + 8 (min DER sig).
+const MIN_SIGNED_MESSAGE_BYTES: usize = 4 + 33 + 1 + 32 + 8;
+/// Maximum BRC-77 signed message envelope size: 4 (ver) + 33 (sender) + 33 (verifier) + 32 (keyID) + 80 (max DER sig).
+const MAX_SIGNED_MESSAGE_BYTES: usize = 4 + 33 + 33 + 32 + 80;
+
+fn message_signing_protocol() -> Protocol {
+    Protocol {
+        security_level: 2,
+        protocol: "message signing".to_string(),
+    }
+}
 
 /// Sign a message using the BRC-77 message signing protocol.
 ///
@@ -26,6 +44,11 @@ pub fn sign(
     signer: &PrivateKey,
     verifier: Option<&PublicKey>,
 ) -> Result<Vec<u8>, ServicesError> {
+    if message.len() > MAX_MESSAGE_BYTES {
+        return Err(ServicesError::Messages(format!(
+            "message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+        )));
+    }
     let recipient_anyone = verifier.is_none();
     let verifier_key = match verifier {
         Some(v) => v.clone(),
@@ -67,6 +90,99 @@ pub fn sign(
     Ok(result)
 }
 
+/// Sign a message using the BRC-77 protocol through a [`WalletInterface`] (TS `#1534`).
+///
+/// The wallet's identity key is used as the signer, and the signature is created
+/// under protocol `[2, "message signing"]` with a random 32-byte base64-encoded
+/// `keyID`. Anyone-verifiable signatures (`verifier == None`) are self-verified
+/// against the wallet's identity key before returning.
+pub async fn sign_with_wallet(
+    message: &[u8],
+    wallet: &dyn WalletInterface,
+    verifier: Option<&PublicKey>,
+    originator: Option<&str>,
+) -> Result<Vec<u8>, ServicesError> {
+    if message.len() > MAX_MESSAGE_BYTES {
+        return Err(ServicesError::Messages(format!(
+            "message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+        )));
+    }
+    let key_id = random_bytes(32);
+    let key_id_base64 = to_base64(&key_id);
+
+    // Request identity key first, then signature (matches TS prompt ordering).
+    let id_res = wallet
+        .get_public_key(
+            GetPublicKeyArgs {
+                identity_key: true,
+                protocol_id: None,
+                key_id: None,
+                counterparty: None,
+                privileged: false,
+                privileged_reason: None,
+                for_self: None,
+                seek_permission: None,
+            },
+            originator,
+        )
+        .await
+        .map_err(|e| ServicesError::Messages(format!("wallet get_public_key failed: {e}")))?;
+    let signer_key = id_res.public_key;
+
+    let counterparty = match verifier {
+        Some(v) => Counterparty {
+            counterparty_type: CounterpartyType::Other,
+            public_key: Some(v.clone()),
+        },
+        None => Counterparty {
+            counterparty_type: CounterpartyType::Anyone,
+            public_key: None,
+        },
+    };
+
+    let sig_res = wallet
+        .create_signature(
+            CreateSignatureArgs {
+                data: Some(message.to_vec()),
+                hash_to_directly_sign: None,
+                protocol_id: message_signing_protocol(),
+                key_id: key_id_base64,
+                counterparty,
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            originator,
+        )
+        .await
+        .map_err(|e| ServicesError::Messages(format!("wallet create_signature failed: {e}")))?;
+
+    let sender_der = signer_key.to_der();
+    let mut signed = Vec::with_capacity(
+        4 + 33 + if verifier.is_none() { 1 } else { 33 } + 32 + sig_res.signature.len(),
+    );
+    signed.extend_from_slice(&SIGNED_MESSAGE_VERSION);
+    signed.extend_from_slice(&sender_der);
+    match verifier {
+        None => signed.push(0x00),
+        Some(v) => signed.extend_from_slice(&v.to_der()),
+    }
+    signed.extend_from_slice(&key_id);
+    signed.extend_from_slice(&sig_res.signature);
+
+    // Self-verify anyone-verifiable signatures against the reported identity key.
+    if verifier.is_none() {
+        verify_with_expected_signer(&signed, message, None, Some(&signer_key)).map_err(|e| {
+            ServicesError::Messages(format!(
+                "wallet signature did not verify against its identity key {}: {e}",
+                signer_key.to_der_hex()
+            ))
+        })?;
+    }
+
+    Ok(signed)
+}
+
 /// Verify a BRC-77 signed message.
 ///
 /// If the message was signed for a specific verifier, `recipient` must be
@@ -79,13 +195,32 @@ pub fn verify(
     message: &[u8],
     recipient: Option<&PrivateKey>,
 ) -> Result<PublicKey, ServicesError> {
+    verify_with_expected_signer(signed_message, message, recipient, None)
+}
+
+/// Verify a BRC-77 signed message with an optional `expected_signer` constraint (TS `#1534`).
+///
+/// When `expected_signer` is `Some(pk)`, the signer public key embedded in the
+/// envelope is checked **first** (before recipient checks), and any mismatch is
+/// immediately rejected.
+pub fn verify_with_expected_signer(
+    signed_message: &[u8],
+    message: &[u8],
+    recipient: Option<&PrivateKey>,
+    expected_signer: Option<&PublicKey>,
+) -> Result<PublicKey, ServicesError> {
+    if message.len() > MAX_MESSAGE_BYTES {
+        return Err(ServicesError::Messages(format!(
+            "message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+        )));
+    }
     if signed_message.len() < 4 {
         return Err(ServicesError::Messages(
             "signed message too short".to_string(),
         ));
     }
 
-    // Parse version.
+    // Parse version first so version mismatch errors remain clear even on short inputs.
     let version = &signed_message[0..4];
     if version != SIGNED_MESSAGE_VERSION {
         return Err(ServicesError::Messages(format!(
@@ -96,18 +231,33 @@ pub fn verify(
         )));
     }
 
+    if signed_message.len() < MIN_SIGNED_MESSAGE_BYTES
+        || signed_message.len() > MAX_SIGNED_MESSAGE_BYTES
+    {
+        return Err(ServicesError::Messages(format!(
+            "signed message length {} outside valid BRC-77 bounds [{MIN_SIGNED_MESSAGE_BYTES}, {MAX_SIGNED_MESSAGE_BYTES}]",
+            signed_message.len()
+        )));
+    }
+
     let mut pos = 4;
 
     // Parse sender public key (33 bytes).
-    if pos + 33 > signed_message.len() {
-        return Err(ServicesError::Messages(
-            "truncated sender pubkey".to_string(),
-        ));
-    }
     let sender_bytes = &signed_message[pos..pos + 33];
     let sender = PublicKey::from_der_bytes(sender_bytes)
         .map_err(|e| ServicesError::Messages(format!("invalid sender pubkey: {e}")))?;
     pos += 33;
+
+    // Check expected signer BEFORE recipient checks (matches TS SignedMessage.ts:177).
+    if let Some(expected) = expected_signer {
+        if sender.to_der() != expected.to_der() {
+            return Err(ServicesError::Messages(format!(
+                "expected signer {}, got {}",
+                expected.to_der_hex(),
+                sender.to_der_hex()
+            )));
+        }
+    }
 
     // Parse verifier indicator.
     if pos >= signed_message.len() {
@@ -176,9 +326,6 @@ pub fn verify(
         .map_err(|e| ServicesError::Messages(format!("invalid DER signature: {e}")))?;
 
     // Recompute the verification key.
-    // In the TS SDK verify: signingKey = signer.deriveChild(recipient, invoiceNumber)
-    // signer is PublicKey (sender), recipient is PrivateKey
-    // PublicKey.deriveChild(PrivateKey, invoice) -> returns PublicKey
     let key_id_base64 = to_base64(key_id);
     let invoice_number = format!("2-message signing-{key_id_base64}");
 
@@ -191,6 +338,151 @@ pub fn verify(
         .verify(message, &signature)
         .map_err(|e| ServicesError::Messages(format!("invalid verification key: {e}")))?;
     if verified {
+        Ok(sender)
+    } else {
+        Err(ServicesError::Messages(
+            "signature verification failed".to_string(),
+        ))
+    }
+}
+
+/// Verify a BRC-77 signed message using a [`WalletInterface`] (supports both
+/// anyone-verifiable and designated-verifier messages without exposing raw
+/// private keys, plus optional `expected_signer` enforcement).
+pub async fn verify_with_wallet(
+    signed_message: &[u8],
+    message: &[u8],
+    wallet: Option<&dyn WalletInterface>,
+    expected_signer: Option<&PublicKey>,
+    originator: Option<&str>,
+) -> Result<PublicKey, ServicesError> {
+    if message.len() > MAX_MESSAGE_BYTES {
+        return Err(ServicesError::Messages(format!(
+            "message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"
+        )));
+    }
+    if signed_message.len() < 4 {
+        return Err(ServicesError::Messages(
+            "signed message too short".to_string(),
+        ));
+    }
+    let version = &signed_message[0..4];
+    if version != SIGNED_MESSAGE_VERSION {
+        return Err(ServicesError::Messages(format!(
+            "Message version mismatch: expected {:02x}{:02x}{:02x}{:02x}, received {:02x}{:02x}{:02x}{:02x}",
+            SIGNED_MESSAGE_VERSION[0], SIGNED_MESSAGE_VERSION[1],
+            SIGNED_MESSAGE_VERSION[2], SIGNED_MESSAGE_VERSION[3],
+            version[0], version[1], version[2], version[3]
+        )));
+    }
+    if signed_message.len() < MIN_SIGNED_MESSAGE_BYTES
+        || signed_message.len() > MAX_SIGNED_MESSAGE_BYTES
+    {
+        return Err(ServicesError::Messages(format!(
+            "signed message length {} outside valid BRC-77 bounds",
+            signed_message.len()
+        )));
+    }
+
+    let mut pos = 4;
+    let sender = PublicKey::from_der_bytes(&signed_message[pos..pos + 33])
+        .map_err(|e| ServicesError::Messages(format!("invalid sender pubkey: {e}")))?;
+    pos += 33;
+
+    if let Some(expected) = expected_signer {
+        if sender.to_der() != expected.to_der() {
+            return Err(ServicesError::Messages(format!(
+                "expected signer {}, got {}",
+                expected.to_der_hex(),
+                sender.to_der_hex()
+            )));
+        }
+    }
+
+    let verifier_first = signed_message[pos];
+    pos += 1;
+
+    if verifier_first == 0x00 {
+        return verify_with_expected_signer(signed_message, message, None, expected_signer);
+    }
+
+    if pos + 32 > signed_message.len() {
+        return Err(ServicesError::Messages(
+            "truncated verifier pubkey".to_string(),
+        ));
+    }
+    let mut verifier_bytes = vec![verifier_first];
+    verifier_bytes.extend_from_slice(&signed_message[pos..pos + 32]);
+    pos += 32;
+
+    let verifier_pubkey = PublicKey::from_der_bytes(&verifier_bytes)
+        .map_err(|e| ServicesError::Messages(format!("invalid verifier pubkey: {e}")))?;
+
+    let w = wallet.ok_or_else(|| {
+        ServicesError::Messages(format!(
+            "This signature requires a specific wallet to verify. Associated public key: {}",
+            hex_encode(&verifier_pubkey.to_der())
+        ))
+    })?;
+
+    let my_id = w
+        .get_public_key(
+            GetPublicKeyArgs {
+                identity_key: true,
+                protocol_id: None,
+                key_id: None,
+                counterparty: None,
+                privileged: false,
+                privileged_reason: None,
+                for_self: None,
+                seek_permission: None,
+            },
+            originator,
+        )
+        .await
+        .map_err(|e| ServicesError::Messages(format!("wallet get_public_key failed: {e}")))?;
+    if my_id.public_key.to_der() != verifier_pubkey.to_der() {
+        return Err(ServicesError::Messages(format!(
+            "Recipient public key mismatch: expected {}, got {}",
+            hex_encode(&verifier_pubkey.to_der()),
+            hex_encode(&my_id.public_key.to_der()),
+        )));
+    }
+
+    if pos + 32 > signed_message.len() {
+        return Err(ServicesError::Messages("truncated keyID".to_string()));
+    }
+    let key_id = &signed_message[pos..pos + 32];
+    pos += 32;
+
+    if pos >= signed_message.len() {
+        return Err(ServicesError::Messages("truncated signature".to_string()));
+    }
+    let sig_der = &signed_message[pos..];
+
+    let verify_res = w
+        .verify_signature(
+            VerifySignatureArgs {
+                data: Some(message.to_vec()),
+                hash_to_directly_verify: None,
+                signature: sig_der.to_vec(),
+                protocol_id: message_signing_protocol(),
+                key_id: to_base64(key_id),
+                counterparty: Counterparty {
+                    counterparty_type: CounterpartyType::Other,
+                    public_key: Some(sender.clone()),
+                },
+                for_self: Some(false),
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            originator,
+        )
+        .await
+        .map_err(|e| ServicesError::Messages(format!("wallet verify_signature failed: {e}")))?;
+
+    if verify_res.valid {
         Ok(sender)
     } else {
         Err(ServicesError::Messages(
@@ -227,7 +519,7 @@ fn to_base64(data: &[u8]) -> String {
 
 /// Hex-encode bytes.
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::primitives::utils::to_hex(bytes)
 }
 
 #[cfg(test)]

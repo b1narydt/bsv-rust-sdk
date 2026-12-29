@@ -5,6 +5,7 @@ VECTOR-FORMAT.md
 schema/vector.schema.json
 vectors/auth/brc31-handshake.json
 vectors/messaging/authsocket.json
+vectors/messaging/brc31/authrite-signature.json
 vectors/regressions/beef-isvalid-hydration.json
 vectors/regressions/beef-v2-txid-panic.json
 vectors/regressions/bip276-hex-decode.json
@@ -29,5 +30,7 @@ vectors/sdk/crypto/signature.json
 vectors/sdk/keys/key-derivation.json
 vectors/sdk/keys/private-key.json
 vectors/sdk/keys/public-key.json
+vectors/sdk/scripts/evaluation.json
+vectors/sdk/transactions/atomic-beef.json
 vectors/sdk/transactions/merkle-path.json
 vectors/sdk/transactions/serialization.json

@@ -39,6 +39,10 @@ use super::util::{classify_reqwest_err, parse_broadcast_body, MAX_BODY_PREVIEW_C
 use crate::transaction::broadcaster::{BroadcastFailure, BroadcastResponse, Broadcaster};
 use crate::transaction::Transaction;
 
+fn build_http_client() -> Client {
+    crate::http_client::build_http_client(crate::http_client::DEFAULT_REQUEST_TIMEOUT)
+}
+
 /// Configuration for the ARC broadcaster. Mirrors canonical TS `ArcConfig`.
 #[derive(Default, Clone)]
 pub struct ArcConfig {
@@ -60,6 +64,7 @@ pub struct ARC {
     url: String,
     config: ArcConfig,
     deployment_id: String,
+    use_json: bool,
     client: Client,
 }
 
@@ -74,8 +79,22 @@ impl ARC {
             url: url.trim_end_matches('/').to_string(),
             config,
             deployment_id,
-            client: Client::new(),
+            use_json: false,
+            client: build_http_client(),
         }
+    }
+
+    /// Enable canonical TS `ARC.ts` JSON wire format: `Content-Type: application/json`
+    /// with body `{"rawTx": "<ef-hex-or-raw-hex>"}`.
+    pub fn with_json(mut self) -> Self {
+        self.use_json = true;
+        self
+    }
+
+    /// Configure a custom `reqwest::Client`.
+    pub fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
     }
 }
 
@@ -93,30 +112,43 @@ fn default_deployment_id() -> String {
     if getrandom::getrandom(&mut bytes).is_err() {
         return "rust-sdk-no-entropy".to_string();
     }
-    let hex = bytes.iter().fold(String::with_capacity(32), |mut acc, b| {
-        use std::fmt::Write;
-        let _ = write!(acc, "{:02x}", b);
-        acc
-    });
+    let hex = crate::primitives::utils::to_hex(&bytes);
     format!("rust-sdk-{}", hex)
 }
 
 #[async_trait]
 impl Broadcaster for ARC {
     async fn broadcast(&self, tx: &Transaction) -> Result<BroadcastResponse, BroadcastFailure> {
-        let ef_bytes = tx.to_bytes_ef().map_err(|e| BroadcastFailure {
-            status: 0,
-            code: "SERIALIZE_ERROR".to_string(),
-            description: format!("failed to serialize transaction to EF: {}", e),
-            ..Default::default()
-        })?;
-
-        let mut request = self
-            .client
-            .post(format!("{}/v1/tx", self.url))
-            .header("Content-Type", "application/octet-stream")
-            .header("XDeployment-ID", &self.deployment_id)
-            .body(ef_bytes);
+        let mut request = if self.use_json {
+            let raw_tx = tx
+                .to_hex_ef()
+                .or_else(|_| tx.to_hex())
+                .map_err(|e| BroadcastFailure {
+                    status: 0,
+                    code: "SERIALIZE_ERROR".to_string(),
+                    description: format!("failed to serialize transaction: {}", e),
+                    ..Default::default()
+                })?;
+            self.client
+                .post(format!("{}/v1/tx", self.url))
+                .header("XDeployment-ID", &self.deployment_id)
+                .json(&serde_json::json!({ "rawTx": raw_tx }))
+        } else {
+            let body_bytes =
+                tx.to_bytes_ef()
+                    .or_else(|_| tx.to_bytes())
+                    .map_err(|e| BroadcastFailure {
+                        status: 0,
+                        code: "SERIALIZE_ERROR".to_string(),
+                        description: format!("failed to serialize transaction: {}", e),
+                        ..Default::default()
+                    })?;
+            self.client
+                .post(format!("{}/v1/tx", self.url))
+                .header("Content-Type", "application/octet-stream")
+                .header("XDeployment-ID", &self.deployment_id)
+                .body(body_bytes)
+        };
 
         if let Some(ref key) = self.config.api_key {
             request = request.header("Authorization", format!("Bearer {}", key));

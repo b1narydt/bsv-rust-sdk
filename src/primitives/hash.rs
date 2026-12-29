@@ -574,6 +574,11 @@ fn sha512_wrapper(data: &[u8]) -> [u8; 64] {
     sha512(data)
 }
 
+/// Compute HMAC-SHA1 (RFC 2104, 64-byte block size, 20-byte digest).
+pub fn sha1_hmac(key: &[u8], data: &[u8]) -> [u8; 20] {
+    hmac::<64, 20>(key, data, sha1)
+}
+
 /// Compute HMAC-SHA256.
 pub fn sha256_hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     hmac::<64, 32>(key, data, sha256_wrapper)

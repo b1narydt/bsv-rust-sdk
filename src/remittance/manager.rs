@@ -5,11 +5,12 @@
 //! require the serde + tokio async runtime.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, Semaphore};
 
 use crate::remittance::comms_layer::CommsLayer;
 use crate::remittance::error::RemittanceError;
@@ -353,8 +354,39 @@ pub struct RemittanceManagerConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Inner state
+// Inner state & retention bounds
 // ---------------------------------------------------------------------------
+
+/// Maximum number of remittance threads retained in memory before the oldest
+/// terminal (or least-recently-updated) threads are evicted (H-3).
+const MAX_REMITTANCE_THREADS: usize = 4096;
+
+/// Maximum per-thread state_log / protocol_log entries retained in memory (H-3).
+const MAX_THREAD_LOG_ENTRIES: usize = 512;
+
+/// Generate a 32-hex-char random identifier using OS CSPRNG via
+/// [`crate::primitives::random::try_random_bytes`], falling back without
+/// panicking if entropy is temporarily unavailable (H-6).
+fn random_id_hex() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    match crate::primitives::random::try_random_bytes(16) {
+        Ok(bytes) => crate::primitives::utils::to_hex(&bytes),
+        Err(_) => {
+            let now_nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let seq = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut seed = [0u8; 24];
+            seed[..16].copy_from_slice(&now_nanos.to_le_bytes());
+            seed[16..].copy_from_slice(&seq.to_le_bytes());
+            let digest = crate::primitives::hash::sha256(&seed);
+            crate::primitives::utils::to_hex(&digest[..16])
+        }
+    }
+}
 
 type EventListener = (usize, Arc<dyn Fn(RemittanceEvent) + Send + Sync>);
 
@@ -370,33 +402,83 @@ struct ManagerInner {
     next_listener_id: usize,
 }
 
+/// Maximum number of concurrent live inbound message handler tasks spawned by
+/// `start_listening` (F-02).
+const MAX_CONCURRENT_LIVE_MESSAGES: usize = 64;
+
+/// Shared backing state for [`RemittanceManager`].
+///
+/// Storing all manager state behind a single `Arc<RemittanceShared>` lets
+/// `start_listening` pass a `Weak<RemittanceShared>` to the transport callback,
+/// breaking the `RemittanceManager -> CommsLayer -> callback -> RemittanceManager`
+/// strong reference cycle (F-02).
+struct RemittanceShared {
+    inner: Mutex<ManagerInner>,
+    config: Arc<RemittanceManagerConfig>,
+    wallet: Arc<dyn WalletInterface>,
+    comms: Arc<dyn CommsLayer>,
+    identity: Option<Arc<dyn IdentityLayer>>,
+    /// Module registry keyed by module ID. Immutable after construction.
+    modules: HashMap<String, Box<dyn ErasedRemittanceModule>>,
+    /// Per-thread notify handles for `wait_for_*` callers.
+    /// Uses `std::sync::Mutex` (never held across `.await`) so RAII drop guards
+    /// can clean up entries synchronously on timeout or cancellation.
+    notifiers: StdMutex<HashMap<ThreadId, Arc<Notify>>>,
+    options: RemittanceManagerRuntimeOptions,
+    /// Gates live inbound message dispatch; cleared by `stop_listening` and `Drop`.
+    listener_active: AtomicBool,
+    /// Bounds concurrent `tokio::spawn` tasks created by live message callbacks.
+    live_message_semaphore: Arc<Semaphore>,
+}
+
+impl Drop for RemittanceShared {
+    fn drop(&mut self) {
+        self.listener_active.store(false, Ordering::Release);
+    }
+}
+
+/// RAII guard that removes a `wait_for_state` notifier entry when the waiter
+/// returns, times out, or is cancelled and no other waiter still references it.
+struct NotifierGuard<'a> {
+    notifiers: &'a StdMutex<HashMap<ThreadId, Arc<Notify>>>,
+    thread_id: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for NotifierGuard<'_> {
+    fn drop(&mut self) {
+        let mut nmap = self.notifiers.lock().unwrap_or_else(|e| e.into_inner());
+        let should_remove = nmap.get(&self.thread_id).is_some_and(|existing| {
+            Arc::ptr_eq(existing, &self.notify) && Arc::strong_count(existing) <= 2
+        });
+        if should_remove {
+            nmap.remove(&self.thread_id);
+        }
+        if nmap.capacity() > 64 && nmap.len() * 4 < nmap.capacity() {
+            let target = nmap.len().max(16);
+            nmap.shrink_to(target);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RemittanceManager
 // ---------------------------------------------------------------------------
 
 /// Core orchestrator for peer-to-peer remittance protocol exchanges.
 ///
-/// Cheaply cloneable — all mutable state is behind `Arc<Mutex<ManagerInner>>`.
+/// Cheaply cloneable — all state lives behind a single `Arc<RemittanceShared>`.
 /// All async methods require the tokio runtime (gated via `network` feature).
 #[derive(Clone)]
 pub struct RemittanceManager {
-    inner: Arc<Mutex<ManagerInner>>,
-    pub(crate) config: Arc<RemittanceManagerConfig>,
-    wallet: Arc<dyn WalletInterface>,
-    pub(crate) comms: Arc<dyn CommsLayer>,
-    pub(crate) identity: Option<Arc<dyn IdentityLayer>>,
-    /// Module registry keyed by module ID. Arc (not Mutex) — modules are immutable after construction.
-    pub(crate) modules: Arc<HashMap<String, Box<dyn ErasedRemittanceModule>>>,
-    /// Per-thread notify handles for `waitFor*` callers.
-    pub(crate) notifiers: Arc<Mutex<HashMap<ThreadId, Arc<Notify>>>>,
-    pub(crate) options: RemittanceManagerRuntimeOptions,
+    shared: Arc<RemittanceShared>,
 }
 
 impl RemittanceManager {
     /// Construct a new manager with the given config and service dependencies.
     ///
     /// Modules are registered at construction time and never mutated afterwards,
-    /// so they live behind `Arc<HashMap>` (no lock required on every pay/accept call).
+    /// so no lock is required on pay/accept calls.
     pub fn new(
         config: RemittanceManagerConfig,
         wallet: Arc<dyn WalletInterface>,
@@ -421,30 +503,33 @@ impl RemittanceManager {
 
         let config_arc = Arc::new(config);
 
-        let manager = Self {
-            inner: Arc::new(Mutex::new(inner)),
+        let shared = Arc::new(RemittanceShared {
+            inner: Mutex::new(inner),
             config: config_arc,
             wallet,
             comms,
             identity,
-            modules: Arc::new(module_map),
-            notifiers: Arc::new(Mutex::new(HashMap::new())),
+            modules: module_map,
+            notifiers: StdMutex::new(HashMap::new()),
             options,
-        };
+            listener_active: AtomicBool::new(false),
+            live_message_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_LIVE_MESSAGES)),
+        });
+
+        let manager = Self { shared };
 
         // Register the on_event closure from config as a listener, via a forwarding Arc.
         // We do this synchronously since new() is not async.
-        if manager.config.on_event.is_some() {
-            let cfg = Arc::clone(&manager.config);
+        if manager.shared.config.on_event.is_some() {
+            let cfg = Arc::clone(&manager.shared.config);
             let listener: Arc<dyn Fn(RemittanceEvent) + Send + Sync> =
                 Arc::new(move |event: RemittanceEvent| {
                     if let Some(ref handler) = cfg.on_event {
                         handler(event);
                     }
                 });
-            // SAFETY: new() is called before any other async access; we can block_on or use
-            // try_lock here. Since no tasks are running yet, try_lock always succeeds.
-            if let Ok(mut guard) = manager.inner.try_lock() {
+            // SAFETY: new() is called before any other async access; try_lock always succeeds.
+            if let Ok(mut guard) = manager.shared.inner.try_lock() {
                 let id = guard.next_listener_id;
                 guard.next_listener_id += 1;
                 guard.event_listeners.push((id, listener));
@@ -463,7 +548,7 @@ impl RemittanceManager {
     /// Must be called after construction and before any protocol operations.
     pub async fn init(&self) -> Result<(), RemittanceError> {
         // Restore state from persistence, if a loader was provided.
-        if let Some(ref loader) = self.config.state_loader {
+        if let Some(ref loader) = self.shared.config.state_loader {
             if let Some(state) = loader() {
                 self.load_state(state).await;
             }
@@ -487,11 +572,11 @@ impl RemittanceManager {
             for_self: None,
             seek_permission: None,
         };
-        let originator = self.config.originator.as_deref();
-        let result = self.wallet.get_public_key(args, originator).await?;
+        let originator = self.shared.config.originator.as_deref();
+        let result = self.shared.wallet.get_public_key(args, originator).await?;
         let key_hex = result.public_key.to_der_hex();
 
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.shared.inner.lock().await;
         guard.my_identity_key = Some(key_hex);
         Ok(())
     }
@@ -502,7 +587,7 @@ impl RemittanceManager {
 
     /// Snapshot the current state as a serializable envelope.
     pub async fn save_state(&self) -> RemittanceManagerState {
-        let guard = self.inner.lock().await;
+        let guard = self.shared.inner.lock().await;
         RemittanceManagerState {
             v: 1,
             threads: guard.threads.values().cloned().collect(),
@@ -513,14 +598,14 @@ impl RemittanceManager {
     /// Snapshot and call `state_saver` if one was configured.
     pub async fn persist_state(&self) {
         let state = self.save_state().await;
-        if let Some(ref saver) = self.config.state_saver {
+        if let Some(ref saver) = self.shared.config.state_saver {
             saver(state);
         }
     }
 
     /// Replace inner thread map and options from a serialized state envelope.
     pub async fn load_state(&self, state: RemittanceManagerState) {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.shared.inner.lock().await;
         guard.threads = state
             .threads
             .into_iter()
@@ -546,7 +631,7 @@ impl RemittanceManager {
     ) -> Result<(), RemittanceError> {
         // Collect data under lock, then drop guard before calling async methods.
         let (previous, notify) = {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.shared.inner.lock().await;
             let thread = guard.threads.get_mut(thread_id).ok_or_else(|| {
                 RemittanceError::Protocol(format!("thread not found: {}", thread_id))
             })?;
@@ -561,6 +646,10 @@ impl RemittanceManager {
             }
 
             let now = self.now_internal();
+            if thread.state_log.len() >= MAX_THREAD_LOG_ENTRIES {
+                let excess = thread.state_log.len() + 1 - MAX_THREAD_LOG_ENTRIES;
+                thread.state_log.drain(..excess);
+            }
             thread.state_log.push(StateLogEntry {
                 at: now,
                 from: current.clone(),
@@ -584,14 +673,26 @@ impl RemittanceManager {
         };
         self.emit_event(event).await;
 
-        // Wake any tokio::sync::Notify waiters for this thread.
+        // Wake any tokio::sync::Notify waiters for this thread and sweep idle
+        // notifier handles with no active waiters (H-3, F-02).
         let notifier = {
-            let mut nmap = self.notifiers.lock().await;
-            nmap.entry(notify.clone())
-                .or_insert_with(|| Arc::new(Notify::new()))
-                .clone()
+            let mut nmap = self
+                .shared
+                .notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if nmap.len() >= 64 {
+                nmap.retain(|k, v| k == &notify || Arc::strong_count(v) > 1);
+                if nmap.capacity() > 64 && nmap.len() * 4 < nmap.capacity() {
+                    let target = nmap.len().max(16);
+                    nmap.shrink_to(target);
+                }
+            }
+            nmap.get(&notify).cloned()
         };
-        notifier.notify_waiters();
+        if let Some(notifier) = notifier {
+            notifier.notify_waiters();
+        }
 
         // Persist after notifying waiters so callers see the new state.
         self.persist_state().await;
@@ -605,11 +706,11 @@ impl RemittanceManager {
 
     /// Register a listener that receives every future event.
     ///
-    /// Returns a listener ID that can be passed to [`remove_event_listener`] to
+    /// Returns a listener ID that can be passed to [`Self::remove_event_listener`] to
     /// unsubscribe — mirroring the TS SDK's `onEvent` which returns an
     /// unsubscribe function.
     pub async fn on_event(&self, listener: Arc<dyn Fn(RemittanceEvent) + Send + Sync>) -> usize {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.shared.inner.lock().await;
         let id = guard.next_listener_id;
         guard.next_listener_id += 1;
         guard.event_listeners.push((id, listener));
@@ -620,7 +721,7 @@ impl RemittanceManager {
     ///
     /// Returns `true` if a listener with the given ID was found and removed.
     pub async fn remove_event_listener(&self, listener_id: usize) -> bool {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.shared.inner.lock().await;
         let len_before = guard.event_listeners.len();
         guard.event_listeners.retain(|(id, _)| *id != listener_id);
         guard.event_listeners.len() < len_before
@@ -632,7 +733,7 @@ impl RemittanceManager {
     pub async fn emit_event(&self, event: RemittanceEvent) {
         // Clone the listener list so we can call outside the lock.
         let listeners: Vec<EventListener> = {
-            let guard = self.inner.lock().await;
+            let guard = self.shared.inner.lock().await;
             guard.event_listeners.clone()
         };
         for (_id, listener) in listeners {
@@ -646,7 +747,7 @@ impl RemittanceManager {
 
     /// Returns a clone of the thread if it exists, or `None`.
     pub async fn get_thread(&self, thread_id: &str) -> Option<Thread> {
-        let guard = self.inner.lock().await;
+        let guard = self.shared.inner.lock().await;
         guard.threads.get(thread_id).cloned()
     }
 
@@ -671,9 +772,47 @@ impl RemittanceManager {
     }
 
     /// Insert a thread into the inner map directly (used by invoice/create flows and tests).
+    ///
+    /// Enforces `MAX_REMITTANCE_THREADS` by evicting the oldest terminal
+    /// threads (or oldest thread if all are active) and releasing their
+    /// notifier handles (H-3).
     pub async fn insert_thread(&self, thread: Thread) {
-        let mut guard = self.inner.lock().await;
-        guard.threads.insert(thread.thread_id.clone(), thread);
+        let evicted = {
+            let mut guard = self.shared.inner.lock().await;
+            let mut evicted = Vec::new();
+            if !guard.threads.contains_key(&thread.thread_id) {
+                while guard.threads.len() >= MAX_REMITTANCE_THREADS {
+                    let candidate = guard
+                        .threads
+                        .iter()
+                        .filter(|(_, t)| is_terminal_state(&t.state))
+                        .min_by_key(|(_, t)| t.updated_at)
+                        .or_else(|| guard.threads.iter().min_by_key(|(_, t)| t.updated_at))
+                        .map(|(id, _)| id.clone());
+                    let Some(id) = candidate else {
+                        break;
+                    };
+                    guard.threads.remove(&id);
+                    evicted.push(id);
+                }
+            }
+            guard.threads.insert(thread.thread_id.clone(), thread);
+            evicted
+        };
+        if !evicted.is_empty() {
+            let mut nmap = self
+                .shared
+                .notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in evicted {
+                nmap.remove(&id);
+            }
+            if nmap.capacity() > 64 && nmap.len() * 4 < nmap.capacity() {
+                let target = nmap.len().max(16);
+                nmap.shrink_to(target);
+            }
+        }
     }
 
     /// Update a thread in place using a mutable closure.
@@ -686,7 +825,7 @@ impl RemittanceManager {
     where
         F: FnOnce(&mut Thread),
     {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.shared.inner.lock().await;
         let thread = guard
             .threads
             .get_mut(thread_id)
@@ -699,11 +838,11 @@ impl RemittanceManager {
     // Payment option helpers
     // -----------------------------------------------------------------------
 
-    /// Set the default payment option ID used when none is specified (takes Option<String>).
+    /// Set the default payment option ID used when none is specified (takes `Option<String>`).
     ///
     /// Use `preselect_payment_option_id` for the `&str` public API variant.
     pub async fn preselect_payment_option(&self, option_id: Option<String>) {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.shared.inner.lock().await;
         guard.default_payment_option_id = option_id;
         drop(guard);
         self.persist_state().await;
@@ -715,7 +854,7 @@ impl RemittanceManager {
     /// `preselectPaymentOption(optionId: string)` method.
     pub async fn preselect_payment_option_id(&self, option_id: &str) {
         {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.shared.inner.lock().await;
             guard.default_payment_option_id = Some(option_id.to_string());
         }
         self.persist_state().await;
@@ -723,7 +862,7 @@ impl RemittanceManager {
 
     /// Get the current default payment option ID.
     pub async fn get_default_payment_option_id(&self) -> Option<String> {
-        let guard = self.inner.lock().await;
+        let guard = self.shared.inner.lock().await;
         guard.default_payment_option_id.clone()
     }
 
@@ -733,7 +872,7 @@ impl RemittanceManager {
 
     /// Returns current Unix time in milliseconds, using override if configured.
     pub(crate) fn now_internal(&self) -> UnixMillis {
-        if let Some(ref f) = self.config.now {
+        if let Some(ref f) = self.shared.config.now {
             return f();
         }
         SystemTime::now()
@@ -747,30 +886,24 @@ impl RemittanceManager {
         self.now_internal()
     }
 
-    /// Generates a fresh thread ID using the configured factory or getrandom.
+    /// Generates a fresh thread ID using the configured factory or OS CSPRNG.
     pub fn generate_thread_id(&self) -> ThreadId {
-        if let Some(ref f) = self.config.thread_id_factory {
+        if let Some(ref f) = self.shared.config.thread_id_factory {
             return f();
         }
-        let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).expect("getrandom failed");
-        bytes.iter().fold(String::with_capacity(32), |mut acc, b| {
-            use std::fmt::Write;
-            let _ = write!(acc, "{:02x}", b);
-            acc
-        })
+        random_id_hex()
     }
 
     /// Expose the wallet reference for use by sub-flows.
     #[allow(dead_code)]
     pub(crate) fn wallet(&self) -> &Arc<dyn WalletInterface> {
-        &self.wallet
+        &self.shared.wallet
     }
 
     /// Expose inner my_identity_key.
     #[allow(dead_code)]
     pub(crate) async fn my_identity_key(&self) -> Option<String> {
-        let guard = self.inner.lock().await;
+        let guard = self.shared.inner.lock().await;
         guard.my_identity_key.clone()
     }
 
@@ -783,11 +916,20 @@ impl RemittanceManager {
     /// If `config.now` is set (e.g. for tests), modules see the same overridden
     /// clock as the manager itself.
     fn make_module_context(&self) -> ModuleContext {
-        let now_fn: Arc<dyn Fn() -> u64 + Send + Sync> = match &self.config.now {
+        let now_fn: Arc<dyn Fn() -> u64 + Send + Sync> = match &self.shared.config.now {
             Some(_) => {
                 // Wrap the config closure in an Arc so ModuleContext can clone it.
-                let cfg = Arc::clone(&self.config);
-                Arc::new(move || (cfg.now.as_ref().unwrap())())
+                let cfg = Arc::clone(&self.shared.config);
+                Arc::new(move || {
+                    if let Some(ref f) = cfg.now {
+                        f()
+                    } else {
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64
+                    }
+                })
             }
             None => Arc::new(|| {
                 SystemTime::now()
@@ -797,10 +939,10 @@ impl RemittanceManager {
             }),
         };
         ModuleContext {
-            wallet: Arc::clone(&self.wallet),
-            originator: self.config.originator.clone(),
+            wallet: Arc::clone(&self.shared.wallet),
+            originator: self.shared.config.originator.clone(),
             now: now_fn,
-            logger: self.config.logger.clone(),
+            logger: self.shared.config.logger.clone(),
         }
     }
 
@@ -815,14 +957,7 @@ impl RemittanceManager {
         payload: serde_json::Value,
         now: UnixMillis,
     ) -> RemittanceEnvelope {
-        // Generate a random ID for the envelope using getrandom.
-        let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).expect("getrandom failed");
-        let id = bytes.iter().fold(String::with_capacity(32), |mut acc, b| {
-            use std::fmt::Write;
-            let _ = write!(acc, "{:02x}", b);
-            acc
-        });
+        let id = random_id_hex();
         RemittanceEnvelope {
             v: 1,
             id,
@@ -844,17 +979,24 @@ impl RemittanceManager {
         host_override: Option<&str>,
     ) -> Result<String, RemittanceError> {
         let body = serde_json::to_string(env)?;
-        let message_box = self.config.message_box.as_deref().unwrap_or("remittance");
+        let message_box = self
+            .shared
+            .config
+            .message_box
+            .as_deref()
+            .unwrap_or("remittance");
 
         // Try live first; fall back to queued.
         let transport_message_id = match self
+            .shared
             .comms
             .send_live_message(recipient, message_box, &body, host_override)
             .await
         {
             Ok(id) => id,
             Err(_) => {
-                self.comms
+                self.shared
+                    .comms
                     .send_message(recipient, message_box, &body, host_override)
                     .await?
             }
@@ -867,8 +1009,12 @@ impl RemittanceManager {
             transport_message_id: transport_message_id.clone(),
         };
         {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.shared.inner.lock().await;
             if let Some(thread) = guard.threads.get_mut(&env.thread_id) {
+                if thread.protocol_log.len() >= MAX_THREAD_LOG_ENTRIES {
+                    let excess = thread.protocol_log.len() + 1 - MAX_THREAD_LOG_ENTRIES;
+                    thread.protocol_log.drain(..excess);
+                }
                 thread.protocol_log.push(log_entry);
             }
         }
@@ -895,7 +1041,7 @@ impl RemittanceManager {
     ) -> Result<Invoice, RemittanceError> {
         let now = self.now_internal();
         let my_key = {
-            let guard = self.inner.lock().await;
+            let guard = self.shared.inner.lock().await;
             guard.my_identity_key.clone().unwrap_or_default()
         };
 
@@ -913,7 +1059,7 @@ impl RemittanceManager {
 
         let expires_at = input
             .expires_at
-            .or_else(|| Some(now + self.options.invoice_expiry_seconds * 1_000));
+            .or_else(|| Some(now + self.shared.options.invoice_expiry_seconds * 1_000));
 
         // Draft invoice (without options yet) for passing to create_option_erased.
         let draft = Invoice {
@@ -928,7 +1074,7 @@ impl RemittanceManager {
 
         // Collect options from all modules that support create_option.
         // modules is Arc<HashMap> — no lock needed.
-        for (module_id, module) in self.modules.as_ref() {
+        for (module_id, module) in &self.shared.modules {
             if module.supports_create_option() {
                 let option_value = module
                     .create_option_erased(&thread.thread_id, &draft, &ctx)
@@ -955,13 +1101,13 @@ impl RemittanceManager {
         thread_id: &str,
         counterparty: &str,
     ) -> Result<(), RemittanceError> {
-        let identity_layer = match &self.identity {
+        let identity_layer = match &self.shared.identity {
             Some(il) => il.clone(),
             None => return Ok(()),
         };
 
         // Determine whether identity is needed based on role and options.
-        let should_request = match &self.options.identity_options {
+        let should_request = match &self.shared.options.identity_options {
             None => false,
             Some(id_opts) => {
                 // Maker initiates — check maker_request_identity phase.
@@ -1043,10 +1189,7 @@ impl RemittanceManager {
             last_error: None,
         };
 
-        {
-            let mut guard = self.inner.lock().await;
-            guard.threads.insert(thread_id.clone(), thread.clone());
-        }
+        self.insert_thread(thread.clone()).await;
 
         self.emit_event(RemittanceEvent::ThreadCreated {
             thread_id: thread_id.clone(),
@@ -1093,7 +1236,7 @@ impl RemittanceManager {
 
         // Store invoice on thread and transition to Invoiced (lock-free across await).
         {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.shared.inner.lock().await;
             if let Some(t) = guard.threads.get_mut(&thread_id) {
                 t.invoice = Some(invoice.clone());
                 t.flags.has_invoiced = true;
@@ -1145,7 +1288,7 @@ impl RemittanceManager {
             .await?;
 
         {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.shared.inner.lock().await;
             if let Some(t) = guard.threads.get_mut(thread_id) {
                 t.invoice = Some(invoice.clone());
                 t.flags.has_invoiced = true;
@@ -1177,7 +1320,7 @@ impl RemittanceManager {
     ///
     /// If `counterparty` is Some, only threads with that counterparty are returned.
     pub async fn find_invoices_payable(&self, counterparty: Option<&str>) -> Vec<InvoiceHandle> {
-        let guard = self.inner.lock().await;
+        let guard = self.shared.inner.lock().await;
         guard
             .threads
             .values()
@@ -1199,7 +1342,7 @@ impl RemittanceManager {
     ///
     /// If `counterparty` is Some, only threads with that counterparty are returned.
     pub async fn find_receivable_invoices(&self, counterparty: Option<&str>) -> Vec<InvoiceHandle> {
-        let guard = self.inner.lock().await;
+        let guard = self.shared.inner.lock().await;
         guard
             .threads
             .values()
@@ -1253,7 +1396,7 @@ impl RemittanceManager {
 
         // Determine option_id to use.
         let default_option_id = {
-            let guard = self.inner.lock().await;
+            let guard = self.shared.inner.lock().await;
             guard.default_payment_option_id.clone()
         };
 
@@ -1274,9 +1417,13 @@ impl RemittanceManager {
             .cloned()
             .unwrap_or(serde_json::Value::Null);
 
-        let module = self.modules.get(&selected_option_id).ok_or_else(|| {
-            RemittanceError::Protocol(format!("module not found: {}", selected_option_id))
-        })?;
+        let module = self
+            .shared
+            .modules
+            .get(&selected_option_id)
+            .ok_or_else(|| {
+                RemittanceError::Protocol(format!("module not found: {}", selected_option_id))
+            })?;
 
         let note = invoice.base.note.as_deref();
         let ctx = self.make_module_context();
@@ -1287,7 +1434,7 @@ impl RemittanceManager {
 
         let counterparty = thread.counterparty.clone();
         let my_key = {
-            let guard = self.inner.lock().await;
+            let guard = self.shared.inner.lock().await;
             guard.my_identity_key.clone().unwrap_or_default()
         };
         let now = self.now_internal();
@@ -1313,7 +1460,7 @@ impl RemittanceManager {
                     .await?;
 
                 {
-                    let mut guard = self.inner.lock().await;
+                    let mut guard = self.shared.inner.lock().await;
                     if let Some(t) = guard.threads.get_mut(thread_id) {
                         t.settlement = Some(settlement.clone());
                         t.flags.has_paid = true;
@@ -1347,7 +1494,7 @@ impl RemittanceManager {
                     .await?;
 
                 {
-                    let mut guard = self.inner.lock().await;
+                    let mut guard = self.shared.inner.lock().await;
                     if let Some(t) = guard.threads.get_mut(thread_id) {
                         t.termination = Some(termination.clone());
                     }
@@ -1400,12 +1547,16 @@ impl RemittanceManager {
 
         // Deduplication: skip if already processed.
         {
-            let guard = self.inner.lock().await;
+            let guard = self.shared.inner.lock().await;
             if let Some(thread) = guard.threads.get(&thread_id) {
                 if thread.processed_message_ids.contains(&msg.message_id) {
                     // Already processed — acknowledge and return.
                     drop(guard);
-                    let _ = self.comms.acknowledge_message(&[msg.message_id]).await;
+                    let _ = self
+                        .shared
+                        .comms
+                        .acknowledge_message(&[msg.message_id])
+                        .await;
                     return Ok(());
                 }
             }
@@ -1422,7 +1573,7 @@ impl RemittanceManager {
             transport_message_id: msg.message_id.clone(),
         };
         {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.shared.inner.lock().await;
             if let Some(thread) = guard.threads.get_mut(&thread_id) {
                 thread.processed_message_ids.push(msg.message_id.clone());
                 thread.protocol_log.push(log_entry);
@@ -1438,7 +1589,11 @@ impl RemittanceManager {
         .await;
 
         // Acknowledge message transport.
-        let _ = self.comms.acknowledge_message(&[msg.message_id]).await;
+        let _ = self
+            .shared
+            .comms
+            .acknowledge_message(&[msg.message_id])
+            .await;
 
         // Persist updated state.
         self.persist_state().await;
@@ -1454,7 +1609,7 @@ impl RemittanceManager {
     ) -> Result<ThreadId, RemittanceError> {
         // Check if thread already exists.
         {
-            let guard = self.inner.lock().await;
+            let guard = self.shared.inner.lock().await;
             if guard.threads.contains_key(&env.thread_id) {
                 return Ok(env.thread_id.clone());
             }
@@ -1475,7 +1630,7 @@ impl RemittanceManager {
                 // Determine which role is the requester per config. When only the maker is
                 // configured to request, the requester_role is Maker; when only the taker is
                 // configured, requester_role is Taker; otherwise default to Maker.
-                let identity_opts = self.options.identity_options.as_ref();
+                let identity_opts = self.shared.options.identity_options.as_ref();
                 let maker_requests = identity_opts
                     .and_then(|o| o.maker_request_identity.as_ref())
                     .map(|p| !matches!(p, IdentityPhase::Never))
@@ -1545,10 +1700,7 @@ impl RemittanceManager {
             last_error: None,
         };
 
-        {
-            let mut guard = self.inner.lock().await;
-            guard.threads.insert(thread_id.to_string(), thread.clone());
-        }
+        self.insert_thread(thread.clone()).await;
 
         self.emit_event(RemittanceEvent::ThreadCreated {
             thread_id: thread_id.to_string(),
@@ -1567,7 +1719,7 @@ impl RemittanceManager {
     ) -> Result<(), RemittanceError> {
         // Extract sender from thread (counterparty field).
         let (sender, invoice_opt, settlement_opt, my_role, has_identified) = {
-            let guard = self.inner.lock().await;
+            let guard = self.shared.inner.lock().await;
             let thread = guard.threads.get(thread_id).ok_or_else(|| {
                 RemittanceError::Protocol(format!("thread not found: {}", thread_id))
             })?;
@@ -1587,7 +1739,7 @@ impl RemittanceManager {
                         RemittanceError::Protocol(format!("bad IdentityVerificationRequest: {}", e))
                     })?;
 
-                let identity = match &self.identity {
+                let identity = match &self.shared.identity {
                     Some(il) => il.clone(),
                     None => {
                         // No identity layer — send termination.
@@ -1634,7 +1786,7 @@ impl RemittanceManager {
                         self.send_envelope(&sender, &resp_env, None).await?;
 
                         {
-                            let mut guard = self.inner.lock().await;
+                            let mut guard = self.shared.inner.lock().await;
                             if let Some(t) = guard.threads.get_mut(thread_id) {
                                 t.identity.response_sent = true;
                                 t.identity.certs_sent = certs;
@@ -1685,7 +1837,7 @@ impl RemittanceManager {
                         ))
                     })?;
 
-                let identity = match &self.identity {
+                let identity = match &self.shared.identity {
                     Some(il) => il.clone(),
                     None => {
                         return Err(RemittanceError::Protocol(
@@ -1712,7 +1864,7 @@ impl RemittanceManager {
                         self.send_envelope(&sender, &ack_env, None).await?;
 
                         {
-                            let mut guard = self.inner.lock().await;
+                            let mut guard = self.shared.inner.lock().await;
                             if let Some(t) = guard.threads.get_mut(thread_id) {
                                 t.identity.certs_received = certs_received;
                                 t.identity.acknowledgment_sent = true;
@@ -1757,7 +1909,7 @@ impl RemittanceManager {
 
             RemittanceKind::IdentityVerificationAcknowledgment => {
                 {
-                    let mut guard = self.inner.lock().await;
+                    let mut guard = self.shared.inner.lock().await;
                     if let Some(t) = guard.threads.get_mut(thread_id) {
                         t.identity.acknowledgment_received = true;
                         t.flags.has_identified = true;
@@ -1792,7 +1944,7 @@ impl RemittanceManager {
 
                 let invoice_clone = invoice.clone();
                 {
-                    let mut guard = self.inner.lock().await;
+                    let mut guard = self.shared.inner.lock().await;
                     if let Some(t) = guard.threads.get_mut(thread_id) {
                         t.invoice = Some(invoice.clone());
                         t.flags.has_invoiced = true;
@@ -1819,7 +1971,8 @@ impl RemittanceManager {
                 // Only applies when I am the Maker — the party that issued the requirement.
                 let should_require_identity = matches!(my_role, ThreadRole::Maker)
                     && matches!(
-                        self.options
+                        self.shared
+                            .options
                             .identity_options
                             .as_ref()
                             .and_then(|o| o.maker_request_identity.as_ref()),
@@ -1854,7 +2007,7 @@ impl RemittanceManager {
                     .map_err(|e| RemittanceError::Protocol(format!("bad Settlement: {}", e)))?;
 
                 let module_id = settlement.module_id.clone();
-                let module = match self.modules.get(&module_id) {
+                let module = match self.shared.modules.get(&module_id) {
                     Some(m) => m,
                     None => {
                         return Err(RemittanceError::Protocol(format!(
@@ -1880,14 +2033,14 @@ impl RemittanceManager {
                     "accept" => {
                         // Store settlement on thread.
                         {
-                            let mut guard = self.inner.lock().await;
+                            let mut guard = self.shared.inner.lock().await;
                             if let Some(t) = guard.threads.get_mut(thread_id) {
                                 t.settlement = Some(settlement.clone());
                                 t.flags.has_paid = true;
                             }
                         }
 
-                        if self.options.auto_issue_receipt {
+                        if self.shared.options.auto_issue_receipt {
                             let receipt_data =
                                 result.receipt_data.unwrap_or(serde_json::Value::Null);
                             // Build payee/payer from invoice if available, else use thread info.
@@ -1895,7 +2048,7 @@ impl RemittanceManager {
                                 (inv.base.payee.clone(), inv.base.payer.clone())
                             } else {
                                 // Maker receives settlement, so maker is payee.
-                                let guard = self.inner.lock().await;
+                                let guard = self.shared.inner.lock().await;
                                 let thread = guard.threads.get(thread_id);
                                 let key = guard.my_identity_key.clone().unwrap_or_default();
                                 let cp = thread.map(|t| t.counterparty.clone()).unwrap_or_default();
@@ -1923,7 +2076,7 @@ impl RemittanceManager {
                             self.send_envelope(&sender, &receipt_env, None).await?;
 
                             {
-                                let mut guard = self.inner.lock().await;
+                                let mut guard = self.shared.inner.lock().await;
                                 if let Some(t) = guard.threads.get_mut(thread_id) {
                                     t.receipt = Some(receipt.clone());
                                     t.flags.has_receipted = true;
@@ -2006,7 +2159,7 @@ impl RemittanceManager {
 
                 let receipt_clone = receipt.clone();
                 {
-                    let mut guard = self.inner.lock().await;
+                    let mut guard = self.shared.inner.lock().await;
                     if let Some(t) = guard.threads.get_mut(thread_id) {
                         t.receipt = Some(receipt.clone());
                         t.flags.has_receipted = true;
@@ -2019,7 +2172,7 @@ impl RemittanceManager {
                     .as_ref()
                     .map(|s| s.module_id.as_str())
                     .unwrap_or(&receipt.module_id);
-                if let Some(module) = self.modules.get(module_id_for_receipt) {
+                if let Some(module) = self.shared.modules.get(module_id_for_receipt) {
                     let ctx = self.make_module_context();
                     let _ = module
                         .process_receipt_erased(
@@ -2052,7 +2205,7 @@ impl RemittanceManager {
 
                 let termination_clone = termination.clone();
                 {
-                    let mut guard = self.inner.lock().await;
+                    let mut guard = self.shared.inner.lock().await;
                     if let Some(t) = guard.threads.get_mut(thread_id) {
                         t.termination = Some(termination.clone());
                         t.flags.error = true;
@@ -2062,9 +2215,9 @@ impl RemittanceManager {
                 // Call module's process_termination_erased if available (swallow errors).
                 // Use settlement's module_id if available, else try the first registered module.
                 let module_for_term = if let Some(s) = settlement_opt.as_ref() {
-                    self.modules.get(&s.module_id)
+                    self.shared.modules.get(&s.module_id)
                 } else {
-                    self.modules.values().next()
+                    self.shared.modules.values().next()
                 };
                 if let Some(module) = module_for_term {
                     let ctx = self.make_module_context();
@@ -2104,12 +2257,21 @@ impl RemittanceManager {
 
     /// Fetch all pending messages from the CommsLayer and process each one.
     pub async fn sync_threads(&self, host_override: Option<&str>) -> Result<(), RemittanceError> {
-        let message_box = self.config.message_box.as_deref().unwrap_or("remittance");
-        let messages = self.comms.list_messages(message_box, host_override).await?;
+        let message_box = self
+            .shared
+            .config
+            .message_box
+            .as_deref()
+            .unwrap_or("remittance");
+        let messages = self
+            .shared
+            .comms
+            .list_messages(message_box, host_override)
+            .await?;
         for msg in messages {
             // Errors on individual messages are logged, not fatal.
             if let Err(e) = self.handle_inbound_message(msg).await {
-                if let Some(logger) = &self.config.logger {
+                if let Some(logger) = &self.shared.config.logger {
                     logger.error(&[&"sync_threads: error processing message", &e.to_string()]);
                 }
             }
@@ -2119,24 +2281,60 @@ impl RemittanceManager {
 
     /// Register a live message callback with the CommsLayer.
     ///
-    /// The callback spawns a tokio task for each inbound message, so this
-    /// method returns immediately after registration.
+    /// Captures a `Weak` handle to the manager's shared state so retaining the
+    /// callback inside `CommsLayer` does not form an `Arc` reference cycle, and
+    /// bounds concurrent spawned handler tasks via a semaphore (F-02).
     pub async fn start_listening(
         &self,
         host_override: Option<&str>,
     ) -> Result<(), RemittanceError> {
-        let message_box = self.config.message_box.as_deref().unwrap_or("remittance");
-        let manager_clone = self.clone();
+        let message_box = self
+            .shared
+            .config
+            .message_box
+            .as_deref()
+            .unwrap_or("remittance");
+        self.shared.listener_active.store(true, Ordering::Release);
+        let weak_shared = Arc::downgrade(&self.shared);
         let callback: Arc<dyn Fn(PeerMessage) + Send + Sync> = Arc::new(move |msg: PeerMessage| {
-            let mgr = manager_clone.clone();
+            let Some(shared) = weak_shared.upgrade() else {
+                return;
+            };
+            if !shared.listener_active.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(permit) = Arc::clone(&shared.live_message_semaphore).try_acquire_owned() else {
+                return;
+            };
+            let mgr = RemittanceManager { shared };
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = mgr.handle_inbound_message(msg).await;
             });
         });
-        self.comms
+        if let Err(err) = self
+            .shared
+            .comms
             .listen_for_live_messages(message_box, host_override, callback)
-            .await?;
+            .await
+        {
+            self.shared.listener_active.store(false, Ordering::Release);
+            return Err(err);
+        }
         Ok(())
+    }
+
+    /// Stop processing live messages and ask the underlying `CommsLayer` to
+    /// detach any registered listener callback for this manager's message box.
+    pub async fn stop_listening(&self) -> Result<(), RemittanceError> {
+        self.shared.listener_active.store(false, Ordering::Release);
+        let message_box = self
+            .shared
+            .config
+            .message_box
+            .as_deref()
+            .unwrap_or("remittance");
+        self.shared.comms.stop_listening(message_box).await
     }
 
     // -----------------------------------------------------------------------
@@ -2145,10 +2343,10 @@ impl RemittanceManager {
 
     /// Wait until a thread reaches `target` state (or a terminal state).
     ///
-    /// Uses `tokio::sync::Notify` to avoid busy-polling. The lost-wakeup
-    /// prevention pattern registers the `notified()` future before re-checking
-    /// state under lock. If `timeout_ms` is Some, returns `RemittanceError::Timeout`
-    /// if the target state is not reached within the given duration.
+    /// Uses `tokio::sync::Notify` to avoid busy-polling. Verifies the thread
+    /// exists before registering a notifier and guards the entry with an RAII
+    /// drop guard so timeouts, cancellations, and nonexistent thread IDs cannot
+    /// leak entries in `notifiers` (F-02).
     pub async fn wait_for_state(
         &self,
         thread_id: &str,
@@ -2156,22 +2354,53 @@ impl RemittanceManager {
         timeout_ms: Option<u64>,
     ) -> Result<Thread, RemittanceError> {
         let fut = async {
-            loop {
-                // Register notify handle under lock, then check state.
-                let notify = {
-                    let mut nmap = self.notifiers.lock().await;
-                    nmap.entry(thread_id.to_string())
-                        .or_insert_with(|| Arc::new(Notify::new()))
-                        .clone()
-                };
+            // Fast path: check thread existence and current state before
+            // inserting a notifier entry so nonexistent IDs never populate
+            // `notifiers`.
+            {
+                let inner = self.shared.inner.lock().await;
+                match inner.threads.get(thread_id) {
+                    Some(thread) => {
+                        if thread.state == target || is_terminal_state(&thread.state) {
+                            return Ok(thread.clone());
+                        }
+                    }
+                    None => {
+                        return Err(RemittanceError::Protocol(format!(
+                            "thread not found: {}",
+                            thread_id
+                        )));
+                    }
+                }
+            }
 
-                // CRITICAL: Create notified future before releasing any lock that
-                // guards state, to prevent lost wakeups.
-                let notified = notify.notified();
+            let guard = {
+                let mut nmap = self
+                    .shared
+                    .notifiers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let notify = nmap
+                    .entry(thread_id.to_string())
+                    .or_insert_with(|| Arc::new(Notify::new()))
+                    .clone();
+                NotifierGuard {
+                    notifiers: &self.shared.notifiers,
+                    thread_id: thread_id.to_string(),
+                    notify,
+                }
+            };
+
+            loop {
+                // CRITICAL: Register in Notify's waiter list before checking
+                // state under `inner` lock to prevent lost wakeups.
+                let notified = guard.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
 
                 // Re-check state under inner lock.
                 {
-                    let inner = self.inner.lock().await;
+                    let inner = self.shared.inner.lock().await;
                     if let Some(thread) = inner.threads.get(thread_id) {
                         if thread.state == target || is_terminal_state(&thread.state) {
                             return Ok(thread.clone());
@@ -2321,10 +2550,10 @@ impl RemittanceManager {
         let thread = self.create_thread(counterparty, ThreadRole::Taker).await?;
         let thread_id = thread.thread_id.clone();
 
-        let module = self
-            .modules
-            .get(module_id)
-            .ok_or_else(|| RemittanceError::Protocol(format!("module not found: {}", module_id)))?;
+        let module =
+            self.shared.modules.get(module_id).ok_or_else(|| {
+                RemittanceError::Protocol(format!("module not found: {}", module_id))
+            })?;
 
         if !module.allow_unsolicited_settlements() {
             return Err(RemittanceError::Protocol(format!(
@@ -2339,7 +2568,7 @@ impl RemittanceManager {
             .await?;
 
         let my_key = {
-            let guard = self.inner.lock().await;
+            let guard = self.shared.inner.lock().await;
             guard.my_identity_key.clone().unwrap_or_default()
         };
         let now = self.now_internal();
@@ -2362,7 +2591,7 @@ impl RemittanceManager {
             .await?;
 
         {
-            let mut guard = self.inner.lock().await;
+            let mut guard = self.shared.inner.lock().await;
             if let Some(t) = guard.threads.get_mut(&thread_id) {
                 t.settlement = Some(settlement.clone());
                 t.flags.has_paid = true;
@@ -2476,5 +2705,402 @@ impl InvoiceHandle {
             .manager
             .pay(&self.handle.thread_id, option_id, host_override)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallet::error::WalletError;
+    use crate::wallet::interfaces::{
+        AbortActionArgs, AbortActionResult, AcquireCertificateArgs, AuthenticatedResult,
+        Certificate, CreateActionArgs, CreateActionResult, CreateHmacArgs, CreateHmacResult,
+        CreateSignatureArgs, CreateSignatureResult, DecryptArgs, DecryptResult,
+        DiscoverByAttributesArgs, DiscoverByIdentityKeyArgs, DiscoverCertificatesResult,
+        EncryptArgs, EncryptResult, GetHeaderArgs, GetHeaderResult, GetHeightResult,
+        GetNetworkResult, GetPublicKeyArgs, GetPublicKeyResult, GetVersionResult,
+        InternalizeActionArgs, InternalizeActionResult, ListActionsArgs, ListActionsResult,
+        ListCertificatesArgs, ListCertificatesResult, ListOutputsArgs, ListOutputsResult,
+        ProveCertificateArgs, ProveCertificateResult, RelinquishCertificateArgs,
+        RelinquishCertificateResult, RelinquishOutputArgs, RelinquishOutputResult,
+        RevealCounterpartyKeyLinkageArgs, RevealCounterpartyKeyLinkageResult,
+        RevealSpecificKeyLinkageArgs, RevealSpecificKeyLinkageResult, SignActionArgs,
+        SignActionResult, VerifyHmacArgs, VerifyHmacResult, VerifySignatureArgs,
+        VerifySignatureResult,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MinimalWallet;
+
+    #[async_trait]
+    impl WalletInterface for MinimalWallet {
+        async fn create_action(
+            &self,
+            _: CreateActionArgs,
+            _: Option<&str>,
+        ) -> Result<CreateActionResult, WalletError> {
+            unimplemented!()
+        }
+        async fn sign_action(
+            &self,
+            _: SignActionArgs,
+            _: Option<&str>,
+        ) -> Result<SignActionResult, WalletError> {
+            unimplemented!()
+        }
+        async fn abort_action(
+            &self,
+            _: AbortActionArgs,
+            _: Option<&str>,
+        ) -> Result<AbortActionResult, WalletError> {
+            unimplemented!()
+        }
+        async fn list_actions(
+            &self,
+            _: ListActionsArgs,
+            _: Option<&str>,
+        ) -> Result<ListActionsResult, WalletError> {
+            unimplemented!()
+        }
+        async fn internalize_action(
+            &self,
+            _: InternalizeActionArgs,
+            _: Option<&str>,
+        ) -> Result<InternalizeActionResult, WalletError> {
+            unimplemented!()
+        }
+        async fn list_outputs(
+            &self,
+            _: ListOutputsArgs,
+            _: Option<&str>,
+        ) -> Result<ListOutputsResult, WalletError> {
+            unimplemented!()
+        }
+        async fn relinquish_output(
+            &self,
+            _: RelinquishOutputArgs,
+            _: Option<&str>,
+        ) -> Result<RelinquishOutputResult, WalletError> {
+            unimplemented!()
+        }
+        async fn get_public_key(
+            &self,
+            _: GetPublicKeyArgs,
+            _: Option<&str>,
+        ) -> Result<GetPublicKeyResult, WalletError> {
+            let pk = crate::primitives::public_key::PublicKey::from_string(
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            )
+            .map_err(|e| WalletError::InvalidParameter(e.to_string()))?;
+            Ok(GetPublicKeyResult { public_key: pk })
+        }
+        async fn reveal_counterparty_key_linkage(
+            &self,
+            _: RevealCounterpartyKeyLinkageArgs,
+            _: Option<&str>,
+        ) -> Result<RevealCounterpartyKeyLinkageResult, WalletError> {
+            unimplemented!()
+        }
+        async fn reveal_specific_key_linkage(
+            &self,
+            _: RevealSpecificKeyLinkageArgs,
+            _: Option<&str>,
+        ) -> Result<RevealSpecificKeyLinkageResult, WalletError> {
+            unimplemented!()
+        }
+        async fn encrypt(
+            &self,
+            _: EncryptArgs,
+            _: Option<&str>,
+        ) -> Result<EncryptResult, WalletError> {
+            unimplemented!()
+        }
+        async fn decrypt(
+            &self,
+            _: DecryptArgs,
+            _: Option<&str>,
+        ) -> Result<DecryptResult, WalletError> {
+            unimplemented!()
+        }
+        async fn create_hmac(
+            &self,
+            _: CreateHmacArgs,
+            _: Option<&str>,
+        ) -> Result<CreateHmacResult, WalletError> {
+            unimplemented!()
+        }
+        async fn verify_hmac(
+            &self,
+            _: VerifyHmacArgs,
+            _: Option<&str>,
+        ) -> Result<VerifyHmacResult, WalletError> {
+            unimplemented!()
+        }
+        async fn create_signature(
+            &self,
+            _: CreateSignatureArgs,
+            _: Option<&str>,
+        ) -> Result<CreateSignatureResult, WalletError> {
+            unimplemented!()
+        }
+        async fn verify_signature(
+            &self,
+            _: VerifySignatureArgs,
+            _: Option<&str>,
+        ) -> Result<VerifySignatureResult, WalletError> {
+            unimplemented!()
+        }
+        async fn acquire_certificate(
+            &self,
+            _: AcquireCertificateArgs,
+            _: Option<&str>,
+        ) -> Result<Certificate, WalletError> {
+            unimplemented!()
+        }
+        async fn list_certificates(
+            &self,
+            _: ListCertificatesArgs,
+            _: Option<&str>,
+        ) -> Result<ListCertificatesResult, WalletError> {
+            unimplemented!()
+        }
+        async fn prove_certificate(
+            &self,
+            _: ProveCertificateArgs,
+            _: Option<&str>,
+        ) -> Result<ProveCertificateResult, WalletError> {
+            unimplemented!()
+        }
+        async fn relinquish_certificate(
+            &self,
+            _: RelinquishCertificateArgs,
+            _: Option<&str>,
+        ) -> Result<RelinquishCertificateResult, WalletError> {
+            unimplemented!()
+        }
+        async fn discover_by_identity_key(
+            &self,
+            _: DiscoverByIdentityKeyArgs,
+            _: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, WalletError> {
+            unimplemented!()
+        }
+        async fn discover_by_attributes(
+            &self,
+            _: DiscoverByAttributesArgs,
+            _: Option<&str>,
+        ) -> Result<DiscoverCertificatesResult, WalletError> {
+            unimplemented!()
+        }
+        async fn is_authenticated(
+            &self,
+            _: Option<&str>,
+        ) -> Result<AuthenticatedResult, WalletError> {
+            unimplemented!()
+        }
+        async fn wait_for_authentication(
+            &self,
+            _: Option<&str>,
+        ) -> Result<AuthenticatedResult, WalletError> {
+            unimplemented!()
+        }
+        async fn get_height(&self, _: Option<&str>) -> Result<GetHeightResult, WalletError> {
+            unimplemented!()
+        }
+        async fn get_header_for_height(
+            &self,
+            _: GetHeaderArgs,
+            _: Option<&str>,
+        ) -> Result<GetHeaderResult, WalletError> {
+            unimplemented!()
+        }
+        async fn get_network(&self, _: Option<&str>) -> Result<GetNetworkResult, WalletError> {
+            unimplemented!()
+        }
+        async fn get_version(&self, _: Option<&str>) -> Result<GetVersionResult, WalletError> {
+            unimplemented!()
+        }
+    }
+
+    type LiveCallback = Arc<dyn Fn(PeerMessage) + Send + Sync>;
+
+    struct RetainingCommsLayer {
+        callback: StdMutex<Option<LiveCallback>>,
+        stop_calls: AtomicUsize,
+    }
+
+    impl RetainingCommsLayer {
+        fn new() -> Self {
+            Self {
+                callback: StdMutex::new(None),
+                stop_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl CommsLayer for RetainingCommsLayer {
+        async fn send_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<String, RemittanceError> {
+            Ok("msg-1".to_string())
+        }
+        async fn send_live_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<String, RemittanceError> {
+            Ok("live-1".to_string())
+        }
+        async fn list_messages(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Vec<PeerMessage>, RemittanceError> {
+            Ok(Vec::new())
+        }
+        async fn acknowledge_message(&self, _: &[String]) -> Result<(), RemittanceError> {
+            Ok(())
+        }
+        async fn listen_for_live_messages(
+            &self,
+            _message_box: &str,
+            _override_host: Option<&str>,
+            on_message: Arc<dyn Fn(PeerMessage) + Send + Sync>,
+        ) -> Result<(), RemittanceError> {
+            *self.callback.lock().unwrap() = Some(on_message);
+            Ok(())
+        }
+        async fn stop_listening(&self, _message_box: &str) -> Result<(), RemittanceError> {
+            self.stop_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    fn empty_config() -> RemittanceManagerConfig {
+        RemittanceManagerConfig {
+            message_box: None,
+            originator: None,
+            logger: None,
+            options: None,
+            on_event: None,
+            state_saver: None,
+            state_loader: None,
+            now: None,
+            thread_id_factory: None,
+        }
+    }
+
+    /// F-02 regression: `start_listening` captures only `Weak<RemittanceShared>`,
+    /// so dropping the manager releases all memory even if `CommsLayer` retains
+    /// the live callback forever.
+    #[tokio::test]
+    async fn test_start_listening_weak_breaks_arc_cycle_on_drop() {
+        let comms = Arc::new(RetainingCommsLayer::new());
+        let mgr = RemittanceManager::new(
+            empty_config(),
+            Arc::new(MinimalWallet),
+            comms.clone(),
+            None,
+            Vec::new(),
+        );
+        let weak = Arc::downgrade(&mgr.shared);
+
+        mgr.start_listening(None).await.unwrap();
+        assert!(comms.callback.lock().unwrap().is_some());
+
+        drop(mgr);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "RemittanceShared must be freed on drop even while CommsLayer retains callback"
+        );
+
+        // Invoking the retained callback after drop must be a safe no-op.
+        let retained_cb = comms.callback.lock().unwrap().clone();
+        if let Some(cb) = retained_cb {
+            cb(PeerMessage {
+                message_id: "m-after-drop".to_string(),
+                sender: "peer".to_string(),
+                recipient: "self".to_string(),
+                message_box: "remittance".to_string(),
+                body: "{}".to_string(),
+            });
+        }
+    }
+
+    /// F-02 regression: `stop_listening` clears `listener_active` and delegates to `CommsLayer`.
+    #[tokio::test]
+    async fn test_stop_listening_clears_flag_and_delegates() {
+        let comms = Arc::new(RetainingCommsLayer::new());
+        let mgr = RemittanceManager::new(
+            empty_config(),
+            Arc::new(MinimalWallet),
+            comms.clone(),
+            None,
+            Vec::new(),
+        );
+
+        mgr.start_listening(None).await.unwrap();
+        assert!(mgr.shared.listener_active.load(Ordering::Acquire));
+
+        mgr.stop_listening().await.unwrap();
+        assert!(!mgr.shared.listener_active.load(Ordering::Acquire));
+        assert_eq!(comms.stop_calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// F-02 regression: `wait_for_state` neither inserts a notifier for a
+    /// nonexistent thread nor leaks a notifier entry when cancelled/timed out.
+    #[tokio::test]
+    async fn test_wait_for_state_missing_thread_and_cancellation_cleanup() {
+        let comms = Arc::new(RetainingCommsLayer::new());
+        let mgr = RemittanceManager::new(
+            empty_config(),
+            Arc::new(MinimalWallet),
+            comms,
+            None,
+            Vec::new(),
+        );
+
+        // Nonexistent thread must fail before touching `notifiers`.
+        let err = mgr
+            .wait_for_state("does-not-exist", RemittanceThreadState::Settled, Some(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RemittanceError::Protocol(_)));
+        assert!(
+            mgr.shared.notifiers.lock().unwrap().is_empty(),
+            "missing thread_id must not insert a notifier entry"
+        );
+
+        // Existing thread: cancel wait_for_state mid-flight and confirm RAII cleanup.
+        let thread = mgr
+            .create_thread("counterparty-key", ThreadRole::Taker)
+            .await
+            .unwrap();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            mgr.wait_for_state(
+                &thread.thread_id,
+                RemittanceThreadState::Settled,
+                Some(5_000),
+            ),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "outer timeout should cancel wait_for_state"
+        );
+        assert!(
+            mgr.shared.notifiers.lock().unwrap().is_empty(),
+            "NotifierGuard must remove notifier entry when wait_for_state is cancelled"
+        );
     }
 }

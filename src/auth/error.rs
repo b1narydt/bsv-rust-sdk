@@ -68,11 +68,11 @@ pub enum AuthError {
 
     /// Error from the wallet layer.
     #[error("wallet error: {0}")]
-    Wallet(#[from] crate::wallet::WalletError),
+    Wallet(Box<crate::wallet::WalletError>),
 
     /// Error from the primitives layer.
     #[error("primitives error: {0}")]
-    Primitives(#[from] crate::primitives::PrimitivesError),
+    Primitives(Box<crate::primitives::PrimitivesError>),
 
     /// Generic payment flow error (bad header, missing tx, etc.).
     #[error("payment flow error: {0}")]
@@ -85,4 +85,28 @@ pub enum AuthError {
         max_attempts: u32,
         message: String,
     },
+
+    /// Structured non-authenticated or non-2xx HTTP status response from the transport layer.
+    ///
+    /// Preserves the HTTP status code, optional `Retry-After` header, and a bounded
+    /// response body preview so downstream clients can handle 401/429/502/503/504
+    /// programmatically without parsing error strings.
+    #[error("HTTP {status}: {body}")]
+    HttpStatus {
+        status: u16,
+        retry_after: Option<String>,
+        body: String,
+    },
+}
+
+impl From<crate::wallet::WalletError> for AuthError {
+    fn from(err: crate::wallet::WalletError) -> Self {
+        AuthError::Wallet(Box::new(err))
+    }
+}
+
+impl From<crate::primitives::PrimitivesError> for AuthError {
+    fn from(err: crate::primitives::PrimitivesError) -> Self {
+        AuthError::Primitives(Box::new(err))
+    }
 }

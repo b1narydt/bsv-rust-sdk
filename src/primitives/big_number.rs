@@ -132,6 +132,28 @@ pub struct BigNumber {
     pub red: Option<Arc<ReductionContext>>,
 }
 
+impl zeroize::Zeroize for SmallLimbs {
+    fn zeroize(&mut self) {
+        match self {
+            SmallLimbs::Inline { data, len } => {
+                data.zeroize();
+                len.zeroize();
+            }
+            SmallLimbs::Heap(v) => {
+                v.zeroize();
+            }
+        }
+    }
+}
+
+impl zeroize::Zeroize for BigNumber {
+    fn zeroize(&mut self) {
+        self.limbs.zeroize();
+        self.negative.zeroize();
+        self.red = None;
+    }
+}
+
 // Forward declaration -- full ReductionContext is defined in reduction_context.rs
 // but we need a reference here for the `red` field.
 pub use crate::primitives::reduction_context::ReductionContext;
@@ -585,6 +607,8 @@ impl BigNumber {
             // i64::MIN magnitude is 2^63 which fits in u64
             if val > (i64::MAX as u64) + 1 {
                 None
+            } else if val == (i64::MAX as u64) + 1 {
+                Some(i64::MIN)
             } else {
                 Some(-(val as i64))
             }
@@ -639,7 +663,7 @@ impl BigNumber {
     ///
     /// - Empty bytes decode to zero.
     /// - If `require_minimal` is true, non-minimally-encoded values are rejected
-    ///   (leading zero bytes that are not sign extension, or negative zero).
+    ///   (leading zero bytes that are not sign extension, non-minimal `[0x00]`, or negative zero).
     /// - If `max_len` is provided, rejects inputs longer than that.
     pub fn from_script_num(
         bytes: &[u8],
@@ -661,26 +685,15 @@ impl BigNumber {
         }
 
         if require_minimal {
-            // Check for negative zero: single byte 0x80
-            // or more generally, the last byte is 0x80 and all preceding bytes
-            // are zero (that would be negative zero).
+            // Check minimal encoding per Bitcoin consensus:
+            // If the last byte's value bits (0x7f) are all zero (i.e. 0x00 or 0x80),
+            // it is only minimal if len > 1 AND the preceding byte has its sign bit (0x80) set.
+            // This rejects [0x00], [0x80], [0x00, 0x00], [0x00, 0x80], [0x7f, 0x00], etc.
             let last = bytes[bytes.len() - 1];
-            if last == 0x80 && bytes[..bytes.len() - 1].iter().all(|&b| b == 0) {
+            if (last & 0x7f) == 0 && (bytes.len() <= 1 || (bytes[bytes.len() - 2] & 0x80) == 0) {
                 return Err(PrimitivesError::InvalidFormat(
-                    "non-minimal script number: negative zero".to_string(),
+                    "non-minimal script number encoding".to_string(),
                 ));
-            }
-            // Check for non-minimal encoding: if the last byte is 0x00 or 0x80,
-            // and the second-to-last byte does NOT have the 0x80 bit set,
-            // then the encoding is non-minimal (unnecessary sign extension byte).
-            if bytes.len() > 1 {
-                let last = bytes[bytes.len() - 1];
-                let second_last = bytes[bytes.len() - 2];
-                if (last == 0x00 || last == 0x80) && (second_last & 0x80 == 0) {
-                    return Err(PrimitivesError::InvalidFormat(
-                        "non-minimal script number encoding".to_string(),
-                    ));
-                }
             }
         }
 

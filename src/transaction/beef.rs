@@ -133,7 +133,8 @@ impl Beef {
         let mut beef = Beef::new(version);
 
         // Read bumps
-        let bump_count = read_varint(reader)? as usize;
+        let bump_count = usize::try_from(read_varint(reader)?)
+            .map_err(|_| TransactionError::BeefError("bump count exceeds usize".to_string()))?;
         for _ in 0..bump_count {
             // TS parity: Beef.fromReader parses embedded bumps with
             // legalOffsetsOnly=false, so a non-canonical/untrimmed bump does not
@@ -144,7 +145,9 @@ impl Beef {
         }
 
         // Read transactions
-        let tx_count = read_varint(reader)? as usize;
+        let tx_count = usize::try_from(read_varint(reader)?).map_err(|_| {
+            TransactionError::BeefError("transaction count exceeds usize".to_string())
+        })?;
         for _ in 0..tx_count {
             let beef_tx = if version == BEEF_V2 {
                 BeefTx::from_binary_v2(reader)?
@@ -260,6 +263,12 @@ impl Beef {
         let atomic = self.beef_for_atomic(txid)?;
         let mut txid_bytes =
             from_hex(txid).map_err(|e| TransactionError::InvalidFormat(e.to_string()))?;
+        if txid_bytes.len() != 32 {
+            return Err(TransactionError::InvalidFormat(format!(
+                "atomic txid must be 32 bytes, got {}",
+                txid_bytes.len()
+            )));
+        }
         txid_bytes.reverse(); // BE display -> LE wire
 
         let mut buf = Vec::new();
@@ -358,7 +367,13 @@ impl Beef {
 
     /// BRC-95 transaction-inclusion check, without header-root validation:
     /// the subject exists, no txid repeats, and every transaction here is
-    /// in the subject's recursive dependency graph.
+    /// reachable from the subject by following the inputs of raw entries
+    /// (proven or not).
+    ///
+    /// Note that [`Beef::to_binary_atomic`] still trims its emitted closure at
+    /// proven entries (minimal BRC-95 output), while `is_atomic` accepts valid
+    /// Atomic BEEFs produced by older/other writers that retain raw ancestors
+    /// behind a proven transaction.
     ///
     /// `txid` defaults to `atomic_txid`; with neither, the answer is false.
     pub fn is_atomic(&self, txid: Option<&str>) -> bool {
@@ -375,9 +390,30 @@ impl Beef {
         let Some(&subject) = txid_to_idx.get(txid) else {
             return false;
         };
-        self.collect_atomic_transactions(subject, &txid_to_idx)
-            .len()
-            == self.txs.len()
+        let mut reachable = HashSet::new();
+        let mut stack = vec![subject];
+        while let Some(i) = stack.pop() {
+            if !reachable.insert(i) {
+                continue;
+            }
+            let btx = &self.txs[i];
+            let Some(ref raw_tx) = btx.tx else {
+                continue;
+            };
+            for input in &raw_tx.inputs {
+                let stxid = match (&input.source_txid, &input.source_transaction) {
+                    (Some(stxid), _) if !stxid.is_empty() => Some(stxid.clone()),
+                    (_, Some(source)) => source.id().ok(),
+                    _ => None,
+                };
+                if let Some(stxid) = stxid {
+                    if let Some(&input_idx) = txid_to_idx.get(stxid.as_str()) {
+                        stack.push(input_idx);
+                    }
+                }
+            }
+        }
+        reachable.len() == self.txs.len()
     }
 
     // ------------------------------------------------------------------
@@ -575,17 +611,29 @@ impl Beef {
     /// so a leaf placement can use ancestry owned by another placement.
     /// Returns the entry for `tx` itself.
     pub fn merge_transaction(&mut self, tx: &Transaction) -> Result<BeefTx, TransactionError> {
-        let root_txid = tx.id()?;
-        let txid_index = tx.source_transaction_index()?;
+        let (txid_index, mut ptr_to_txid) = tx.source_transaction_index_with_ids()?;
+        let root_ptr = tx as *const Transaction as usize;
+        let root_txid = if let Some(cached) = ptr_to_txid.get(&root_ptr) {
+            cached.clone()
+        } else {
+            tx.id()?
+        };
         let mut visited: HashSet<String> = HashSet::new();
         let mut stack: Vec<&Transaction> = vec![tx];
 
         while let Some(current) = stack.pop() {
-            let txid = current.id()?;
-            if !visited.insert(txid) {
+            let current_ptr = current as *const Transaction as usize;
+            let txid = if let Some(cached) = ptr_to_txid.get(&current_ptr) {
+                cached.clone()
+            } else {
+                let computed = current.id()?;
+                ptr_to_txid.insert(current_ptr, computed.clone());
+                computed
+            };
+            if !visited.insert(txid.clone()) {
                 continue;
             }
-            let current = txid_index.get(&current.id()?).copied().unwrap_or(current);
+            let current = txid_index.get(&txid).copied().unwrap_or(current);
             let bump_index = match &current.merkle_path {
                 Some(mp) => Some(self.merge_bump(mp)?),
                 None => None,
@@ -596,10 +644,23 @@ impl Beef {
                 // Pushed in reverse so inputs pop in forward order.
                 for input in current.inputs.iter().rev() {
                     if let Some(source) = input.source_transaction.as_deref() {
-                        let source_txid = source.id()?;
+                        let source_ptr = source as *const Transaction as usize;
+                        let source_txid = if let Some(cached) = ptr_to_txid.get(&source_ptr) {
+                            cached.clone()
+                        } else {
+                            let computed = source.id()?;
+                            ptr_to_txid.insert(source_ptr, computed.clone());
+                            computed
+                        };
                         stack.push(txid_index.get(&source_txid).copied().unwrap_or(source));
                     } else if let Some(source_txid) = input.source_txid.as_deref() {
-                        if let Some(source) = txid_index.get(source_txid) {
+                        let looked_up = if source_txid.bytes().any(|b| b.is_ascii_uppercase()) {
+                            let lower = source_txid.to_ascii_lowercase();
+                            txid_index.get(lower.as_str()).copied()
+                        } else {
+                            txid_index.get(source_txid).copied()
+                        };
+                        if let Some(source) = looked_up {
                             stack.push(source);
                         }
                     }
@@ -1040,11 +1101,17 @@ impl Beef {
                 if bi >= self.bumps.len() {
                     return Ok(r);
                 }
-                let proven = self.bumps[bi]
-                    .path
-                    .first()
-                    .is_some_and(|level| level.iter().any(|l| l.hash.as_deref() == Some(&tx.txid)));
+                let bump = &self.bumps[bi];
+                let proven = bump.path.first().is_some_and(|level| {
+                    level
+                        .iter()
+                        .any(|l| l.txid && l.hash.as_deref() == Some(&tx.txid))
+                });
                 if !proven {
+                    return Ok(r);
+                }
+                let root = bump.compute_root(Some(&tx.txid))?;
+                if r.roots.get(&bump.block_height) != Some(&root) {
                     return Ok(r);
                 }
             }
@@ -1068,6 +1135,27 @@ impl Beef {
     /// (TS `isValid` does, through `sortTxs`).
     pub fn is_valid(&self, allow_txid_only: bool) -> Result<bool, TransactionError> {
         Ok(self.verify_valid(allow_txid_only)?.valid)
+    }
+
+    /// Verify this BEEF structurally and validate every computed Merkle root
+    /// against `chain_tracker`.
+    ///
+    /// Matches TS `Beef.verify(chainTracker, allowTxidOnly)`.
+    pub async fn verify(
+        &self,
+        chain_tracker: &dyn crate::transaction::chain_tracker::ChainTracker,
+        allow_txid_only: bool,
+    ) -> Result<bool, TransactionError> {
+        let res = self.verify_valid(allow_txid_only)?;
+        if !res.valid {
+            return Ok(false);
+        }
+        for (&height, root) in &res.roots {
+            if !chain_tracker.is_valid_root_for_height(root, height).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     // ------------------------------------------------------------------

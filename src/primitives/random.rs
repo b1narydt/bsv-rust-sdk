@@ -4,24 +4,40 @@
 //! to the appropriate platform-specific CSPRNG (e.g., /dev/urandom on
 //! Linux, SecRandomCopyBytes on macOS, BCryptGenRandom on Windows).
 
+use crate::primitives::error::PrimitivesError;
+
+/// Generate `len` cryptographically secure random bytes without panicking.
+///
+/// Uses the operating system's CSPRNG via the `getrandom` crate.
+/// Returns `Ok(Vec::new())` if `len` is 0, or `Err(PrimitivesError::InvalidFormat)`
+/// if the OS entropy source fails.
+pub fn try_random_bytes(len: usize) -> Result<Vec<u8>, PrimitivesError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; len];
+    getrandom::getrandom(&mut buf).map_err(|e| {
+        PrimitivesError::InvalidFormat(format!("OS random number generator failed: {e}"))
+    })?;
+    Ok(buf)
+}
+
 /// Generate `len` cryptographically secure random bytes.
 ///
 /// Uses the operating system's CSPRNG via the `getrandom` crate.
 /// Returns an empty Vec if `len` is 0.
+///
+/// Prefer [`try_random_bytes`] in fallible server/relay paths.
 ///
 /// # Panics
 ///
 /// Panics if the OS random number generator fails, which should
 /// only happen in extremely unusual circumstances (e.g., very early
 /// boot on a system with no entropy sources).
+#[must_use]
 pub fn random_bytes(len: usize) -> Vec<u8> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let mut buf = vec![0u8; len];
     // SAFETY: OS CSPRNG failure is unrecoverable (no entropy source available)
-    getrandom::getrandom(&mut buf).expect("OS random number generator failed");
-    buf
+    try_random_bytes(len).expect("OS random number generator failed")
 }
 
 #[cfg(test)]

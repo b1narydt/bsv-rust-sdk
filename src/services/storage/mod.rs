@@ -14,6 +14,13 @@ pub mod storage_uploader;
 pub use storage_utils::{get_hash_from_url, get_url_for_file, get_url_for_hash, is_valid_url};
 
 #[cfg(feature = "network")]
-pub use storage_downloader::{DownloadResult, StorageDownloader, StorageDownloaderConfig};
+pub use storage_downloader::{
+    decode_and_verify_uhrp_advertisement, read_compact_size_strict, validate_public_https_url,
+    DownloadResult, StorageDownloadAttempt, StorageDownloadFailureReason, StorageDownloader,
+    StorageDownloaderConfig, VerifiedUhrpAdvertisement, DEFAULT_STORAGE_DOWNLOAD_MAX_BYTES,
+};
 #[cfg(feature = "network")]
-pub use storage_uploader::{StorageUploader, StorageUploaderConfig, UploadFileResult};
+pub use storage_uploader::{
+    build_upload_headers, EstimateCostResult, FindFileData, ProviderCostQuote, RenewFileResult,
+    StorageUploader, StorageUploaderConfig, UploadFileResult, UploadListing,
+};
